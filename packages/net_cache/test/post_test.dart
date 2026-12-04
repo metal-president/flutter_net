@@ -413,7 +413,12 @@ void main() {
 
   test('a stored POST response survives reopening a DiskStore', () async {
     final root = await Directory.systemTemp.createTemp('net_cache_post');
-    addTearDown(() => root.delete(recursive: true));
+    // The store closes before its directory goes: Windows refuses to delete
+    // files that are open.
+    addTearDown(() async {
+      await h.close();
+      await root.delete(recursive: true);
+    });
     DiskStore open() =>
         DiskStore(root, maxBytes: 1 << 20, flushDelay: Duration.zero);
     await h.close();

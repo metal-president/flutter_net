@@ -80,7 +80,12 @@ void main() {
 
     test('is read from a DiskStore without reading the whole body', () async {
       final root = await Directory.systemTemp.createTemp('net_cache_range');
-      addTearDown(() => root.delete(recursive: true));
+      // The store closes before its directory goes: Windows refuses to
+      // delete files that are open.
+      addTearDown(() async {
+        await h.close();
+        await root.delete(recursive: true);
+      });
       await h.close();
       h = Harness(
         store: DiskStore(root, maxBytes: 1 << 24, flushDelay: Duration.zero),

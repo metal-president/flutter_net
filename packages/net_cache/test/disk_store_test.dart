@@ -573,7 +573,12 @@ void main() {
       );
     }
 
-    final s = store();
+    // Without a flush after each commit, which is slow on Windows.
+    final s = DiskStore(
+      dir(),
+      maxBytes: 1 << 20,
+      flushDelay: const Duration(hours: 1),
+    );
     addTearDown(s.close);
     const count = 3000;
     for (var i = 0; i < count; i++) {
