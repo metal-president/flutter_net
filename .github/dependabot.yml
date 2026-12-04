@@ -1,0 +1,31 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pub
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      pub:
+        patterns: ["*"]
+
+  # The example apps. The Android Gradle Plugin follows the Flutter plugin
+  # template (docs/development.md).
+  - package-ecosystem: gradle
+    directories:
+      - /packages/net_http/example/android
+      - /packages/net_image/example/android
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: com.android.application
+    groups:
+      gradle:
+        patterns: ["*"]

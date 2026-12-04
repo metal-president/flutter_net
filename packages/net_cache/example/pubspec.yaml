@@ -1,0 +1,16 @@
+name: net_cache_example
+description: Example of net_cache.
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+
+resolution: workspace
+
+dependencies:
+  http: ^1.6.0
+  net_cache:
+    path: ..
+
+dev_dependencies:
+  lints: ^6.1.0

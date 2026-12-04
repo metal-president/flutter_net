@@ -1,0 +1,28 @@
+name: net_image
+description: >-
+  A network image widget and ImageProvider for Flutter on top of net_cache:
+  HTTP-compliant disk and memory caching, resized decoding, placeholders,
+  error handling with retry, and cancellation.
+version: 0.1.0
+homepage: https://github.com/metal-president/flutter_net
+repository: https://github.com/metal-president/flutter_net/tree/main/packages/net_image
+issue_tracker: https://github.com/metal-president/flutter_net/issues
+topics: [image, network, cache, http, offline]
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.50.0'
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.6.0
+  net_cache: ^0.1.0
+  path_provider: ^2.1.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter

@@ -1,0 +1,28 @@
+name: net_svg
+description: >-
+  SVG support for net_image: NetImage and NetImageProvider detect SVG
+  responses and show them, with the same caching, placeholders and errors
+  as other images.
+version: 0.1.0
+homepage: https://github.com/metal-president/flutter_net
+repository: https://github.com/metal-president/flutter_net/tree/main/packages/net_svg
+issue_tracker: https://github.com/metal-president/flutter_net/issues
+topics: [svg, image, network, cache]
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.50.0'
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_svg: ^2.2.0
+  net_cache: ^0.1.0
+  net_image: ^0.1.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter

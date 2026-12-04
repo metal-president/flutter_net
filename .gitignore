@@ -1,0 +1,8 @@
+.dart_tool/
+.fvm/
+build/
+coverage/
+.idea/
+.vscode/
+*.iml
+.DS_Store
