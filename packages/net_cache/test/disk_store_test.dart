@@ -581,10 +581,18 @@ void main() {
     );
     addTearDown(s.close);
     const count = 3000;
-    for (var i = 0; i < count; i++) {
-      final writer = await s.openWrite(entry(i));
-      writer.add([1]);
-      await writer.commit(entry(i));
+    // Written at the same time in batches, as many as the files the store
+    // keeps open (maxOpenFiles): one after another is slow on Windows.
+    const batch = 32;
+    for (var first = 0; first < count; first += batch) {
+      await Future.wait([
+        for (var i = first; i < first + batch && i < count; i++)
+          () async {
+            final writer = await s.openWrite(entry(i));
+            writer.add([1]);
+            await writer.commit(entry(i));
+          }(),
+      ]);
     }
     // A timer due now runs while the entries are built, not after.
     var ticks = 0;
@@ -608,7 +616,8 @@ void main() {
     Timer.run(() => cleared.complete(s.clear()));
     expect(await s.entries(), isEmpty);
     await cleared.future;
-  });
+    // Writing 3000 files takes long on Windows.
+  }, onPlatform: {'windows': const Timeout.factor(4)});
 
   test('the index is compacted when it grows', () async {
     final s = store();
