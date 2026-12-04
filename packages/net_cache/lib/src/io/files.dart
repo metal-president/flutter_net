@@ -10,6 +10,7 @@ import '../errors.dart';
 import '../keys.dart';
 import '../net_cache.dart';
 import 'disk_store.dart';
+import 'file_sink.dart';
 
 /// A cached response body as a file, from [NetCacheFiles.getFile].
 final class CachedFile {
@@ -25,15 +26,16 @@ final class CachedFile {
       _release = null;
 
   /// The file. For a [DiskStore] this is the stored body itself: do not
-  /// change or delete it. It keeps its name while the entry is stored. A
-  /// [DiskStore] with a cipher gives a decrypted temporary copy instead
-  /// ([NotStoredReason.encrypted]).
+  /// change or delete it. A [DiskStore] with a cipher gives a decrypted
+  /// temporary copy instead ([NotStoredReason.encrypted]).
   ///
   /// When the response is fetched again with a new body (another call, or
-  /// another request for the same URL), the new body replaces the file
-  /// under the same name: opening the path again reads the new body, while
-  /// a file already open keeps reading the old one (on Android, iOS, macOS
-  /// and Linux). Copy the file to keep its content as it is.
+  /// another request for the same URL), the new body goes to a new file,
+  /// and this one keeps its content until [release] is called, or until
+  /// the next [NetCacheFiles.getFile] that returns a stored file, or the
+  /// next trim (run every few hours), after the protection ends
+  /// (`protectFor`). It is deleted then (or when the store opens again,
+  /// if it closed meanwhile). Copy the file to keep it longer.
   final File file;
 
   /// The cache metadata of the response.
@@ -199,11 +201,10 @@ extension NetCacheFiles on NetCache {
       onProgress?.call(DownloadProgress(info.size ?? 0, info.size));
     }
 
-    final entry = await entryOf(response);
-    if (entry == null) {
-      // Not stored after all (for example larger than the store once the
-      // body arrived, or failed to write), or removed or replaced
-      // meanwhile: download again into a temporary file.
+    // Not stored after all (for example larger than the store once the
+    // body arrived, or failed to write), or removed or replaced meanwhile:
+    // downloads again into a temporary file.
+    Future<CachedFile> downloadAgain() async {
       final again = await getFile(
         url,
         headers: headers,
@@ -221,12 +222,21 @@ extension NetCacheFiles on NetCache {
         NotStoredReason.storeFailed,
       );
     }
+
+    final entry = await entryOf(response);
+    if (entry == null) return downloadAgain();
     final store = this.store;
     if (store is DiskStore) {
       protect(entry.id, now().add(protectFor));
       final file = await store.fileFor(entry, extension: ext);
       if (file != null) {
-        return CachedFile._(file, infoFor(entry), () => unprotect(entry.id));
+        // Kept until it is released or its protection ends, also if the
+        // entry is stored again.
+        final release = releaseBy(now().add(protectFor), store.holdFile(file));
+        return CachedFile._(file, infoFor(entry), () {
+          unprotect(entry.id);
+          release();
+        });
       }
       unprotect(entry.id);
     }
@@ -244,20 +254,40 @@ extension NetCacheFiles on NetCache {
     } else {
       reason = NotStoredReason.storeFailed;
     }
-    final body = await openStoredBody(entry);
-    if (body == null) {
+    final opened = await openStoredBody(entry);
+    if (opened == null) {
       throw NetCacheStoreException(
         'The stored body of ${entry.key} is missing',
       );
     }
+    final (body, stored) = opened;
+    if (!identical(stored, entry)) {
+      // Replaced meanwhile: the request is made again as it was, so that
+      // the version stored now is used if it may be, and its progress
+      // reported.
+      unawaited(body.listen(null).cancel());
+      return getFile(
+        url,
+        headers: headers,
+        policy: policy,
+        cacheKey: cacheKey,
+        resolveUrl: resolveUrl,
+        headersBuilder: headersBuilder,
+        extension: extension,
+        abortTrigger: abortTrigger,
+        protectFor: protectFor,
+        temporaryFileLifetime: temporaryFileLifetime,
+        onProgress: onProgress,
+      );
+    }
     final target = await _temporaryFile(
       this,
-      entry.key,
-      ext ?? entry.fileExtension,
+      stored.key,
+      ext ?? stored.fileExtension,
       temporaryFileLifetime,
     );
     await _writeTo(target, body, null, null);
-    return CachedFile._temporary(target, infoFor(entry), reason);
+    return CachedFile._temporary(target, infoFor(stored), reason);
   }
 
   /// Like [getFile], reporting progress as a stream. The last event has
@@ -487,7 +517,7 @@ Future<void> _writeTo(
   void Function(DownloadProgress progress)? onProgress,
 ) async {
   final tmp = File('${target.path}.part');
-  final sink = tmp.openWrite();
+  final sink = openFileSink(tmp);
   var received = 0;
   try {
     await for (final chunk in body) {
@@ -495,8 +525,7 @@ Future<void> _writeTo(
       received += chunk.length;
       onProgress?.call(DownloadProgress(received, total));
     }
-    await sink.flush();
-    await sink.close();
+    await closeFileSink(sink);
     await tmp.rename(target.path);
   } on Object catch (error, stack) {
     await sink.close().catchError((Object _) {});

@@ -61,6 +61,35 @@ dart run tool/check_readme_snippets.dart
 `tool/check_readme_snippets.dart` compiles the Dart blocks of each package
 README. A block that is not a complete example is preceded by
 `<!-- no-check -->`.
+
+### Stress test
+
+`packages/net_cache/test/stress_test.dart` (tag `stress`, not on the web)
+runs many operations at once on caches with disk and memory stores: reads
+that pause, stop for a while with their file open, stop or are aborted,
+stores, removals, clears, reopening the
+store, against a fake server whose responses change and that answers in
+random pieces, with errors and cut-off bodies, some with file operations
+that fail or wait. It checks every body against its version (its ETag and
+a header name the version, and the body is made from it), that no
+operation hangs, that the store stays within its limits, and, after the
+store closes, one body and one headers file per entry and no temporary
+file. Each run follows a seed: the operations and the server's answers
+of a seed are the same at every run, while the timing of files and timers
+varies, so a failure may need a few runs of its seed to show again.
+`dart test` runs a few seeds; for more, or to run again the seed and the
+number of operations that a failure prints:
+
+```sh
+cd packages/net_cache
+dart test -t stress                                   # the default seeds
+STRESS_SEED=1234 STRESS_OPS=600 dart test -t stress   # one seed
+STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 dart test -t stress
+```
+
+The browser test (`test/stress_web_test.dart`) runs fixed seeds.
+
+The weekly workflow runs many seeds on Linux, macOS and Windows.
 <!-- /repo-specific -->
 
 <!-- shared: versions -->
@@ -201,16 +230,19 @@ README) on pull requests and pushes to `main` that change
 compiled benchmark three times, takes the median of each result, and
 compares them with the latest run on `main` (kept in the Actions cache). It
 adds a warning for each result 30% or more slower (and, for times, at least
-0.5 ms or 0.05 µs slower), and for each result over its limit (an event-loop
-pause over 2 ms, index memory over 500 bytes per entry); it never fails for
-these, since shared runners vary. The table is in the run summary and the
+0.5 ms or 0.05 µs slower), and for each result over its limit (a 99th
+percentile of the slices of the cache's work over 2 ms, index memory over
+500 bytes per entry); the longest slices and event-loop pauses, which
+include garbage collection, and the slices of `entries()` are shown for
+reference only. It never fails for these, since shared runners vary. The table is in the run summary and the
 results are an artifact of the run. A run on `main` becomes the next
 reference.
 
 The same benchmarks run on a phone in the Flutter app in
-`packages/net_cache/benchmark` (`flutter run --profile`), where the pause
-limit is 8 ms. The numbers in the `net_cache` README come from a release
-build on a mid-range Android phone (and an iPhone), never from `dart run`.
+`packages/net_cache/benchmark` (`flutter run --profile`), where the slice
+limit is 8 ms. The numbers in the `net_cache` README come from profile
+builds (AOT) on a mid-range Android phone and an iPhone, never from
+`dart run`.
 
 `packages/net_image/benchmark` measures the BlurHash decoding and encoding
 the same way, from the command line (`dart build cli`, since a dependency

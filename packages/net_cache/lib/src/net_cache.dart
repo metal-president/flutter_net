@@ -26,6 +26,7 @@ import 'responses.dart';
 import 'resume_options.dart';
 import 'slices.dart';
 import 'split_store.dart';
+import 'staged_writer.dart';
 import 'store.dart';
 
 /// Builds headers for a request when it has to go to the network, for
@@ -56,10 +57,17 @@ enum AuthorizedStorage {
   store,
 
   /// Only in memory, so that they are never written to the device. They
-  /// are gone when the app ends.
+  /// are gone when the app ends. A stored response that an authorized
+  /// request revalidates moves to memory. One too large for memory stays
+  /// as it was, unless it was stored for an authorized request (with
+  /// [store]): that one is removed, and a GET that revalidated it downloads
+  /// it again. An authorized download keeps no partial body; partial
+  /// bodies kept with [store] are removed when their download would
+  /// continue, and by [NetCache.trim].
   memoryOnly,
 
-  /// Not stored.
+  /// Not stored. A stored response that an authorized request revalidates
+  /// stays as it was, and an authorized download keeps no partial body.
   none,
 }
 
@@ -334,6 +342,10 @@ class NetCache {
   DateTime? _lastTrim;
   Future<void>? _trimming;
   bool _closed = false;
+
+  /// Whether the store is being closed or closed: what fails then is not
+  /// reported.
+  bool _storeClosing = false;
 
   /// The current time of this cache's clock.
   DateTime now() => _clock().toUtc();
@@ -792,6 +804,10 @@ class NetCache {
       if (remembered != null) return _serveRemembered(r, remembered);
     }
 
+    // When the entry found was stored again before its body was read.
+    Future<CachedStreamedResponse> lookUpAgain() =>
+        _get(r, skipCoalescing: skipCoalescing);
+
     CacheEntry? entry;
     if (readAllowed) {
       final variants = await _guardStore(
@@ -828,11 +844,19 @@ class NetCache {
           fr,
           CacheSource.cache,
           fr.isFresh ? null : StaleReason.cacheOnly,
+          lookUpAgain: lookUpAgain,
         );
       }
       if (!forceRevalidate) {
         if (fr.isFresh && _acceptsFresh(requestCc, fr)) {
-          return _serveStored(r, entry, fr, CacheSource.cache, null);
+          return _serveStored(
+            r,
+            entry,
+            fr,
+            CacheSource.cache,
+            null,
+            lookUpAgain: lookUpAgain,
+          );
         }
         if (!fr.forbidsStale && requestCc.hasMaxStale) {
           final limit = requestCc.maxStale;
@@ -843,6 +867,7 @@ class NetCache {
               fr,
               CacheSource.cache,
               fr.isFresh ? null : StaleReason.maxStale,
+              lookUpAgain: lookUpAgain,
             );
           }
         }
@@ -862,6 +887,7 @@ class NetCache {
             fr,
             CacheSource.staleWhileRevalidate,
             StaleReason.staleWhileRevalidate,
+            lookUpAgain: lookUpAgain,
           );
         }
       }
@@ -906,21 +932,24 @@ class NetCache {
       } on Object catch (error, stack) {
         if (error is NetCacheNetworkException ||
             error is NetCacheTimeoutException) {
-          final stale = _staleOnError(r, entry, error);
+          final stale = await _staleOnError(r, entry, error);
           if (stale != null) return stale;
         }
         Error.throwWithStackTrace(error, stack);
       }
     }
-    final coalesceKey = [
+    // With the version revalidated: a request that holds another version
+    // of the entry does not take the 304 of this one.
+    String keyFor(CacheEntry? conditional) => [
       r.key,
       r.post?.digest ?? '-',
       _signature(r.networkHeaders),
       identityHashCode(r.client),
-      conditionalEntry?.id ?? '-',
+      if (conditional == null) '-' else _versionOf(conditional),
       r.policy.name,
       r.maxRetries ?? '-',
     ].join('\u0000');
+    final coalesceKey = keyFor(conditionalEntry);
 
     var shared = skipCoalescing ? null : _inFlight[coalesceKey];
     if (shared != null && shared.isAborted) shared = null;
@@ -943,16 +972,35 @@ class NetCache {
           null,
           'read the cache',
         );
-      if (!skipCoalescing) _inFlight[coalesceKey] = shared;
+      if (!skipCoalescing) {
+        _inFlight[coalesceKey] = shared;
+        if (conditionalEntry != null) {
+          shared.unconditionalKey = keyFor(null);
+        }
+      }
     }
-    final participant = shared.join(r.abort, r.url);
-    if (!r.lowPriority) shared.promote();
+    final fetch = shared;
+    final participant = fetch.join(r.abort, r.url);
+    if (!r.lowPriority) fetch.promote();
+    // The stored response that stands in when the network fails: not the
+    // one that a 304 removed from the store.
+    CacheEntry? fallback() {
+      final removed = fetch.removedEntry;
+      return removed != null &&
+              entry != null &&
+              entry.storedAt == removed.storedAt &&
+              entry.digest == removed.digest
+          ? null
+          : entry;
+    }
+
     if (isLeader) {
       // A failure that a stale response can stand in for is not retried:
       // the stale response is returned at once.
       final leader = r.copyWith()
-        ..keepsFailure = (failure) => _staleReason(r, entry, failure) != null;
-      unawaited(_runShared(shared, leader, conditionalEntry));
+        ..keepsFailure = (failure) =>
+            _staleReason(r, fallback(), failure) != null;
+      unawaited(_runShared(fetch, leader, conditionalEntry));
     }
 
     final _Outcome outcome;
@@ -961,7 +1009,7 @@ class NetCache {
     } on Object catch (error, stack) {
       if (error is NetCacheNetworkException ||
           error is NetCacheTimeoutException) {
-        final stale = _staleOnError(r, entry, error);
+        final stale = await _staleOnError(r, fallback(), error);
         if (stale != null) return stale;
       }
       Error.throwWithStackTrace(error, stack);
@@ -986,8 +1034,9 @@ class NetCache {
         return served;
       case _Body(:final response, :final info):
         final status = response.statusCode;
-        if (entry != null && const {500, 502, 503, 504}.contains(status)) {
-          final stale = _staleOnError(r, entry, status);
+        final stored = fallback();
+        if (stored != null && const {500, 502, 503, 504}.contains(status)) {
+          final stale = await _staleOnError(r, stored, status);
           if (stale != null) {
             participant.leave();
             return stale;
@@ -1154,6 +1203,22 @@ class NetCache {
           }
           network.cancel();
           final updated = await _applyNotModified(r, conditional, network);
+          if (updated == null) {
+            // Removed from the store: downloaded again for every
+            // participant (the removed version no longer stands in when
+            // that fails), and shared with requests that come meanwhile
+            // and find no stored response, unless another fetch has them.
+            shared.removedEntry = conditional;
+            final alias = shared.unconditionalKey;
+            final existing = alias == null ? null : _inFlight[alias];
+            if (alias != null &&
+                !shared.isAborted &&
+                (existing == null || existing.isAborted)) {
+              _inFlight[alias] = shared;
+            }
+            conditional = null;
+            continue;
+          }
           shared.complete(_NotModified(updated));
           return;
         }
@@ -1174,13 +1239,15 @@ class NetCache {
               'Partial body of ${r.key} not continued ($status); '
               'downloading again',
             );
-            await _removePartial(r.key);
+            unawaited(_removePartialIfSame(partial));
             partial = null;
             continue;
           }
           // A 200 replaces the partial body; another status leaves it
           // (a 404 or 410 removes it with the key).
-          if (status == 200) await _removePartial(r.key);
+          // Not waited for: it waits for the write lock, which a trim may
+          // hold a while (and comes before this download's own keep).
+          if (status == 200) unawaited(_removePartialIfSame(partial));
         }
         await _deliverBody(shared, r, network, sent);
         return;
@@ -1191,6 +1258,10 @@ class NetCache {
       if (resuming) _resuming.remove(r.key);
       if (identical(_inFlight[shared.key], shared)) {
         _inFlight.remove(shared.key);
+      }
+      final alias = shared.unconditionalKey;
+      if (alias != null && identical(_inFlight[alias], shared)) {
+        _inFlight.remove(alias);
       }
       shared.finish();
     }
@@ -1217,13 +1288,20 @@ class NetCache {
       'read the cache',
     );
     if (partial == null) return null;
+    // An authorized partial body (kept with AuthorizedStorage.store, before
+    // the setting changed) is not continued into an entry kept otherwise.
+    if (partial.authorized &&
+        storeAuthorizedResponses != AuthorizedStorage.store) {
+      unawaited(_removePartialIfSame(partial));
+      return null;
+    }
     if (!now().isBefore(partial.lastAccessedAt.add(resume.maxAge))) {
-      await _removePartial(r.key);
+      unawaited(_removePartialIfSame(partial));
       return null;
     }
     if (_strongValidator(partial.headers) == null) {
       // Cannot be continued.
-      await _removePartial(r.key);
+      unawaited(_removePartialIfSame(partial));
       return null;
     }
     if (!_matches(partial, r.networkHeaders)) return null;
@@ -1292,7 +1370,7 @@ class NetCache {
     );
   }
 
-  /// The strong validator of a response with [headers] (RFC 9110 8.8.1):
+  /// The strong validator of a response with [headers] (RFC 9110 8.8.2.2):
   /// its `ETag` unless weak, or else its `Last-Modified` when it is at
   /// least one second before its `Date`. Null when it has none.
   static String? _strongValidator(Map<String, String> headers) =>
@@ -1300,6 +1378,27 @@ class NetCache {
 
   Future<void> _removePartial(String key) =>
       _guardStore(() => _store.removePartial(key), null, 'update the cache');
+
+  /// Removes [partial] unless another download kept another partial body
+  /// for its key meanwhile. Under the write lock, like keeping one, so that
+  /// none is kept between the check and the removal.
+  Future<void> _removePartialIfSame(CacheEntry partial) =>
+      _writeLock.run(() async {
+        final kept = await _guardStore(
+          () => _store.partialBody(partial.key),
+          null,
+          'read the cache',
+        );
+        if (kept == null ||
+            kept.storedAt.millisecondsSinceEpoch !=
+                partial.storedAt.millisecondsSinceEpoch ||
+            kept.size != partial.size ||
+            kept.etag != partial.etag ||
+            kept.lastModified != partial.lastModified) {
+          return;
+        }
+        await _removePartial(partial.key);
+      });
 
   NetworkSettings get _networkSettings => NetworkSettings(
     responseTimeout: responseTimeout,
@@ -1339,7 +1438,10 @@ class NetCache {
     return request;
   }
 
-  Future<CacheEntry> _applyNotModified(
+  /// Applies a 304 to the stored [entry]. Returns the updated entry, or
+  /// null when the entry was removed from the store instead (see
+  /// [AuthorizedStorage.memoryOnly]) and has to be downloaded again.
+  Future<CacheEntry?> _applyNotModified(
     _Request r,
     CacheEntry entry,
     NetworkResponse network,
@@ -1388,24 +1490,84 @@ class NetCache {
       clearFreshUntilOverride: true,
       authorized: authorized,
     );
-    if (!_signedOutSince(r, authorized)) {
-      await _guardStore(
-        () => _store.update(_withEvictionTime(updated)),
+    // Without storing authorized responses, an authorized 304 leaves the
+    // stored entry as it was.
+    var kept =
+        authorized &&
+        !shared &&
+        storeAuthorizedResponses == AuthorizedStorage.none;
+    // With AuthorizedStorage.memoryOnly, an authorized entry moves to
+    // memory with its body, read here, outside the write lock: reading
+    // may wait for a file. One too large for memory stays as it was,
+    // unless it was stored as authorized (by AuthorizedStorage.store):
+    // SplitStore.update removes that one, and the caller downloads it
+    // again.
+    final store = _store;
+    final moving = !kept && authorized && store is SplitStore
+        ? await _guardStore(
+            () => store.readToMove(entry),
+            null,
+            'read the cache',
+          )
+        : null;
+    if (!kept && authorized && store is SplitStore && moving == null) {
+      // In memory already, it is updated there; otherwise it stays as it
+      // was.
+      final current = await _guardStore(
+        () => store.get(entry.id),
         null,
-        'update the cache',
+        'read the cache',
+      );
+      kept = current == null || !current.authorized;
+    }
+    var removed = false;
+    final updatedInStore =
+        !kept &&
+        await _writeLock.run(() async {
+          if (_closed || _signedOutSince(r, authorized)) return false;
+          // Unless the entry was replaced meanwhile by another version.
+          final current = await _guardStore(
+            () => _store.get(entry.id),
+            null,
+            'read the cache',
+          );
+          if (current == null ||
+              current.storedAt != entry.storedAt ||
+              current.digest != entry.digest) {
+            return false;
+          }
+          await _guardStore(
+            () => moving != null && store is SplitStore
+                ? store.move(_withEvictionTime(updated), moving)
+                : _store.update(_withEvictionTime(updated)),
+            null,
+            'update the cache',
+          );
+          // A memoryOnly store removes an authorized entry that stays on
+          // disk, and may have had no room for one that moved.
+          final stillStored =
+              await _guardStore(
+                () => _store.get(entry.id),
+                null,
+                'read the cache',
+              ) !=
+              null;
+          removed = !stillStored;
+          return stillStored;
+        });
+    _stats = _stats.add(revalidations: 1);
+    if (updatedInStore) {
+      final fr = _freshnessOf(updated, now());
+      _emit(
+        CacheChange(
+          key: updated.key,
+          type: CacheChangeType.notModified,
+          info: _infoFor(updated, fr, CacheSource.revalidated),
+        ),
       );
     }
-    _stats = _stats.add(revalidations: 1);
-    final fr = _freshnessOf(updated, now());
-    _emit(
-      CacheChange(
-        key: updated.key,
-        type: CacheChangeType.notModified,
-        info: _infoFor(updated, fr, CacheSource.revalidated),
-      ),
-    );
     _log(LogLevel.debug, '304 Not Modified: ${r.key}');
-    return updated;
+    return removed ? null : updated;
   }
 
   /// Classifies a full response, then passes its body to the participants
@@ -1434,7 +1596,10 @@ class NetCache {
       }
     }
 
-    final authorized = isAuthorized(sentHeaders);
+    // A body continued from the partial body of an authorized request is
+    // authorized too.
+    final authorized =
+        isAuthorized(sentHeaders) || (resumed?.authorized ?? false);
     final unstorable = r.writeAllowed
         ? _whyNotStorable(
             status,
@@ -1490,9 +1655,16 @@ class NetCache {
     CacheWriter? writer;
     if (storable && !tooLarge) {
       writer = await _guardStore<CacheWriter?>(
-        () => resumed != null
-            ? _store.openWriteAfterPartial(entry, resumed)
-            : _store.openWrite(entry),
+        () async {
+          if (resumed == null) return _store.openWrite(entry);
+          try {
+            return await _store.openWriteAfterPartial(entry, resumed);
+          } on StateError {
+            // The partial body was removed meanwhile (cleared, for
+            // example): the body is passed on, and not stored.
+            return null;
+          }
+        },
         null,
         'write to the cache',
       );
@@ -1556,6 +1728,7 @@ class NetCache {
     final remembered = rememberError ? BytesBuilder(copy: false) : null;
     var received = 0;
     var writing = writer != null;
+    shared.storing = writing;
     final completer = Completer<void>();
     StreamSubscription<List<int>>? subscription;
     // Ends the write of an interrupted download: keeps the received part
@@ -1618,6 +1791,7 @@ class NetCache {
         if (writing) {
           if (received > _largestBody) {
             writing = false;
+            shared.stopStoring();
             unawaited(_abortWriter(writer!));
           } else {
             try {
@@ -1629,6 +1803,7 @@ class NetCache {
               digest.add(chunk);
             } on Object catch (error, stack) {
               writing = false;
+              shared.stopStoring();
               _reportError(
                 NetCacheStoreException('Writing to the cache failed', error),
                 stack,
@@ -1698,7 +1873,10 @@ class NetCache {
     CacheWriter writer,
     CacheEntry partial,
     _Request r,
-  ) {
+  ) async {
+    // Before the lock: the writer may wait for a file (see
+    // StagedCacheWriter).
+    await finishWriting(writer);
     return _writeLock.run(() async {
       if (_closed || _signedOutSince(r, partial.authorized)) {
         await _abortWriter(writer);
@@ -1741,7 +1919,10 @@ class NetCache {
     CacheWriter writer,
     CacheEntry entry,
     _Request r,
-  ) {
+  ) async {
+    // Before the lock: the writer may wait for a file (see
+    // StagedCacheWriter).
+    await finishWriting(writer);
     return _writeLock.run(() async {
       if (_closed || _signedOutSince(r, entry.authorized)) {
         await _abortWriter(writer);
@@ -1791,7 +1972,9 @@ class NetCache {
   }
 
   void _revalidateInBackground(_Request r, CacheEntry entry) {
-    if (!_revalidating.add(entry.id)) return;
+    // One at a time for each version of the entry.
+    final version = _versionOf(entry);
+    if (!_revalidating.add(version)) return;
     final background = r.copyWith(
       policy: CachePolicy.revalidate,
       abort: _combineAbort(const []),
@@ -1827,7 +2010,7 @@ class NetCache {
           _callOnError(error, stack);
         }
       } finally {
-        _revalidating.remove(entry.id);
+        _revalidating.remove(version);
       }
     }());
   }
@@ -1835,21 +2018,27 @@ class NetCache {
   /// Returns a stale response for [entry] after the network failed with
   /// [failure] (an error or a status code), if the response and the
   /// request allow it.
-  Future<CachedStreamedResponse>? _staleOnError(
+  Future<CachedStreamedResponse?> _staleOnError(
     _Request r,
     CacheEntry? entry,
     Object failure,
-  ) {
+  ) async {
     final reason = _staleReason(r, entry, failure);
     if (reason == null || entry == null) return null;
     _log(LogLevel.info, 'Returning a stale response for ${r.key} ($reason)');
-    return _serveStored(
-      r,
-      entry,
-      _freshnessOf(entry, now()),
-      CacheSource.staleIfError,
-      reason,
-    );
+    try {
+      return await _serveStored(
+        r,
+        entry,
+        _freshnessOf(entry, now()),
+        CacheSource.staleIfError,
+        reason,
+        staleReasonFor: (replacement) => _staleReason(r, replacement, failure),
+      );
+    } on _NoStandIn {
+      // Stored again meanwhile, as a response that cannot stand in.
+      return null;
+    }
   }
 
   /// Why [entry] can be returned stale after the network failed with
@@ -1893,6 +2082,8 @@ class NetCache {
     StaleReason? staleReason, {
     bool countAsHit = true,
     Future<CachedStreamedResponse> Function()? onMissingBody,
+    StaleReason? Function(CacheEntry replacement)? staleReasonFor,
+    Future<CachedStreamedResponse> Function()? lookUpAgain,
   }) async {
     // A Range request gets part of a stored 200 response (RFC 9110 14).
     final range = r.range;
@@ -1921,17 +2112,33 @@ class NetCache {
     );
     final replacement = stored?.replacedBy;
     if (stored != null && replacement != null) {
-      // Replaced meanwhile (by another tab, for example): served as the
-      // entry it now is.
+      // Replaced meanwhile (by another tab or request, for example):
+      // served as the entry it now is, when it can be served without
+      // asking the server, and otherwise looked up again.
       unawaited(stored.body.listen(null).cancel());
+      // Found by a lookup: looked up again, for the request's directives.
+      if (lookUpAgain != null) return lookUpAgain();
+      final current = _freshnessOf(replacement, now());
+      var reason = current.isFresh ? null : staleReason;
+      if (!current.isFresh && staleReasonFor != null) {
+        // Standing in for a failed request: only if it may itself.
+        reason = staleReasonFor(replacement);
+        if (reason == null) throw const _NoStandIn();
+      }
+      if (!current.isFresh && current.forbidsStale) {
+        if (onMissingBody != null) return onMissingBody();
+        return _get(r, skipCoalescing: true);
+      }
       return _serveStored(
         r,
         replacement,
-        _freshnessOf(replacement, now()),
-        source,
-        staleReason,
+        current,
+        // A fresh replacement is not served stale.
+        current.isFresh && staleReason != null ? CacheSource.cache : source,
+        reason,
         countAsHit: countAsHit,
         onMissingBody: onMissingBody,
+        staleReasonFor: staleReasonFor,
       );
     }
     if (stored == null) {
@@ -1985,8 +2192,8 @@ class NetCache {
         if (part != null)
           'content-range': 'bytes ${part.$1}-${part.$2 - 1}/${entry.size}',
         // Served without asking the server: the cache states the age
-        // (RFC 9111 5.1). After a 304, the headers stay as the server and
-        // any proxy sent them.
+        // (RFC 9111 4 and 5.1). After a 304, the headers stay as the server
+        // and any proxy sent them.
         if (source != CacheSource.revalidated)
           'age': '${_ageSeconds(fr.currentAge)}',
       },
@@ -2309,10 +2516,16 @@ class NetCache {
     return current;
   }
 
-  /// The stored body of [entry], or null when it is gone.
+  /// The stored body of [entry] and the entry it belongs to ([entry], or
+  /// the one stored again with its id meanwhile), or null when it is gone.
   @internal
-  Future<Stream<List<int>>?> openStoredBody(CacheEntry entry) async =>
-      (await _store.openRead(entry))?.body;
+  Future<(Stream<List<int>>, CacheEntry)?> openStoredBody(
+    CacheEntry entry,
+  ) async {
+    final stored = await _store.openRead(entry);
+    if (stored == null) return null;
+    return (stored.body, stored.replacedBy ?? entry);
+  }
 
   /// All stored response headers of [entry] (the entries of [entries] may
   /// hold only some, see [CacheEntry.hasAllHeaders]), or null when it is
@@ -2492,6 +2705,11 @@ class NetCache {
     return removed;
   }
 
+  /// The version of [entry]: an entry stored again with the same id is
+  /// another version.
+  static String _versionOf(CacheEntry entry) =>
+      '${entry.id} ${entry.storedAt.millisecondsSinceEpoch} ${entry.digest}';
+
   /// Whether [clearAuthorized] or [clear] ran after the request [r] was
   /// sent, for a response from an authorized request.
   bool _signedOutSince(_Request r, bool authorized) =>
@@ -2547,7 +2765,8 @@ class NetCache {
   );
 
   /// Like [put], with the body given as a stream. [fileExtension] sets the
-  /// extension of the body file in a disk store.
+  /// extension of the body file in a disk store: 1 to 10 letters or digits
+  /// (another value is ignored).
   Future<CacheInfo> putStream(
     Object target,
     Stream<List<int>> body, {
@@ -2587,7 +2806,7 @@ class NetCache {
       storedAt: time,
       lastAccessedAt: time,
       fileExtension:
-          fileExtension ??
+          plainFileExtension(fileExtension) ??
           fileExtensionFor(stored['content-type'], recordedUrl),
     );
     final writer = await _store.openWrite(entry);
@@ -2613,9 +2832,19 @@ class NetCache {
     digest.close();
     entry = entry.copyWith(size: size, digest: _digestOf(digestSink.value));
     late CacheEntry committed;
+    // Before the lock: the writer may wait for a file (see
+    // StagedCacheWriter).
+    await finishWriting(writer);
     await _writeLock.run(() async {
-      final previous = await _store.get(entry.id);
-      committed = await writer.commit(_withEvictionTime(entry));
+      final CacheEntry? previous;
+      try {
+        _checkOpen();
+        previous = await _store.get(entry.id);
+        committed = await writer.commit(_withEvictionTime(entry));
+      } on Object {
+        await _abortWriter(writer);
+        rethrow;
+      }
       await _enforceLimits(protect: {committed.id});
       final fr = _freshnessOf(committed, now());
       _negative.remove(key);
@@ -2664,6 +2893,7 @@ class NetCache {
     _lastTrim = now();
     final time = now();
     _protected.removeWhere((_, until) => !until.isAfter(time));
+    _releaseDue(time);
     _negative.removeWhere((_, e) => !e.until.isAfter(time));
     // Partial bodies whose download was not continued in time (all of
     // them when downloads are not continued).
@@ -2672,8 +2902,12 @@ class NetCache {
       const <CacheEntry>[],
       'read the cache',
     )) {
+      // An authorized one kept with AuthorizedStorage.store is not kept
+      // once the setting changed.
       if ((!resume.enabled ||
-              !time.isBefore(partial.lastAccessedAt.add(resume.maxAge))) &&
+              !time.isBefore(partial.lastAccessedAt.add(resume.maxAge)) ||
+              (partial.authorized &&
+                  storeAuthorizedResponses != AuthorizedStorage.store)) &&
           !_resuming.contains(partial.key)) {
         await _removePartial(partial.key);
       }
@@ -2929,6 +3163,33 @@ class NetCache {
   @internal
   void unprotect(String id) => _protected.remove(id);
 
+  /// Calls [release] once [until] passed: when a later call of this or
+  /// [trim] finds that it did. Returns a function that calls it at once
+  /// (and not later).
+  @internal
+  void Function() releaseBy(DateTime until, void Function() release) {
+    _releaseDue(now());
+    final item = _Release(until, release);
+    _releases.add(item);
+    return () {
+      if (_releases.remove(item)) release();
+    };
+  }
+
+  /// The releases of [releaseBy] still to call.
+  final _releases = <_Release>{};
+
+  void _releaseDue(DateTime time) {
+    final due = [
+      for (final item in _releases)
+        if (!item.until.isAfter(time)) item,
+    ];
+    for (final item in due) {
+      _releases.remove(item);
+      item.release();
+    }
+  }
+
   /// Cancels every request in progress, stops background work, and closes
   /// the store and the HTTP client this cache created. Requests in
   /// progress fail with [NetCacheCancelledException].
@@ -2945,6 +3206,7 @@ class NetCache {
     await Future.wait(pending)
         .timeout(const Duration(seconds: 5), onTimeout: () => const []);
     await _writeLock.run(() async {
+      _storeClosing = true;
       try {
         await _store.close();
       } on Object catch (error, stack) {
@@ -3250,6 +3512,11 @@ class NetCache {
     try {
       return await operation();
     } on Object catch (error, stack) {
+      if (_storeClosing) {
+        // Work that ends after close finds the store closed: expected.
+        _log(LogLevel.debug, 'After close: could not $action ($error)');
+        return fallback;
+      }
       _reportError(
         error is NetCacheException
             ? error
@@ -3467,6 +3734,20 @@ final class _Body extends _Outcome {
 /// a response from the network) is stored as.
 final _entryOfResponse = Expando<Future<CacheEntry?>>();
 
+/// A release that [NetCache.releaseBy] calls when its time passed.
+final class _Release {
+  _Release(this.until, this.release);
+
+  final DateTime until;
+  final void Function() release;
+}
+
+/// Thrown by [NetCache._serveStored] when a stored response that was to
+/// stand in for a failed request was stored again as one that cannot.
+final class _NoStandIn {
+  const _NoStandIn();
+}
+
 /// One network fetch shared by the identical requests that arrive before
 /// its response headers.
 final class _SharedFetch {
@@ -3483,6 +3764,16 @@ final class _SharedFetch {
   bool _closed = false;
   void Function()? onAbandoned;
 
+  /// The stored response that the fetch revalidated, once a 304 removed
+  /// it from the store (see [AuthorizedStorage.memoryOnly]): it no longer
+  /// stands in when the network fails.
+  CacheEntry? removedEntry;
+
+  /// The key of the same fetch without a stored response to revalidate,
+  /// under which it is also shared once [removedEntry] is set, unless it
+  /// was aborted or another fetch runs under it.
+  String? unconditionalKey;
+
   /// Called when [wantsData] may have changed.
   void Function()? onFlowChanged;
 
@@ -3497,6 +3788,25 @@ final class _SharedFetch {
   /// fell behind (see [_Participant._add]) wants the download to finish,
   /// once its reader took what waited.
   bool get wantsData => _participants.any((p) => p._waiting < _maxWaitingBytes);
+
+  /// Whether the body is being stored, so that a participant that falls
+  /// behind can read the rest from the store.
+  bool storing = false;
+
+  /// The body is no longer stored: the participants that fell behind have
+  /// nothing to read the rest from, and fail now.
+  void stopStoring() {
+    storing = false;
+    for (final p in _participants.toList()) {
+      if (p._behind) p._failUnstored();
+    }
+  }
+
+  /// Whether a participant other than [participant] keeps the download
+  /// going (see [wantsData]).
+  bool _readOnWithout(_Participant participant) => _participants.any(
+    (p) => !identical(p, participant) && p._waiting < _maxWaitingBytes,
+  );
 
   void _flowChanged() => onFlowChanged?.call();
 
@@ -3553,7 +3863,8 @@ final class _SharedFetch {
   }
 
   void add(List<int> chunk) {
-    for (final p in _participants) {
+    // A participant may leave while it takes the chunk.
+    for (final p in _participants.toList()) {
       p._add(chunk);
     }
     _flowChanged();
@@ -3706,11 +4017,18 @@ final class _Participant {
 
   void _add(List<int> chunk) {
     if (_finished || _behind) return;
-    if (_waiting > 0 && _waiting + chunk.length > 2 * _maxWaitingBytes) {
-      // The others read on while this reader stopped (the download pauses
-      // when every reader has [_maxWaitingBytes] waiting): it stops taking
-      // chunks, and reads the rest from the store. A reader that took
-      // everything gets the next chunk, however large.
+    if (_waiting > 0 &&
+        _waiting + chunk.length > 2 * _maxWaitingBytes &&
+        _shared._readOnWithout(this)) {
+      // The others keep the download going while this reader stopped (it
+      // pauses when every reader has [_maxWaitingBytes] waiting): it stops
+      // taking chunks, and reads the rest from the store. A reader that
+      // took everything, or whose download pauses for it (no other reader
+      // wants data), gets the next chunk, however large.
+      if (!_shared.storing) {
+        _failUnstored();
+        return;
+      }
       _behind = true;
       return;
     }
@@ -3718,6 +4036,25 @@ final class _Participant {
     _added += chunk.length;
     if (_waiting > _largestWaiting) _largestWaiting = _waiting;
     _controller.add(chunk);
+  }
+
+  /// Fails this participant, which fell behind (or would) while the body
+  /// is not stored: it has nothing to read the rest from. It leaves, so
+  /// that the download goes at the pace of the readers left.
+  void _failUnstored() {
+    if (_finished) return;
+    _finished = true;
+    _rest?.cancel().ignore();
+    _rest = null;
+    _controller.addError(
+      NetCacheNetworkException(
+        'The reader fell behind the other readers of a response that is '
+        'not stored',
+        _url,
+      ),
+    );
+    unawaited(_controller.close());
+    _shared._left(this);
   }
 
   void _addError(Object error, StackTrace stack) {

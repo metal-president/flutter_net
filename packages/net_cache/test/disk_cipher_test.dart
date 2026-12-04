@@ -183,7 +183,8 @@ void main() {
       expect(text, isNot(contains('header-value')), reason: item.path);
     }
     final name = (await onlyFile('data')).uri.pathSegments.last;
-    expect(name, matches(RegExp(r'^[0-9a-f]{64}$')));
+    // The HMAC of the id, and the version of the files.
+    expect(name, matches(RegExp(r'^[0-9a-f]{64}-[0-9a-z]+$')));
     expect((await onlyFile('headers')).uri.pathSegments.last, name);
 
     final again = harness(store());
@@ -283,6 +284,90 @@ void main() {
       });
     });
   }
+
+  test('files swapped between two entries are not read as the other '
+      'entry', () async {
+    const other = 'https://example.com/other';
+    final logs = <NetLogRecord>[];
+    final h = harness(store(logs: logs));
+    // Bodies of the same size, so that only the binding tells them apart.
+    h.respond(200, body: 'A' * 3000, headers: cacheable);
+    h.respond(200, body: 'B' * 3000, headers: cacheable, path: other);
+    await h.get();
+    await h.get(path: other);
+    for (final name in ['data', 'headers']) {
+      final pair = await files(name);
+      expect(pair, hasLength(2));
+      final first = await pair[0].readAsBytes();
+      final second = await pair[1].readAsBytes();
+      await pair[0].writeAsBytes(second);
+      await pair[1].writeAsBytes(first);
+    }
+    await h.close();
+
+    final again = harness(store(logs: logs));
+    again.respond(200, body: 'fresh A', headers: cacheable);
+    again.respond(200, body: 'fresh B', headers: cacheable, path: other);
+    expect((await again.get()).body, 'fresh A');
+    expect((await again.get(path: other)).body, 'fresh B');
+    expect(again.requests, 2);
+    expect(logs.map((l) => l.message), contains(contains('decrypted')));
+  });
+
+  test('a body file swapped alone is not read as the other entry', () async {
+    const other = 'https://example.com/other';
+    final h = harness(store());
+    h.respond(200, body: 'A' * 3000, headers: cacheable);
+    h.respond(200, body: 'B' * 3000, headers: cacheable, path: other);
+    await h.get();
+    await h.get(path: other);
+    final pair = await files('data');
+    final first = await pair[0].readAsBytes();
+    final second = await pair[1].readAsBytes();
+    await pair[0].writeAsBytes(second);
+    await pair[1].writeAsBytes(first);
+    await h.close();
+
+    final again = harness(store());
+    again.respond(200, body: 'fresh A', headers: cacheable);
+    again.respond(200, body: 'fresh B', headers: cacheable, path: other);
+    final a = await again.get();
+    final b = await again.get(path: other);
+    expect(a.body, isNot(contains('B')));
+    expect(b.body, isNot(contains('A')));
+  });
+
+  test('an encrypted store of the previous format is emptied', () async {
+    final h = harness(store());
+    h.respond(200, body: body, headers: cacheable);
+    await h.get();
+    await h.close();
+    final index = File('${dir().path}${Platform.pathSeparator}index');
+    final bytes = await index.readAsBytes();
+    final view = ByteData.sublistView(bytes);
+    final length = view.getUint32(0, Endian.little);
+    final header = jsonDecode(
+      utf8.decode(bytes.sublist(8, 8 + length)),
+    ) as Map<String, Object?>;
+    expect(header['version'], greaterThan(6));
+    header['version'] = 6;
+    final payload = utf8.encode(jsonEncode(header));
+    var hash = 0x811c9dc5;
+    for (final byte in payload) {
+      hash = ((hash ^ byte) * 0x01000193) & 0xffffffff;
+    }
+    final frame = ByteData(8)
+      ..setUint32(0, payload.length, Endian.little)
+      ..setUint32(4, hash, Endian.little);
+    await index.writeAsBytes([
+      ...frame.buffer.asUint8List(),
+      ...payload,
+      ...bytes.sublist(8 + length),
+    ]);
+    final again = store();
+    addTearDown(again.close);
+    expect(await again.entries(), isEmpty);
+  });
 
   test('headers that fail to decrypt make a miss', () async {
     final logs = <NetLogRecord>[];

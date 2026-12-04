@@ -614,6 +614,100 @@ void main() {
       expect(order.map((e) => e.key.split('/').last), ['b', 'd', 'c']);
     });
 
+    test('SplitStore moves an entry that becomes authorized to memory, '
+        'unless it is too large', () async {
+      final t0 = DateTime.utc(2026);
+      for (final (size, memoryBytes, moves) in [
+        (10, 100, true),
+        (10, 4, false),
+      ]) {
+        final main = MemoryStore();
+        final store = SplitStore(
+          main,
+          onEvicted: (_) {},
+          memoryBytes: memoryBytes,
+        );
+        addTearDown(store.close);
+        final entry = _entry('a', t0, 1, size: size);
+        final writer = await store.openWrite(entry);
+        writer.add(List.filled(size, 1));
+        await writer.commit(entry);
+        final body = await store.readToMove(entry);
+        expect(body != null, moves, reason: '$memoryBytes');
+        if (body == null) {
+          // It stays in main as it was.
+          expect((await main.get(entry.id))?.authorized, isFalse);
+          continue;
+        }
+        await store.move(entry.copyWith(authorized: true), body);
+        expect(await main.get(entry.id), isNull);
+        final moved = (await store.get(entry.id))!;
+        expect(moved.authorized, isTrue);
+        final read = await store.openRead(moved);
+        expect(await read!.body.expand((c) => c).toList(), hasLength(size));
+      }
+    });
+
+    test('SplitStore does not move a version replaced meanwhile, and never '
+        'keeps an authorized entry in main', () async {
+      final t0 = DateTime.utc(2026);
+      final main = MemoryStore();
+      final store = SplitStore(main, onEvicted: (_) {});
+      addTearDown(store.close);
+      final newer = _entry('a', t0, 2, size: 1);
+      final writer = await store.openWrite(newer);
+      writer.add([2]);
+      await writer.commit(newer);
+      // The version that a request revalidated, stored before the newer one.
+      final older = newer.copyWith(
+        storedAt: t0.subtract(const Duration(hours: 1)),
+      );
+      expect(await store.readToMove(older), isNull);
+      expect((await main.get(newer.id))?.storedAt, newer.storedAt);
+      // An update that would mark it authorized in main removes it.
+      await store.update(newer.copyWith(authorized: true));
+      expect(await main.get(newer.id), isNull);
+    });
+
+    test(
+      'MemoryStore.openRead tells that the entry was stored again',
+      () async {
+        final t0 = DateTime.utc(2026);
+        final store = MemoryStore();
+        addTearDown(store.close);
+        Future<CacheEntry> put(DateTime storedAt, List<int> body) async {
+          final entry = _entry(
+            'a',
+            t0,
+            1,
+            size: body.length,
+          ).copyWith(storedAt: storedAt);
+          final writer = await store.openWrite(entry);
+          writer.add(body);
+          return writer.commit(entry);
+        }
+
+        final first = await put(t0, [1]);
+        final second = await put(
+          t0.add(const Duration(days: 1, microseconds: 250)),
+          [2, 2],
+        );
+        final read = await store.openRead(first);
+        expect(read!.replacedBy?.storedAt, second.storedAt);
+        expect(await read.body.expand((c) => c).toList(), [2, 2]);
+        expect((await store.openReadRange(first, 0, 1))!.replacedBy, isNotNull);
+        expect((await store.openRead(second))!.replacedBy, isNull);
+        // The same version, with its time kept to the millisecond.
+        final rounded = second.copyWith(
+          storedAt: DateTime.fromMillisecondsSinceEpoch(
+            second.storedAt.millisecondsSinceEpoch,
+            isUtc: true,
+          ),
+        );
+        expect((await store.openRead(rounded))!.replacedBy, isNull);
+      },
+    );
+
     test('a failing store gets a readable report', () async {
       final report = await checkStoreConformance(_ForgetfulStore.new);
       expect(report.conforms, isFalse);

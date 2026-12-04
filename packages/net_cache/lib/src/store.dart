@@ -223,7 +223,8 @@ abstract class CacheStore {
   Future<List<CacheEntry>> partialBodies() async => const [];
 
   /// The bytes of [partial] ([CacheEntry.size] of them), or null when it is
-  /// missing.
+  /// missing, or when the partial body kept for its key is another one (of
+  /// another download, kept since [partial] was read).
   Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) async => null;
 
   /// Starts writing the body of [entry] with the bytes of [partial]
@@ -233,7 +234,8 @@ abstract class CacheStore {
   /// keeps it as a longer partial body.
   ///
   /// [openReadPartial] of [partial] must have been called before, and may
-  /// still be read while the writer writes.
+  /// still be read while the writer writes. Throws a [StateError] when the
+  /// partial body kept for its key is not [partial] any more.
   Future<CacheWriter> openWriteAfterPartial(
     CacheEntry entry,
     CacheEntry partial,

@@ -11,11 +11,21 @@ import 'package:test/test.dart';
 /// A client whose body is produced chunk by chunk, only while it is
 /// listened to and not paused, and that counts what it produced.
 final class _CountingClient extends http.BaseClient {
-  _CountingClient({required this.chunks});
+  _CountingClient({
+    required this.chunks,
+    this.delay = Duration.zero,
+    this.withLength = true,
+  });
 
   static const chunkBytes = 64 * 1024;
 
   final int chunks;
+
+  /// The time between two chunks.
+  final Duration delay;
+
+  /// Whether the response has a Content-Length.
+  final bool withLength;
   int produced = 0;
 
   @override
@@ -24,14 +34,14 @@ final class _CountingClient extends http.BaseClient {
       for (var i = 0; i < chunks; i++) {
         produced++;
         yield Uint8List(chunkBytes);
-        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(delay);
       }
     }
 
     return http.StreamedResponse(
       body(),
       200,
-      contentLength: chunks * chunkBytes,
+      contentLength: withLength ? chunks * chunkBytes : null,
       headers: {'cache-control': 'max-age=60'},
       request: request,
     );
@@ -436,6 +446,159 @@ void main() {
     });
   }
 
+  for (final stored in [true, false]) {
+    test(
+      'a reader that stops after another one fell behind holds a few MB, '
+      'not the rest of the body${stored ? ' (stored)' : ' (not stored)'}',
+      () async {
+        // 64 MB, slowly enough that much more than a few MB is left when
+        // B stops.
+        final client = _CountingClient(
+          chunks: 1000,
+          delay: const Duration(milliseconds: 1),
+        );
+        final cache = NetCache(
+          client: client,
+          store: MemoryStore(maxBytes: stored ? 128 << 20 : 1024),
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+        );
+        addTearDown(cache.close);
+        final url = Uri.parse('https://example.com/movie');
+        final responses = await Future.wait([
+          cache.send(http.Request('GET', url)),
+          cache.send(http.Request('GET', url)),
+        ]);
+        // B reads while A does not: A falls behind.
+        var b = 0;
+        final doneB = Completer<void>();
+        // Ends with the body.
+        // ignore: cancel_subscriptions
+        final readerB = responses[1].stream.listen(
+          (c) => b += c.length,
+          onDone: doneB.complete,
+        );
+        for (var i = 0; i < 400 && client.produced < 150; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        // A takes what waited, and then the rest from the store, or fails
+        // when the body is not stored; then B stops.
+        var a = 0;
+        Object? failure;
+        final readA = responses[0].stream
+            .forEach((c) => a += c.length)
+            .catchError((Object error) => failure = error);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        debugResetLargestWaitingBytes();
+        readerB.pause();
+        await Future<void>.delayed(const Duration(seconds: 1));
+        expect(debugLargestWaitingBytes, lessThanOrEqualTo(9 * 1024 * 1024));
+        readerB.resume();
+        await doneB.future.timeout(const Duration(seconds: 10));
+        await readA.timeout(const Duration(seconds: 10));
+        expect(b, 1000 * _CountingClient.chunkBytes);
+        if (stored) {
+          expect(a, b);
+        } else {
+          expect(failure, isA<NetCacheNetworkException>());
+        }
+      },
+    );
+  }
+
+  test('a reader that fell behind fails as soon as the body is no longer '
+      'stored, and another reader that pauses goes on', () async {
+    // 64 MB without a Content-Length: written until it exceeds the store.
+    final client = _CountingClient(
+      chunks: 1000,
+      delay: const Duration(milliseconds: 1),
+      withLength: false,
+    );
+    final cache = NetCache(
+      client: client,
+      store: MemoryStore(maxBytes: 20 << 20),
+      memoryMaxBytes: 0,
+      logLevel: LogLevel.none,
+    );
+    addTearDown(cache.close);
+    final url = Uri.parse('https://example.com/movie');
+    final responses = await Future.wait([
+      cache.send(http.Request('GET', url)),
+      cache.send(http.Request('GET', url)),
+    ]);
+    var b = 0;
+    final doneB = Completer<void>();
+    // Ends with the body.
+    // ignore: cancel_subscriptions
+    final readerB = responses[1].stream.listen(
+      (c) => b += c.length,
+      onDone: doneB.complete,
+    );
+    // A falls behind while the body is stored (at about 8 MB), and the
+    // write is dropped later (at 18 MB).
+    for (var i = 0; i < 2000 && client.produced < 400; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    Object? failure;
+    var failedAt = 0;
+    final readA = responses[0].stream.drain<void>().catchError((Object error) {
+      failure = error;
+      failedAt = client.produced;
+    });
+    await readA.timeout(const Duration(seconds: 5));
+    // Long before the end of the download.
+    expect(failure, isA<NetCacheNetworkException>());
+    expect(failedAt, lessThan(900));
+    // B, alone now, pauses and goes on.
+    readerB.pause();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    readerB.resume();
+    await doneB.future.timeout(const Duration(seconds: 20));
+    expect(b, 1000 * _CountingClient.chunkBytes);
+  });
+
+  test('a single reader that has bytes waiting still gets a large chunk '
+      'of a body that is not stored', () async {
+    // A slow app reads several MB that piled up in the socket at once.
+    const small = 1024 * 1024;
+    const large = 9 * 1024 * 1024;
+    final source = StreamController<List<int>>();
+    final client = MockClient.streaming(
+      (request, _) async => http.StreamedResponse(
+        source.stream,
+        200,
+        contentLength: small + large,
+        headers: {'cache-control': 'max-age=60'},
+        request: request,
+      ),
+    );
+    final cache = NetCache(
+      client: client,
+      store: MemoryStore(maxBytes: 1024),
+      memoryMaxBytes: 0,
+    );
+    addTearDown(cache.close);
+    final response = await cache.send(
+      http.Request('GET', Uri.parse('https://example.com/big')),
+    );
+    var received = 0;
+    // Cancelled by asFuture when the body ends.
+    // ignore: cancel_subscriptions
+    final subscription = response.stream.listen(
+      (chunk) => received += chunk.length,
+    )..pause();
+    // The first chunk waits for the paused reader when the large one
+    // arrives.
+    source.add(Uint8List(small));
+    await Future<void>.delayed(Duration.zero);
+    source.add(Uint8List(large));
+    unawaited(source.close());
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    subscription.resume();
+    await subscription.asFuture<void>().timeout(const Duration(seconds: 5));
+    expect(received, small + large);
+  });
+
   for (final storeBytes in [0, 64 << 20]) {
     final stored = storeBytes > 0;
     test('a reader that stops reading stops the download'
@@ -590,22 +753,28 @@ void main() {
 
     test('goes on with a slow 200 whose skipped part takes longer than the '
         'idle timeout', () async {
-      final client = _ContinueClient(
-        (request, path, _) => http.StreamedResponse(
+      final client = _ContinueClient((request, path, _) {
+        // The part received before the pause (at least the 4 MB that wait
+        // for the paused reader, 64 chunks) arrives slowly again: about
+        // 2 s in all, with gaps far below the idle timeout.
+        var chunks = 0;
+        return http.StreamedResponse(
           _MediaClient.bodyOf(path, 0).asyncMap((chunk) async {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
+            if (chunks++ < 100) {
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            }
             return chunk;
           }),
           200,
           contentLength: _MediaClient.length,
           headers: {'etag': '"v1"'},
           request: request,
-        ),
-      );
+        );
+      });
       final cache = NetCache(
         client: client,
         memoryMaxBytes: 0,
-        idleTimeout: const Duration(milliseconds: 500),
+        idleTimeout: const Duration(seconds: 1),
       );
       addTearDown(cache.close);
       final body = await _readPausedOnce(

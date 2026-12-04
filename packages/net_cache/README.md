@@ -10,7 +10,8 @@ it becomes stale, and still available when the device is offline.
   RFC 5861 (`stale-while-revalidate`, `stale-if-error`), RFC 8246
   (`immutable`) and the range requests of RFC 9110.
 - Memory store on every platform, including the web; disk store (files
-  only, no database) on Android, iOS, macOS, Windows and Linux.
+  only, no database) on Android, iOS, macOS, Windows and Linux; IndexedDB
+  store on the web (`package:net_cache/web.dart`).
 - Offline fallback to stale responses, with the reason in the result.
 - Request coalescing, connection limits, timeouts, cancellation and
   optional retries.
@@ -23,8 +24,14 @@ it becomes stale, and still available when the device is offline.
 - Works with any `http.Client`: `IOClient`, `BrowserClient`, the native
   clients of [`net_http`](https://pub.dev/packages/net_http), or your own wrapper.
 
-**Requirements:** Flutter 3.50 or later, or a Dart program. No native
-code.
+**Requirements:** Flutter 3.50 or later, or a Dart program (Dart 3.14 or
+later). No native code. A macOS app needs the
+`com.apple.security.network.client` entitlement in
+`macos/Runner/DebugProfile.entitlements` and `Release.entitlements` to
+reach the network. A Flutter app for Android needs
+`<uses-permission android:name="android.permission.INTERNET"/>` in
+`android/app/src/main/AndroidManifest.xml` for release builds (Flutter's
+template has it only in the debug and profile manifests).
 
 > **Status:** 0.1.x. Breaking changes come with a new minor version
 > (0.2.0).
@@ -50,6 +57,7 @@ code.
 - [Disk store](#disk-store)
   - [Encryption](#encryption)
 - [Performance](#performance)
+  - [Pauses of the event loop](#pauses-of-the-event-loop)
 - [Native HTTP clients](#native-http-clients)
 - [Other HTTP clients](#other-http-clients)
 - [Testing](#testing)
@@ -60,7 +68,7 @@ code.
 ## Getting started
 
 ```sh
-dart pub add net_cache
+dart pub add net_cache # flutter pub add net_cache in a Flutter app
 ```
 
 ```dart
@@ -78,6 +86,9 @@ final cache = NetCache(
   store: DiskStore(Directory('/path/to/cache'), maxBytes: 100 * 1024 * 1024),
 );
 ```
+
+In a Flutter app, take the directory from `getApplicationCacheDirectory()`
+of `path_provider`.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
@@ -112,12 +123,20 @@ await cache.clearAuthorized();
 Otherwise a URL that answers for the current user (such as a profile API)
 can return the previous user's stored response, unless the server sends
 `Vary: Authorization`. Requests still in progress do not store their
-responses after this call.
+responses after this call. A stored response that an authorized request
+revalidates, and a download that an authorized request started and
+another one continues, count as authorized too.
 
 `storeAuthorizedResponses` chooses where these responses go:
 `AuthorizedStorage.store` (the default; on disk with a `DiskStore`),
 `AuthorizedStorage.memoryOnly` (never written to the device; for API data
-that must not stay on it) or `AuthorizedStorage.none`. A shared cache
+that must not stay on it) or `AuthorizedStorage.none`. With the last two,
+an authorized download keeps no partial body. A stored response that an
+authorized request revalidates moves to memory with `memoryOnly`, and
+stays as it was with `none`. With `memoryOnly`, one too large for memory
+stays as it was, unless it was stored for an authorized request (with
+`store`): that one is removed, and a GET that revalidated it downloads it
+again. A shared cache
 (see [Shared cache](#shared-cache)) uses neither this setting nor
 `clearAuthorized`.
 
@@ -328,9 +347,9 @@ entry. `cache.stats` counts hits, misses, revalidations, stale
 responses and bytes; `resetStats()` starts again. The package sends
 nothing anywhere.
 
-A successful POST, PUT, PATCH or DELETE invalidates the stored responses
-of its URL, and of the `Location` and `Content-Location` URLs of the same
-origin.
+A POST, PUT, PATCH, DELETE or other unsafe request answered with a 2xx or
+3xx status invalidates the stored responses of its URL, and of the
+`Location` and `Content-Location` URLs of the same origin.
 
 ## Files
 
@@ -340,7 +359,7 @@ a path:
 
 ```dart
 final file = await cache.getFile(Uri.parse('https://example.com/movie'));
-print(file.file.path); // .../<sha-256>.mp4
+print(file.file.path); // .../<sha-256>-<version>.mp4
 
 cache.download(Uri.parse('https://example.com/manual.pdf')).listen((p) {
   print(p.fraction);
@@ -350,19 +369,23 @@ cache.download(Uri.parse('https://example.com/manual.pdf')).listen((p) {
 
 A returned file is not evicted for 24 hours (`protectFor`), or until
 `release()` is called. When the response is fetched again with a new body,
-the new body replaces the file under the same name: opening the path again
-reads the new body, while a file already open keeps reading the old one
-(on Android, iOS, macOS and Linux). Copy the file to keep its content as
-it is. It still counts toward `maxBytes`, so the store can
-be over its limit while files are in use; call `release()` when done. Cancelling the `download` subscription cancels the
-download.
+the new body goes to a new file, and the returned one keeps its content
+until `release()` is called, or until the next `getFile` that returns a
+stored file, or the next trim (run every few hours), after `protectFor`
+ends. It is deleted then (or when the store opens again, if it closed
+meanwhile). Copy the file to keep it longer. It still counts toward
+`maxBytes`, so the store can be over its limit while files are in use;
+call `release()` when done. Cancelling the `download` subscription cancels
+the download.
 
 A 2xx response that is not stored as a file (`no-store`, larger than the
 store, `AuthorizedStorage.none` or `memoryOnly`, a `MemoryStore`, ...)
 still gives a file: a temporary one, outside the cache, with
 `isTemporary: true` and the reason in `notStoredReason`. It is not reused
-for other requests and does not count toward the store's size.
-`release()` deletes it; files left over are deleted after 24 hours
+for other requests and does not count toward the store's size. **So a
+`no-store` response is written to the device too.** When it must not be,
+read the body as a stream with `cache.send` instead. `release()` deletes
+the temporary file; files left over are deleted after 24 hours
 (`temporaryFileLifetime`) by a later call, and when a `DiskStore` on the
 same directory opens. Without a `DiskStore`, temporary files go to
 `net_cache_files` in the user's cache directory on Linux
@@ -370,14 +393,12 @@ same directory opens. Without a `DiskStore`, temporary files go to
 is shared by every user, and in the system's temporary directory elsewhere
 (of the user on macOS and Windows, of the app on Android and iOS). On
 Linux only the user can open that directory; when the name is taken by
-something else, or without a home directory, each run uses a new
-directory that only the user can open in the system's temporary
-directory, and files that a run left there are removed by the system's
-own cleanup of that directory. **So a `no-store` response is written to the device
-too.** When it must not be, read the body as a stream with `cache.send`
-instead. Other statuses throw `NetCacheHttpStatusException` without writing a file,
-and a file that cannot be written (for example on a full disk) throws
-`NetCacheStoreException`.
+something else, or without a home directory, each run uses a new directory
+that only the user can open in the system's temporary directory, and files
+that a run left there are removed by the system's own cleanup of that
+directory. Other statuses throw `NetCacheHttpStatusException` without
+writing a file, and a file that cannot be written (for example on a full
+disk) throws `NetCacheStoreException`.
 
 ## Video and audio players
 
@@ -451,10 +472,16 @@ the end plays again without the network.
 AppLifecycleListener(onResume: () => proxy.ensureRunning());
 ```
 
-The system blocks plain HTTP by default, even to 127.0.0.1. Without the
-settings below, the player does not play (it reports a network error).
+Plain HTTP to 127.0.0.1 is blocked by default on iOS 17 and macOS 14
+and later (App Transport Security no longer allows IP addresses), and on
+Android 9 to 16 for apps targeting API 28 or later (from Android 17, a
+default configuration allows it for localhost when the app defines none).
+A macOS app in the App Sandbox also needs an entitlement to accept
+connections. Without the settings below, the player does not play (it
+reports a network error).
 
-- **iOS:** in `ios/Runner/Info.plist`:
+- **iOS and macOS:** in `ios/Runner/Info.plist` and
+  `macos/Runner/Info.plist`:
 
   ```xml
   <key>NSAppTransportSecurity</key>
@@ -464,7 +491,7 @@ settings below, the player does not play (it reports a network error).
   </dict>
   ```
 
-- **Android (API 28 and later):** in
+- **Android (apps targeting API 28 or later):** in
   `android/app/src/main/res/xml/network_security_config.xml`, referenced
   by `android:networkSecurityConfig="@xml/network_security_config"` on the
   `<application>` element of `AndroidManifest.xml`:
@@ -475,6 +502,18 @@ settings below, the player does not play (it reports a network error).
       <domain includeSubdomains="false">127.0.0.1</domain>
     </domain-config>
   </network-security-config>
+  ```
+
+- **macOS, also:** in `macos/Runner/DebugProfile.entitlements` and
+  `macos/Runner/Release.entitlements` (Flutter's template has
+  `network.server` only in `DebugProfile.entitlements`, and
+  `network.client` in neither):
+
+  ```xml
+  <key>com.apple.security.network.server</key>
+  <true/>
+  <key>com.apple.security.network.client</key>
+  <true/>
   ```
 
 `close()` stops the server and the requests in progress (a part that can be
@@ -502,8 +541,8 @@ continued is kept).
   cross-origin request need CORS permission from the server. A body that
   keeps its connection frees a place in the limits but not in the HTTP
   client's own limit of connections per host (NSURLSession's
-  `httpMaximumConnectionsPerHost`, 4 on iOS and 6 on macOS by default; 6
-  in browsers over HTTP/1.1): over HTTP/1.1, once that limit is reached,
+  `httpMaximumConnectionsPerHost`, 6 by default; 6 in browsers; both
+  over HTTP/1.1 only): over HTTP/1.1, once that limit is reached,
   another request to the host waits until a paused body is read or
   cancelled, and fails with `NetCacheTimeoutException` when
   `responseTimeout` passes first. With net_http, the option
@@ -532,7 +571,7 @@ continued is kept).
   toward the store's size, is evicted after the entries past their
   eviction time and before the others, and is removed 24 hours after its
   last bytes. `DiskStore` keeps partial bodies across restarts; the memory
-  layer and `MemoryStore` do not. `ResumeOptions` sets the minimum and the
+  layer, `MemoryStore` and `IndexedDbStore` do not. `ResumeOptions` sets the minimum and the
   lifetime (`ResumeOptions.none` turns it off). A request with its own
   `Range` header is never continued this way.
 - **Retries.** With `RetryOptions(maxRetries: n)`, network errors,
@@ -575,9 +614,8 @@ final cache = NetCache(
 ```
 
 A `NetLogRecord` has the level, message, package name, time, error and
-stack trace. `net_image` and `net_svg` use the same levels and record
-(their package names are `net_image` and `net_svg`), and `net_http` has
-settings of the same form. In `dart:developer`, every package uses level
+stack trace. `net_image` uses the same levels and record (package name
+`net_image`), and `net_http` has settings of the same form. In `dart:developer`, every package uses level
 1000 for errors, 900 for warnings, 800 for info and 500 for debug. A
 `DiskStore` takes its own `logLevel` and `onLog` for the warning when it
 falls back to memory.
@@ -594,9 +632,9 @@ Among others:
 
 - Only GET responses are stored, and POST responses when the request
   asks for it (see [Read-only POST](#read-only-post)); HEAD updates the
-  headers of a stored response. Other methods are sent as they are, and a
-  successful POST, PUT, PATCH or DELETE invalidates the stored responses of
-  its URL.
+  headers of a stored response. Other methods are sent as they are, and an
+  unsafe request (POST, PUT, PATCH, DELETE or another) answered with a 2xx
+  or 3xx status invalidates the stored responses of its URL.
 - 200, 203, 204, 300, 301 and 308 are stored without explicit freshness
   (with heuristic freshness); other statuses only with `max-age` or
   `Expires` (or `s-maxage` in a shared cache). A 404 or 410 without
@@ -606,14 +644,19 @@ Among others:
   `entries` do not list it. A 404 or 410 removes the stored response.
 - `max-age` wins over `Expires`; an invalid `Expires` means already
   expired; `max-age=0` means revalidate before each use. The age follows
-  section 4.2.3, so a wrong device clock does not break it.
+  section 4.2.3: a device clock that is behind does not keep responses
+  fresh for longer; one that is ahead makes them stale sooner, never
+  stale responses fresh.
 - A response served from the cache without asking the server has an `Age`
-  header with its current age in seconds (section 5.1), replacing the
-  stored one. Network and revalidated responses keep the `Age` the server
+  header with its current age in seconds (sections 4 and 5.1), replacing
+  the stored one. Network and revalidated responses keep the `Age` the server
   or a proxy sent. No `Warning` header is added; use `cacheInfo` in code.
 - Revalidation sends `If-None-Match` and `If-Modified-Since`; a 304
   updates the stored headers; a 304 with another `ETag` triggers a full
   request.
+- `immutable` (RFC 8246) needs nothing more: a fresh response is never
+  revalidated, with or without it, and `CachePolicy.revalidate` and
+  `reload` ask the network whatever it says.
 - `Vary` keeps one entry per variant; `Vary: *` is never matched.
 - `private` responses are stored; `s-maxage` and `proxy-revalidate` are
   ignored, unless the cache is shared.
@@ -664,8 +707,11 @@ rules of RFC 9111 for shared caches:
 - The browser has its own HTTP cache under `fetch`. It turns 304 responses
   into 200 responses, so `revalidated` is not always reported, and the
   browser's cache may answer before `net_cache` asks the network.
-- CORS hides response headers such as `ETag` unless the server lists them
-  in `Access-Control-Expose-Headers`; `Last-Modified` alone works.
+- CORS hides response headers such as `ETag`, `Date`, `Age` and `Vary`
+  unless the server lists them in `Access-Control-Expose-Headers`.
+  Without `Date` and `Age`, ages count from when the response arrived;
+  without `Vary`, variants are not told apart. `Last-Modified`,
+  `Cache-Control` and `Expires` are always visible.
 - Conditional headers can trigger a CORS preflight, so the cache does not
   send them on the web by default (`conditionalRequests: true` turns them
   on) and leaves revalidation to the browser.
@@ -715,9 +761,9 @@ rules of RFC 9111 for shared caches:
 
 ## Disk store
 
-- Bodies are files named by the SHA-256 of the key, and the full response
-  headers of each entry are in a small file of their own, read together
-  with the body. Memory and the append-only index hold only what caching
+- Bodies are files named by the SHA-256 of the key and a version, and
+  the full response headers of each entry are in a small file of their
+  own, read together with the body. Memory and the append-only index hold only what caching
   decisions need (the status, the headers that freshness, validation and
   `Vary` use, times, size), a few hundred bytes per entry.
 - Each index record has a length and a checksum, so a record cut off by
@@ -729,6 +775,16 @@ rules of RFC 9111 for shared caches:
 - Writes go to a temporary file that is renamed into place; a damaged
   index record or a missing body or headers file is discarded (and
   downloaded again) instead of failing.
+- Each version of an entry has its own body and headers files. Storing
+  an entry again writes new files and leaves the version before whole: a
+  response read from the store gets the headers and the body of the
+  version it started with, also when the entry is stored again or
+  removed before its body is read. The files of a version are deleted
+  when no read uses them (and, for a replaced version, once the index
+  file has the new one, so that an app that ends meanwhile still finds
+  the version before). A response whose body is dropped unread gives
+  them back when it is garbage-collected; read or cancel bodies to free
+  them at once.
 - One store per directory: a second store fails with `NetCacheStoreLockedException`, or,
   with `fallbackToMemory: true`, works in memory, logs a warning and calls
   `onError`; `await store.isDiskAvailable()` tells which. Within an
@@ -740,7 +796,13 @@ rules of RFC 9111 for shared caches:
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock until the app restarts; with `fallbackToMemory: true`
   the store works in memory meanwhile, and the warning says why.
-- The operating system may delete a cache directory when space is low.
+- The operating system may delete a cache directory when space is low,
+  also while the app runs. The store then makes its directories (and its
+  index) again: the responses being written at that moment are passed on
+  but not stored (`onError` gets the errors), and the entries whose files
+  went are downloaded again. On Android, iOS, macOS and Linux it locks
+  the directory again; if a store of another process opened it meanwhile,
+  it works in memory until the app restarts.
 - Native HTTP clients work only in the isolate that created them; create a
   client and a cache in each isolate.
 
@@ -751,8 +813,11 @@ response headers, and each record of its index (which holds the URLs and
 validators). Its file names are an HMAC-SHA256 of the entry ids, without
 extensions, so they do not tell which URLs were cached. An
 `IndexedDbStore` with a `cipher` does the same with its records and their
-keys. The memory layer
-and `MemoryStore` keep their data in memory unencrypted.
+keys. Each encrypted body (and headers file of a `DiskStore`) starts,
+before encryption, with a digest of its entry id: data moved from one
+entry to another fails to read, and the entry is removed like one that
+fails to decrypt. The memory layer and `MemoryStore` keep their data in
+memory unencrypted.
 
 `net_cache` has no encryption of its own: the app implements
 `StoreCipher` with the algorithm and the key it chooses.
@@ -1091,6 +1156,9 @@ the body from the start by default, so a store that can seek should
 override it, and `evictionCandidates` sorts every entry by default, so a
 store with many entries should keep them in eviction order and return true
 from `keepsEvictionOrder`.
+`openRead` and `openReadRange` set `StoredResponse.replacedBy` when the
+entry was stored again since it was read, so that the cache serves the
+body with the headers it belongs to.
 `checkStoreConformance` checks all of them, including the eviction order.
 
 To keep the received part of interrupted downloads, a store returns true

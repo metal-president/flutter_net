@@ -8,8 +8,9 @@ Decoding happens in the first frame of a `NetImage` with a `blurHash`, so
 it has a limit: 1 ms for a string decoded to 32 × 32 pixels. A result over
 the limit is marked.
 
-Numbers to publish come from a release build (AOT) on a mid-range Android
-phone, and an iPhone if possible, never from `dart run` (JIT).
+Numbers to publish come from a profile build (AOT, as in a release build)
+on a mid-range Android phone, and an iPhone if possible, never from
+`dart run` (JIT).
 
 ## On a phone
 

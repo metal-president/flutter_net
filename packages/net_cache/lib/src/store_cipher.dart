@@ -12,8 +12,11 @@ import 'dart:typed_data';
 /// The store encrypts the bodies, the response headers and each record of
 /// its index (which hold the URLs and validators), and names its files
 /// with an HMAC-SHA256 of the entry id with [nameKey], so that the file
-/// names do not tell which URLs were cached. Data that fails to decrypt is
-/// treated as missing: the entry is removed, with a warning in the log.
+/// names do not tell which URLs were cached. Each encrypted body (and
+/// headers file) starts, before encryption, with a digest of its entry id,
+/// so that data moved from one entry to another fails to read. Data that
+/// fails to decrypt is treated as missing: the entry is removed, with a
+/// warning in the log.
 /// Partial bodies of interrupted downloads are not kept.
 ///
 /// A large index is decrypted in another isolate when the cipher can be

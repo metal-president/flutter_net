@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'cache_entry.dart';
 import 'memory_store.dart';
+import 'staged_writer.dart' as staged;
+import 'staged_writer.dart' show StagedCacheWriter;
 import 'store.dart';
 
 /// A store that keeps the entries of authorized requests in memory and the
@@ -176,8 +179,70 @@ final class SplitStore extends CacheStore {
   }
 
   @override
-  Future<void> update(CacheEntry entry) async =>
-      (await _holder(entry.id)).update(entry);
+  Future<void> update(CacheEntry entry) async {
+    if (await _memory.get(entry.id) != null) return _memory.update(entry);
+    // An authorized entry is never kept by [main]: it moves to memory with
+    // [readToMove] and [move] (see AuthorizedStorage.memoryOnly). One that
+    // could not move (left by another setting) is removed.
+    if (entry.authorized) {
+      final current = await main.get(entry.id);
+      if (current == null) return;
+      await main.remove(entry.id);
+      onEvicted(current);
+      return;
+    }
+    return main.update(entry);
+  }
+
+  /// The body of [stored], an entry of [main] that an authorized request
+  /// revalidated, to [move] it to memory: read before the cache's write
+  /// lock, since reading may wait for a file that a write holds. Null when
+  /// the entry is in memory already, or when it stays as it is in [main]:
+  /// replaced meanwhile, gone, or too large for memory.
+  Future<Uint8List?> readToMove(CacheEntry stored) {
+    // One read at a time (each body is at most [memoryBytes]); the bodies
+    // read are held until they are moved.
+    final previous = _reading;
+    final done = Completer<void>();
+    _reading = done.future;
+    return previous
+        .then((_) => _readToMove(stored))
+        .whenComplete(done.complete);
+  }
+
+  Future<void> _reading = Future.value();
+
+  Future<Uint8List?> _readToMove(CacheEntry stored) async {
+    if (await _memory.get(stored.id) != null) return null;
+    final current = await main.get(stored.id);
+    if (current == null ||
+        current.storedAt != stored.storedAt ||
+        current.digest != stored.digest ||
+        current.size > memoryBytes) {
+      return null;
+    }
+    final read = await main.openRead(current);
+    if (read == null) return null;
+    if (read.replacedBy != null) {
+      read.body.listen(null).cancel().ignore();
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in read.body) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  /// Moves [entry], authorized now, from [main] to memory with [body] (see
+  /// [readToMove]).
+  Future<void> move(CacheEntry entry, Uint8List body) async {
+    final writer = await _memory.openWrite(entry);
+    writer.add(body);
+    await writer.commit(entry);
+    await main.remove(entry.id);
+    await _fitMemory(keep: entry.id);
+  }
 
   @override
   Future<void> touch(String id, DateTime time) async =>
@@ -240,7 +305,7 @@ final class SplitStore extends CacheStore {
   }
 }
 
-final class _SplitWriter implements CacheWriter {
+final class _SplitWriter implements StagedCacheWriter {
   _SplitWriter(this._writer, this._afterCommit);
 
   final CacheWriter _writer;
@@ -255,6 +320,9 @@ final class _SplitWriter implements CacheWriter {
     await _afterCommit();
     return committed;
   }
+
+  @override
+  Future<void> finishWriting() => staged.finishWriting(_writer);
 
   @override
   Future<void> abort() => _writer.abort();
