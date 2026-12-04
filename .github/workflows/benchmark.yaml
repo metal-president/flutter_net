@@ -1,0 +1,92 @@
+name: Benchmark
+
+# The disk store benchmarks of net_cache (packages/net_cache/benchmark),
+# compared with the previous run on main. The benchmark runs three times and
+# each result is the median of the runs. A result at least 30% slower, or
+# over its limit (the 99th percentile of the slices of the cache's work,
+# index memory per entry), gives a warning on the run and its summary; the
+# longest slices and event-loop pauses, which include garbage collection,
+# and the slices of entries(), which builds every entry at once, are shown
+# for reference only. The job
+# never fails for it, since shared runners vary. Each run on main becomes the next reference, and the weekly
+# run keeps it from expiring.
+on:
+  push:
+    branches: [main]
+    paths:
+      - packages/net_cache/**
+      - .github/workflows/benchmark.yaml
+  pull_request:
+    paths:
+      - packages/net_cache/**
+      - .github/workflows/benchmark.yaml
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  disk-store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      - name: Run the benchmarks
+        working-directory: packages/net_cache/benchmark
+        run: |
+          dart compile exe bin/benchmark.dart -o "$RUNNER_TEMP/benchmark"
+          for run in 1 2 3; do
+            "$RUNNER_TEMP/benchmark" --json "$RUNNER_TEMP/run$run.json"
+          done
+      # The results of the latest run on main (pull requests can read the
+      # caches of main). A re-run would find its own first attempt, so it
+      # compares with nothing.
+      - name: Restore the previous results on main
+        if: github.run_attempt == 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: benchmark-main
+          key: benchmark-main-${{ github.run_id }}
+          restore-keys: benchmark-main-
+      - name: Compare with main
+        working-directory: packages/net_cache/benchmark
+        run: |
+          set -o pipefail
+          dart run bin/compare.dart \
+            --out "$RUNNER_TEMP/results.json" \
+            --previous "$GITHUB_WORKSPACE/benchmark-main/results.json" \
+            "$RUNNER_TEMP/run1.json" "$RUNNER_TEMP/run2.json" \
+            "$RUNNER_TEMP/run3.json" \
+            | tee "$RUNNER_TEMP/table.md"
+          {
+            echo "## Disk store benchmarks"
+            echo
+            grep -v '^::' "$RUNNER_TEMP/table.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-results
+          path: ${{ runner.temp }}/results.json
+      - name: Keep the results for the next comparison
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p benchmark-main
+          cp "$RUNNER_TEMP/results.json" benchmark-main/results.json
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: benchmark-main
+          key: benchmark-main-${{ github.run_id }}-${{ github.run_attempt }}

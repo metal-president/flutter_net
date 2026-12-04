@@ -1,0 +1,109 @@
+name: Weekly
+
+# The analysis, the tests, the README code examples and the example builds
+# on the latest Flutter beta, once a week and on demand, to find breaking
+# changes before they reach a stable release. Pull request CI runs on the
+# stable version in .fvmrc only.
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze-test-beta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: beta
+      - run: flutter --version
+      - run: flutter pub get
+      - run: dart analyze --fatal-infos
+      - name: Check README code examples
+        run: dart run tool/check_readme_snippets.dart
+      - name: Test every package and example that has tests
+        run: |
+          for dir in packages/*/ packages/*/example/; do
+            if [ -d "$dir/test" ]; then
+              if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
+                (cd "$dir" && flutter test)
+              else
+                (cd "$dir" && dart test)
+              fi
+            fi
+          done
+
+  web-beta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: beta
+      - run: flutter --version
+      - run: flutter pub get
+      - run: dart test -p chrome && dart test -p chrome -c dart2wasm
+        working-directory: packages/net_cache
+      - run: flutter test --platform chrome && flutter test --platform chrome --wasm
+        working-directory: packages/net_svg
+      - name: Build the examples (JavaScript and WebAssembly)
+        run: |
+          for dir in packages/net_http/example packages/net_image/example; do
+            (cd "$dir" && flutter build web && flutter build web --wasm)
+          done
+
+  build-android-beta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [net_http, net_image]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: beta
+      - run: flutter --version
+      - run: flutter build apk --debug
+        working-directory: packages/${{ matrix.example }}/example
+
+  build-ios-beta:
+    runs-on: macos-latest
+    # A hung beta toolchain must not hold a macOS runner for hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [net_http, net_image]
+        dependency-manager: [swiftpm, cocoapods]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: beta
+      - run: flutter --version
+      - run: xcodebuild -version
+      - run: flutter config --no-enable-swift-package-manager
+        if: matrix.dependency-manager == 'cocoapods'
+      - run: flutter build ios --debug --no-codesign
+        working-directory: packages/${{ matrix.example }}/example

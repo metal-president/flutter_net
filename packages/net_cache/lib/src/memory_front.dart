@@ -1,0 +1,271 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'cache_entry.dart';
+import 'store.dart';
+
+/// Keeps small bodies of [inner] in memory, so that they are served without
+/// reading the store: the memory layer of `NetCache` (`memoryMaxBytes`).
+///
+/// Bodies of up to 1/8 of [memoryMaxBytes] are kept, least recently used
+/// first out, up to [memoryMaxBytes] in total. Everything else, including
+/// the limits, comes from [inner].
+final class MemoryFrontStore extends CacheStore {
+  /// Creates a memory layer of [memoryMaxBytes] over [inner].
+  MemoryFrontStore(this.inner, {required this.memoryMaxBytes})
+    : assert(memoryMaxBytes > 0, 'memoryMaxBytes must be positive');
+
+  /// The store behind the memory layer.
+  final CacheStore inner;
+
+  /// The most bytes of bodies kept in memory.
+  final int memoryMaxBytes;
+
+  final _bodies = <String, _Body>{};
+  int _bytes = 0;
+
+  /// The bytes of bodies kept in memory.
+  int get memoryBytes => _bytes;
+
+  int get _largest => memoryMaxBytes ~/ 8;
+
+  @override
+  int get maxBytes => inner.maxBytes;
+
+  @override
+  int? get maxEntries => inner.maxEntries;
+
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+
+  void _keep(CacheEntry entry, Map<String, String> headers, Uint8List bytes) {
+    if (bytes.length > _largest || bytes.length != entry.size) return;
+    _forget(entry.id);
+    _bodies[entry.id] = _Body(entry.storedAt, headers, bytes);
+    _bytes += bytes.length;
+    while (_bytes > memoryMaxBytes && _bodies.isNotEmpty) {
+      _forget(_bodies.keys.first);
+    }
+  }
+
+  void _forget(String id) {
+    final body = _bodies.remove(id);
+    if (body != null) _bytes -= body.bytes.length;
+  }
+
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+
+  @override
+  Future<List<String>> findIds(bool Function(EntrySummary entry) test) =>
+      inner.findIds(test);
+
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) async {
+    final kept = _bodies.remove(entry.id);
+    if (kept != null) {
+      // The same body while the entry has the same storedAt and size.
+      if (kept.storedAt == entry.storedAt && kept.bytes.length == entry.size) {
+        _bodies[entry.id] = kept;
+        return StoredResponse(kept.headers, Stream.value(kept.bytes));
+      }
+      _bytes -= kept.bytes.length;
+    }
+    final stored = await inner.openRead(entry);
+    if (stored == null || stored.replacedBy != null || entry.size > _largest) {
+      return stored;
+    }
+    return StoredResponse(
+      stored.headers,
+      _keepWhileReading(stored.body, entry, stored.headers),
+    );
+  }
+
+  @override
+  Future<StoredResponse?> openReadRange(
+    CacheEntry entry,
+    int start,
+    int end,
+  ) async {
+    final kept = _bodies.remove(entry.id);
+    if (kept != null) {
+      if (kept.storedAt == entry.storedAt && kept.bytes.length == entry.size) {
+        _bodies[entry.id] = kept;
+        return StoredResponse(
+          kept.headers,
+          Stream.value(Uint8List.sublistView(kept.bytes, start, end)),
+        );
+      }
+      _bytes -= kept.bytes.length;
+    }
+    return inner.openReadRange(entry, start, end);
+  }
+
+  @override
+  Future<Map<String, String>?> readHeaders(CacheEntry entry) async {
+    final kept = _bodies[entry.id];
+    if (kept != null && kept.storedAt == entry.storedAt) return kept.headers;
+    return inner.readHeaders(entry);
+  }
+
+  Stream<List<int>> _keepWhileReading(
+    Stream<List<int>> stream,
+    CacheEntry entry,
+    Map<String, String> headers,
+  ) async* {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      builder.add(chunk);
+      yield chunk;
+    }
+    _keep(entry, headers, builder.takeBytes());
+  }
+
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) async =>
+      _FrontWriter(this, await inner.openWrite(entry));
+
+  // Partial bodies are kept by the inner store only.
+
+  @override
+  bool get keepsPartialBodies => inner.keepsPartialBodies;
+
+  @override
+  Future<bool> keepPartial(CacheWriter writer, CacheEntry partial) =>
+      writer is _FrontWriter
+      ? inner.keepPartial(writer._inner, partial)
+      : super.keepPartial(writer, partial);
+
+  @override
+  Future<CacheEntry?> partialBody(String key) => inner.partialBody(key);
+
+  @override
+  Future<List<CacheEntry>> partialBodies() => inner.partialBodies();
+
+  @override
+  Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) =>
+      inner.openReadPartial(partial);
+
+  @override
+  Future<CacheWriter> openWriteAfterPartial(
+    CacheEntry entry,
+    CacheEntry partial,
+  ) async => _FrontWriter(
+    this,
+    await inner.openWriteAfterPartial(entry, partial),
+    // The bytes of the partial body are not added: not kept in memory.
+    keepInMemory: false,
+  );
+
+  @override
+  Future<void> removePartial(String key) => inner.removePartial(key);
+
+  @override
+  Future<void> update(CacheEntry entry) async {
+    await inner.update(entry);
+    // A 304 keeps the body; the stored time and headers may change.
+    final kept = _bodies[entry.id];
+    if (kept != null) {
+      final headers = entry.hasAllHeaders
+          ? entry.headers
+          : {
+              for (final MapEntry(:key, :value) in kept.headers.entries)
+                if (!CacheEntry.indexedHeaders.contains(key)) key: value,
+              ...entry.headers,
+            };
+      _bodies[entry.id] = _Body(entry.storedAt, headers, kept.bytes);
+    }
+  }
+
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  @override
+  Future<void> remove(String id) async {
+    _forget(id);
+    await inner.remove(id);
+  }
+
+  @override
+  Future<void> clear() async {
+    _bodies.clear();
+    _bytes = 0;
+    await inner.clear();
+  }
+
+  @override
+  bool get keepsEvictionOrder => inner.keepsEvictionOrder;
+
+  @override
+  Future<List<EvictionCandidate>> evictionCandidates({
+    required int count,
+    required DateTime now,
+    Set<String> skip = const {},
+  }) => inner.evictionCandidates(count: count, now: now, skip: skip);
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+
+  @override
+  Future<int> entryCount() => inner.entryCount();
+
+  @override
+  Future<void> flush() => inner.flush();
+
+  @override
+  Future<void> close() async {
+    _bodies.clear();
+    _bytes = 0;
+    await inner.close();
+  }
+}
+
+final class _Body {
+  _Body(this.storedAt, this.headers, this.bytes);
+
+  final DateTime storedAt;
+  final Map<String, String> headers;
+  final Uint8List bytes;
+}
+
+final class _FrontWriter implements CacheWriter {
+  _FrontWriter(this._front, this._inner, {bool keepInMemory = true})
+    : _small = keepInMemory ? BytesBuilder() : null;
+
+  final MemoryFrontStore _front;
+  final CacheWriter _inner;
+  BytesBuilder? _small;
+  int _size = 0;
+
+  @override
+  void add(List<int> chunk) {
+    _size += chunk.length;
+    if (_size > _front._largest) {
+      _small = null;
+    } else {
+      _small?.add(chunk);
+    }
+    _inner.add(chunk);
+  }
+
+  @override
+  Future<CacheEntry> commit(CacheEntry entry) async {
+    final committed = await _inner.commit(entry);
+    final small = _small;
+    if (small != null) {
+      _front._keep(committed, entry.headers, small.takeBytes());
+    } else {
+      _front._forget(committed.id);
+    }
+    return committed;
+  }
+
+  @override
+  Future<void> abort() => _inner.abort();
+}

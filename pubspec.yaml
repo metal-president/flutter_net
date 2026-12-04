@@ -1,0 +1,25 @@
+name: flutter_net_workspace
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+
+workspace:
+  - packages/net_cache
+  - packages/net_cache/example
+  - packages/net_cache/benchmark
+  - packages/net_http
+  - packages/net_http/example
+  - packages/net_image
+  - packages/net_image/benchmark
+  - packages/net_image/example
+  - packages/net_svg
+  - packages/net_svg/example
+
+dev_dependencies:
+  # For the lowest versions: older ones, which test allows, do not run on
+  # the current Dart SDK.
+  frontend_server_client: ^4.0.0
+  # For the lowest versions: older ones do not compile with the current Dart
+  # SDK, which breaks the build hook of cupertino_http.
+  platform: ^3.1.0

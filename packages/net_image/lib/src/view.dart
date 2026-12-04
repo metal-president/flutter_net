@@ -1,0 +1,913 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:net_cache/net_cache.dart';
+
+import 'defaults.dart';
+import 'exceptions.dart';
+import 'format.dart';
+import 'global.dart';
+import 'provider.dart';
+import 'registry.dart';
+import 'types.dart';
+
+/// The settings of one image, with every value resolved.
+@immutable
+final class ImageSettings {
+  /// Creates settings.
+  const ImageSettings({
+    required this.placeholder,
+    required this.placeholderBuilder,
+    required this.placeholderDelay,
+    required this.errorBuilder,
+    required this.loadingBuilder,
+    required this.fadeIn,
+    required this.fadeInDuration,
+    required this.fadeInCurve,
+    required this.webFallback,
+  });
+
+  /// See [NetImageDefaultsData.placeholder].
+  final Widget? placeholder;
+
+  /// See [NetImageDefaultsData.placeholderBuilder].
+  final NetImagePlaceholderBuilder? placeholderBuilder;
+
+  /// See [NetImageDefaultsData.placeholderDelay].
+  final Duration placeholderDelay;
+
+  /// See [NetImageDefaultsData.errorBuilder].
+  final NetImageErrorBuilder? errorBuilder;
+
+  /// See [NetImageDefaultsData.loadingBuilder].
+  final NetImageLoadingBuilder? loadingBuilder;
+
+  /// See [NetImageDefaultsData.fadeIn].
+  final NetImageFadeIn fadeIn;
+
+  /// See [NetImageDefaultsData.fadeInDuration].
+  final Duration fadeInDuration;
+
+  /// See [NetImageDefaultsData.fadeInCurve].
+  final Curve fadeInCurve;
+
+  /// See [NetImageDefaultsData.webFallback].
+  final NetImageWebFallback webFallback;
+}
+
+/// How an image is painted: the display arguments of `NetImage`.
+@immutable
+final class ImagePaint {
+  /// Creates paint settings.
+  const ImagePaint({
+    this.width,
+    this.height,
+    this.fit,
+    this.alignment = Alignment.center,
+    this.repeat = ImageRepeat.noRepeat,
+    this.centerSlice,
+    this.matchTextDirection = false,
+    this.color,
+    this.colorBlendMode,
+    this.opacity,
+    this.filterQuality = FilterQuality.medium,
+    this.isAntiAlias = false,
+    this.invertColors = false,
+    this.semanticLabel,
+    this.excludeFromSemantics = false,
+  });
+
+  /// See `Image.width`.
+  final double? width;
+
+  /// See `Image.height`.
+  final double? height;
+
+  /// How the image is inscribed into its box. When null, a raster image is
+  /// drawn as `Image` draws it: `BoxFit.scaleDown` (`BoxFit.fill` with a
+  /// [centerSlice]), so it is never drawn larger than its size; an image of
+  /// an added format such as SVG, which is sharp at any size, uses
+  /// `BoxFit.contain`. A given fit applies to every format. (Through
+  /// `NetImage.provider`, the widget that paints the image chooses.)
+  final BoxFit? fit;
+
+  /// See `Image.alignment`.
+  final AlignmentGeometry alignment;
+
+  /// See `Image.repeat`.
+  final ImageRepeat repeat;
+
+  /// See `Image.centerSlice`.
+  final Rect? centerSlice;
+
+  /// See `Image.matchTextDirection`.
+  final bool matchTextDirection;
+
+  /// See `Image.color`.
+  final Color? color;
+
+  /// See `Image.colorBlendMode`.
+  final BlendMode? colorBlendMode;
+
+  /// See `Image.opacity`.
+  final Animation<double>? opacity;
+
+  /// See `Image.filterQuality`.
+  final FilterQuality filterQuality;
+
+  /// See `Image.isAntiAlias`.
+  final bool isAntiAlias;
+
+  /// See `Image.invertColors`.
+  final bool invertColors;
+
+  /// See `Image.semanticLabel`.
+  final String? semanticLabel;
+
+  /// See `Image.excludeFromSemantics`.
+  final bool excludeFromSemantics;
+}
+
+/// Shows the image of [provider], with placeholder, error, progress,
+/// fade-in, thumbnail and updates.
+class NetImageView extends StatefulWidget {
+  /// Creates a view.
+  const NetImageView({
+    super.key,
+    required this.provider,
+    required this.settings,
+    required this.paint,
+    this.thumbnail,
+    this.showErrorOverThumbnail = false,
+    this.keepOldImageOnUrlChange = false,
+    this.autoUpdate = true,
+    this.onLoad,
+    this.onError,
+  });
+
+  /// The image.
+  final NetImageProvider provider;
+
+  /// The image shown until [provider]'s image is ready, if any.
+  final NetImageProvider? thumbnail;
+
+  /// The resolved settings.
+  final ImageSettings settings;
+
+  /// How the image is painted.
+  final ImagePaint paint;
+
+  /// Whether a failure replaces a shown thumbnail with the error widget.
+  final bool showErrorOverThumbnail;
+
+  /// Whether the old image stays until the new one is ready when
+  /// [provider] changes.
+  final bool keepOldImageOnUrlChange;
+
+  /// Whether the image is replaced when its cache entry is updated.
+  final bool autoUpdate;
+
+  /// Called once the image is shown, with where it came from.
+  final void Function(NetImageLoadInfo info)? onLoad;
+
+  /// Called when loading fails.
+  final void Function(NetImageLoadException error)? onError;
+
+  @override
+  State<NetImageView> createState() => _NetImageViewState();
+}
+
+class _NetImageViewState extends State<NetImageView>
+    with SingleTickerProviderStateMixin
+    implements NetImageClient {
+  late final AnimationController _fade = AnimationController(
+    vsync: this,
+    value: 1,
+  );
+  late final DisposableBuildContext<State<NetImageView>> _scrollContext =
+      DisposableBuildContext<State<NetImageView>>(this);
+  late final ImageStreamListener _listener = ImageStreamListener(
+    _handleImage,
+    onChunk: _handleChunk,
+    onError: _handleError,
+  );
+  late final ImageStreamListener _thumbListener = ImageStreamListener(
+    _handleThumbnail,
+    onError: (_, _) {},
+  );
+
+  ImageStream? _stream;
+  NetImageKey? _key;
+  ImageInfo? _info;
+  ImageInfo? _previous;
+  ImageStream? _thumbStream;
+  NetImageKey? _thumbKey;
+  ImageInfo? _thumb;
+  bool _firstFrame = false;
+  bool _resolving = false;
+  NetImageSource? _source;
+  NetImageLoadException? _error;
+  bool _keepOnError = false;
+  NetImageProgress? _progress;
+  bool _placeholderVisible = false;
+
+  /// Whether the placeholder stays under the image while it fades in.
+  bool _placeholderUnder = false;
+  Timer? _placeholderTimer;
+  CachePolicy? _policy;
+  bool _htmlFallback = false;
+  final _vectors = Expando<ParsedEntry>();
+
+  /// The images of a registered format, drawn as rasters when their parsed
+  /// image is gone: they keep the fit of the format.
+  final _ofFormat = Expando<bool>();
+  String? _attachedKey;
+  NetCache? _attachedCache;
+
+  // NetImageClient
+
+  @override
+  String? get imageKey => widget.provider.imageKey;
+
+  @override
+  NetCache get imageCache =>
+      NetImageGlobals.cacheFor(widget.provider.cache, widget.provider.mode);
+
+  @override
+  bool get autoUpdate => widget.autoUpdate;
+
+  @override
+  CacheInfo? get shownInfo =>
+      _info == null ? null : _completerOf(_stream)?.cacheInfo;
+
+  @override
+  bool get hasError => _error != null;
+
+  @override
+  void reload({bool revalidate = false, bool keepShown = true}) {
+    if (!mounted) return;
+    PaintingBinding.instance.imageCache.evict(
+      _key ?? widget.provider.keyFor(_configuration),
+    );
+    // A retry after 404 or 410 asks the server again instead of getting the
+    // error the cache remembers.
+    final notFound = switch (_error) {
+      NetImageHttpStatusException(statusCode: 404 || 410) => true,
+      _ => false,
+    };
+    _policy = revalidate || notFound ? CachePolicy.revalidate : null;
+    _keepOnError = keepShown && _info != null;
+    _resolve(keepShown: keepShown);
+    _policy = null;
+  }
+
+  // Lifecycle
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_stream == null && _error == null) _resolve(keepShown: false);
+  }
+
+  @override
+  void didUpdateWidget(NetImageView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.provider != oldWidget.provider) {
+      _keepOnError = false;
+      _resolve(keepShown: widget.keepOldImageOnUrlChange);
+    }
+    if (widget.thumbnail != oldWidget.thumbnail && _info == null) {
+      _resolveThumbnail();
+    }
+  }
+
+  @override
+  void reassemble() {
+    super.reassemble();
+    _resolve(keepShown: true);
+  }
+
+  @override
+  void dispose() {
+    _placeholderTimer?.cancel();
+    _stopListening(_stream, _listener, _key);
+    _stopListening(_thumbStream, _thumbListener, _thumbKey);
+    _detach();
+    _disposeInfo(_info);
+    _disposeInfo(_previous);
+    _disposeInfo(_thumb);
+    _fade.dispose();
+    _scrollContext.dispose();
+    super.dispose();
+  }
+
+  // Resolving
+
+  NetImageStreamCompleter? _completerOf(ImageStream? stream) {
+    final completer = stream?.completer;
+    return completer is NetImageStreamCompleter ? completer : null;
+  }
+
+  /// Removes [listener] from [stream], and cancels the load when nothing
+  /// but the `ImageCache` waits for it.
+  void _stopListening(
+    ImageStream? stream,
+    ImageStreamListener listener,
+    NetImageKey? key,
+  ) {
+    if (stream == null) return;
+    stream.removeListener(listener);
+    final completer = _completerOf(stream);
+    if (completer != null &&
+        key != null &&
+        completer.cacheInfo == null &&
+        completer.error == null &&
+        completer.listenerCount <= 1) {
+      final status = PaintingBinding.instance.imageCache.statusForKey(key);
+      if (status.pending) PaintingBinding.instance.imageCache.evict(key);
+    }
+  }
+
+  void _attach() {
+    final key = imageKey;
+    final cache = imageCache;
+    if (key == _attachedKey && identical(cache, _attachedCache)) return;
+    _detach();
+    if (key == null) return;
+    NetImageRegistry.attach(this, key);
+    _attachedKey = key;
+    _attachedCache = cache;
+  }
+
+  void _detach() {
+    final key = _attachedKey;
+    final cache = _attachedCache;
+    if (key != null && cache != null) NetImageRegistry.detach(this, key, cache);
+    _attachedKey = null;
+    _attachedCache = null;
+  }
+
+  ImageConfiguration get _configuration => createLocalImageConfiguration(
+    context,
+    size: widget.paint.width != null && widget.paint.height != null
+        ? Size(widget.paint.width!, widget.paint.height!)
+        : null,
+  );
+
+  void _resolve({required bool keepShown}) {
+    _attach();
+    final policy = _policy;
+    final provider = policy == null
+        ? widget.provider
+        : widget.provider.copyWith(policy: policy);
+    final previousStream = _stream;
+    _stopListening(previousStream, _listener, _key);
+    _stream = null;
+
+    // What stays on screen until the new image is ready.
+    if (keepShown && _info != null) {
+      _disposeInfo(_previous);
+      _previous = _info;
+    } else if (!keepShown) {
+      _disposeInfo(_previous);
+      _previous = null;
+      _disposeInfo(_info);
+    }
+    _info = null;
+    _firstFrame = false;
+    _source = null;
+    _error = null;
+    _progress = null;
+    _htmlFallback = false;
+
+    if (widget.provider.imageKey == null &&
+        (widget.provider.resolveUrl == null ||
+            widget.provider.cacheKey == null)) {
+      _key = null;
+      _setError(NetImageInvalidUrlException(widget.provider.url));
+      return;
+    }
+    if (kIsWeb && widget.settings.webFallback == NetImageWebFallback.always) {
+      _key = null;
+      _htmlFallback = true;
+      return;
+    }
+
+    _key = provider.keyFor(_configuration);
+    final stream = ScrollAwareImageProvider<NetImageKey>(
+      context: _scrollContext,
+      imageProvider: provider,
+    ).resolve(_configuration);
+    _stream = stream;
+    _resolving = true;
+    try {
+      stream.addListener(_listener);
+    } finally {
+      _resolving = false;
+    }
+    if (_firstFrame) return;
+
+    if (_previous == null) _showVariantIfAny();
+    if (_previous == null && _thumb == null) _resolveThumbnail();
+    _startPlaceholderTimer();
+  }
+
+  /// Shows another decoded size of the same image while this one decodes,
+  /// so that a Hero or a resized layout never shows a blank frame.
+  void _showVariantIfAny() {
+    final key = _key;
+    if (key == null) return;
+    final imageCache = PaintingBinding.instance.imageCache;
+    NetImageKey? best;
+    for (final other in NetImageRegistry.variantsOf(key.cacheKey)) {
+      if (other == key || other.animate != key.animate) continue;
+      final status = imageCache.statusForKey(other);
+      if (status.pending || !(status.keepAlive || status.live)) continue;
+      if (best == null || (other.width ?? 1 << 30) > (best.width ?? 1 << 30)) {
+        best = other;
+      }
+    }
+    if (best == null) return;
+    final completer = imageCache.putIfAbsent(
+      best,
+      () => throw StateError('not cached'),
+      onError: (_, _) {},
+    );
+    if (completer == null) return;
+    ImageInfo? found;
+    final listener = ImageStreamListener((info, _) {
+      found ??= info;
+    });
+    completer
+      ..addListener(listener)
+      ..removeListener(listener);
+    final image = found;
+    if (image != null) {
+      _tagVector(
+        image,
+        completer is NetImageStreamCompleter ? completer : null,
+      );
+      _previous = image;
+    }
+  }
+
+  void _resolveThumbnail() {
+    _stopListening(_thumbStream, _thumbListener, _thumbKey);
+    _thumbStream = null;
+    _thumbKey = null;
+    final thumbnail = widget.thumbnail;
+    if (thumbnail == null || thumbnail.imageKey == null) return;
+    _thumbKey = thumbnail.keyFor(_configuration);
+    final stream = thumbnail.resolve(_configuration);
+    _thumbStream = stream;
+    stream.addListener(_thumbListener);
+  }
+
+  void _startPlaceholderTimer() {
+    _placeholderTimer?.cancel();
+    _placeholderTimer = null;
+    final delay = widget.settings.placeholderDelay;
+    if (delay <= Duration.zero) {
+      _placeholderVisible = true;
+      return;
+    }
+    _placeholderVisible = false;
+    _placeholderTimer = Timer(delay, () {
+      _placeholderTimer = null;
+      if (mounted) setState(() => _placeholderVisible = true);
+    });
+  }
+
+  void _update(VoidCallback change) {
+    if (_resolving || !mounted) {
+      change();
+    } else {
+      setState(change);
+    }
+  }
+
+  // Stream events
+
+  /// Remembers the parsed image of [completer] (a registered format, such
+  /// as SVG) for [info], so that it is drawn as a vector instead of the
+  /// raster of [info].
+  void _tagVector(ImageInfo info, NetImageStreamCompleter? completer) {
+    final entry = completer?.parsed;
+    if (entry == null) return;
+    _ofFormat[info] = true;
+    if (entry.acquire()) _vectors[info] = entry;
+  }
+
+  /// Disposes [info] and ends the use of its parsed image.
+  void _disposeInfo(ImageInfo? info) {
+    if (info == null) return;
+    _vectors[info]?.release();
+    _vectors[info] = null;
+    info.dispose();
+  }
+
+  void _handleImage(ImageInfo info, bool synchronousCall) {
+    final first = !_firstFrame;
+    _firstFrame = true;
+    if (first) _tagVector(info, _completerOf(_stream));
+    var fade = false;
+    CacheInfo? cacheInfo;
+    if (first) {
+      cacheInfo = synchronousCall ? null : _completerOf(_stream)?.cacheInfo;
+      _source = synchronousCall
+          ? NetImageSource.memory
+          : cacheInfo == null
+          ? NetImageSource.network
+          : NetImageSource.fromCache(cacheInfo.source);
+      // Fades only when the image waited for the network: downloaded,
+      // revalidated, or stale after the network failed.
+      final waited =
+          _source == NetImageSource.network ||
+          _source == NetImageSource.revalidated ||
+          cacheInfo?.source == CacheSource.staleIfError;
+      fade =
+          !synchronousCall &&
+          switch (widget.settings.fadeIn) {
+            NetImageFadeIn.always => true,
+            NetImageFadeIn.never => false,
+            NetImageFadeIn.networkOnly => waited,
+          };
+      // Replacing a shown image (update, URL change, thumbnail) cross-fades.
+      if (!synchronousCall &&
+          widget.settings.fadeIn != NetImageFadeIn.never &&
+          (_previous != null || _thumb != null)) {
+        fade = true;
+      }
+    }
+    _update(() {
+      _disposeInfo(_info);
+      _info = info;
+      if (first) {
+        _placeholderUnder =
+            _placeholderVisible &&
+            (_progress == null || widget.settings.loadingBuilder == null);
+        _error = null;
+        _progress = null;
+        _placeholderTimer?.cancel();
+        _placeholderTimer = null;
+        _placeholderVisible = false;
+      }
+    });
+    if (!first) return;
+    if (fade && widget.settings.fadeInDuration > Duration.zero) {
+      _fade.duration = widget.settings.fadeInDuration;
+      // Only while this image is still the one shown: a reload started
+      // during the fade keeps the image as its underlay.
+      _fade.forward(from: 0).whenCompleteOrCancel(() {
+        if (identical(_info, info)) _dropUnderlay();
+      });
+    } else {
+      _fade.value = 1;
+      _dropUnderlay();
+    }
+    widget.onLoad?.call(
+      NetImageLoadInfo(
+        source: _source!,
+        cacheInfo: cacheInfo,
+        format: _vectors[info]?.format.name,
+      ),
+    );
+    if (cacheInfo?.source == CacheSource.staleWhileRevalidate &&
+        widget.autoUpdate) {
+      unawaited(_checkForNewer());
+    }
+  }
+
+  /// The background revalidation of a stale image may finish before the
+  /// image is decoded; then its update event came too early.
+  Future<void> _checkForNewer() async {
+    final key = imageKey;
+    final shown = shownInfo?.storedAt;
+    if (key == null || shown == null) return;
+    try {
+      final current = await imageCache.peek(key);
+      final storedAt = current?.storedAt;
+      if (!mounted || storedAt == null || !storedAt.isAfter(shown)) return;
+      if (shownInfo?.storedAt != shown) return;
+      NetImageRegistry.evictVariants(key);
+      reload();
+    } on Object {
+      // The cache is closed or failed: keep the shown image.
+    }
+  }
+
+  void _dropUnderlay() {
+    if (!mounted) return;
+    if (_placeholderUnder) _update(() => _placeholderUnder = false);
+    if (_previous == null && _thumb == null && _thumbStream == null) return;
+    _update(() {
+      _disposeInfo(_previous);
+      _previous = null;
+      _disposeInfo(_thumb);
+      _thumb = null;
+    });
+    _stopListening(_thumbStream, _thumbListener, _thumbKey);
+    _thumbStream = null;
+    _thumbKey = null;
+  }
+
+  void _handleChunk(ImageChunkEvent event) {
+    if (widget.settings.loadingBuilder == null) return;
+    _update(() {
+      _progress = NetImageProgress(
+        event.cumulativeBytesLoaded,
+        event.expectedTotalBytes,
+      );
+    });
+  }
+
+  void _handleError(Object error, StackTrace? stack) {
+    final converted = convertLoadError(error, widget.provider.uri);
+    if (kIsWeb &&
+        widget.settings.webFallback == NetImageWebFallback.auto &&
+        converted is NetImageNetworkException &&
+        widget.provider.uri != null &&
+        widget.provider.headers == null &&
+        widget.provider.headersBuilder == null) {
+      // Most likely blocked by CORS: let the browser show the image.
+      _update(() => _htmlFallback = true);
+      return;
+    }
+    _setError(converted);
+  }
+
+  void _setError(NetImageLoadException error) {
+    _update(() {
+      _error = error;
+      _progress = null;
+      _placeholderTimer?.cancel();
+      _placeholderTimer = null;
+      if (!_keepOnError) {
+        _fade.value = 1;
+      }
+    });
+    final onError = widget.onError;
+    if (onError != null) {
+      if (_resolving) {
+        scheduleMicrotask(() {
+          if (mounted) onError(error);
+        });
+      } else {
+        onError(error);
+      }
+    }
+  }
+
+  void _handleThumbnail(ImageInfo info, bool synchronousCall) {
+    if (_info != null) {
+      info.dispose();
+      return;
+    }
+    _tagVector(info, _completerOf(_thumbStream));
+    _update(() {
+      _disposeInfo(_thumb);
+      _thumb = info;
+    });
+  }
+
+  void _retry() => reload(keepShown: false);
+
+  // Building
+
+  Widget _raw(ImageInfo info) {
+    final paint = widget.paint;
+    final vector = _vectors[info];
+    if (vector != null && !vector.isDisposed) return _vector(vector.image);
+    return RawImage(
+      image: info.image,
+      debugImageLabel: info.debugLabel,
+      width: paint.width,
+      height: paint.height,
+      scale: info.scale,
+      color: paint.color,
+      opacity: paint.opacity,
+      colorBlendMode: paint.colorBlendMode,
+      fit:
+          paint.fit ??
+          (_ofFormat[info] == true ? BoxFit.contain : _defaultRasterFit(paint)),
+      alignment: paint.alignment,
+      repeat: paint.repeat,
+      centerSlice: paint.centerSlice,
+      matchTextDirection: paint.matchTextDirection,
+      invertColors: paint.invertColors,
+      isAntiAlias: paint.isAntiAlias,
+      filterQuality: paint.filterQuality,
+    );
+  }
+
+  /// The fit of a raster image when none is given, as `Image` has it.
+  static BoxFit _defaultRasterFit(ImagePaint paint) =>
+      paint.centerSlice == null ? BoxFit.scaleDown : BoxFit.fill;
+
+  /// Draws a parsed image (such as SVG) as a vector. The arguments that
+  /// only mean something for raster images (repeat, centerSlice,
+  /// filterQuality, isAntiAlias) are ignored.
+  Widget _vector(ParsedNetImage image) {
+    final paint = widget.paint;
+    final size = image.size;
+    Widget result = FittedBox(
+      fit: paint.fit ?? BoxFit.contain,
+      alignment: paint.alignment,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(
+        width: size.width.isFinite && size.width > 0 ? size.width : 300,
+        height: size.height.isFinite && size.height > 0 ? size.height : 150,
+        child: Builder(builder: image.build),
+      ),
+    );
+    if (paint.matchTextDirection &&
+        Directionality.maybeOf(context) == TextDirection.rtl) {
+      result = Transform.flip(flipX: true, child: result);
+    }
+    final color = paint.color;
+    if (color != null) {
+      result = ColorFiltered(
+        colorFilter: ColorFilter.mode(
+          color,
+          paint.colorBlendMode ?? BlendMode.srcIn,
+        ),
+        child: result,
+      );
+    }
+    if (paint.invertColors) {
+      result = ColorFiltered(
+        colorFilter: const ColorFilter.matrix([
+          -1, 0, 0, 0, 255, //
+          0, -1, 0, 0, 255, //
+          0, 0, -1, 0, 255, //
+          0, 0, 0, 1, 0, //
+        ]),
+        child: result,
+      );
+    }
+    final opacity = paint.opacity;
+    if (opacity != null) {
+      result = FadeTransition(opacity: opacity, child: result);
+    }
+    return SizedBox(width: paint.width, height: paint.height, child: result);
+  }
+
+  Widget _sized(Widget child) => SizedBox(
+    width: widget.paint.width,
+    height: widget.paint.height,
+    child: child,
+  );
+
+  Widget _errorWidget(NetImageLoadException error) {
+    final builder = widget.settings.errorBuilder;
+    return _sized(
+      builder == null
+          ? const _DefaultError()
+          : Builder(builder: (context) => builder(context, error, _retry)),
+    );
+  }
+
+  Widget? _placeholderWidget() {
+    final settings = widget.settings;
+    final progress = _progress;
+    final loading = settings.loadingBuilder;
+    if (progress != null && loading != null) {
+      return _sized(Builder(builder: (context) => loading(context, progress)));
+    }
+    if (!_placeholderVisible) return null;
+    return _placeholderOnly();
+  }
+
+  /// The placeholder or [ImageSettings.placeholderBuilder], if any.
+  Widget? _placeholderOnly() {
+    final settings = widget.settings;
+    final placeholder = settings.placeholder;
+    if (placeholder != null) return _sized(placeholder);
+    final builder = settings.placeholderBuilder;
+    if (builder != null) return _sized(Builder(builder: builder));
+    return null;
+  }
+
+  Widget _htmlImage() {
+    final paint = widget.paint;
+    final url = widget.provider.uri;
+    if (url == null) {
+      return _errorWidget(NetImageInvalidUrlException(widget.provider.url));
+    }
+    return Image(
+      image: NetworkImage(
+        url.toString(),
+        scale: widget.provider.scale,
+        webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
+      ),
+      width: paint.width,
+      height: paint.height,
+      fit: paint.fit,
+      alignment: paint.alignment,
+      repeat: paint.repeat,
+      matchTextDirection: paint.matchTextDirection,
+      excludeFromSemantics: true,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (frame != null && _source == null) {
+          _source = NetImageSource.network;
+          widget.onLoad?.call(
+            const NetImageLoadInfo(
+              source: NetImageSource.network,
+              isHtmlElement: true,
+            ),
+          );
+        }
+        return child;
+      },
+      errorBuilder: (context, error, stack) {
+        final converted = NetImageNetworkException(url, cause: error);
+        if (_error == null) {
+          _error = converted;
+          NetImageGlobals.reportLoadError(converted, null);
+          final onError = widget.onError;
+          if (onError != null) {
+            scheduleMicrotask(() {
+              if (mounted) onError(converted);
+            });
+          }
+        }
+        return _errorWidget(converted);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final error = _error;
+    final info = _info;
+    final underlay = _previous ?? _thumb;
+    Widget result;
+    // The placeholder shown before the image stays under it while it fades
+    // in.
+    final placeholderUnder = underlay == null && _placeholderUnder
+        ? _placeholderOnly()
+        : null;
+    if (_htmlFallback) {
+      result = _htmlImage();
+    } else if (info != null) {
+      final image = _raw(info);
+      if (_fade.value < 1 || _fade.isAnimating) {
+        final faded = FadeTransition(
+          opacity: CurvedAnimation(
+            parent: _fade,
+            curve: widget.settings.fadeInCurve,
+          ),
+          child: image,
+        );
+        result = underlay != null
+            ? Stack(
+                fit: StackFit.passthrough,
+                children: [_raw(underlay), faded],
+              )
+            : placeholderUnder != null
+            ? Stack(
+                fit: StackFit.passthrough,
+                children: [placeholderUnder, faded],
+              )
+            : faded;
+      } else {
+        result = image;
+      }
+    } else if (error != null &&
+        !(underlay != null &&
+            (_keepOnError ||
+                (_thumb != null && !widget.showErrorOverThumbnail)))) {
+      result = _errorWidget(error);
+    } else if (underlay != null) {
+      result = _raw(underlay);
+    } else {
+      result = _placeholderWidget() ?? _sized(const SizedBox.shrink());
+    }
+    final paint = widget.paint;
+    if (paint.excludeFromSemantics) return result;
+    return Semantics(
+      container: paint.semanticLabel != null,
+      image: true,
+      label: paint.semanticLabel ?? '',
+      child: result,
+    );
+  }
+
+  @override
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties
+      ..add(DiagnosticsProperty<NetImageProvider>('provider', widget.provider))
+      ..add(EnumProperty<NetImageSource>('source', _source))
+      ..add(DiagnosticsProperty<NetImageLoadException>('error', _error));
+  }
+}
+
+class _DefaultError extends StatelessWidget {
+  const _DefaultError();
+
+  @override
+  Widget build(BuildContext context) =>
+      const ColoredBox(color: Color(0x14000000));
+}

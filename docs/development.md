@@ -1,0 +1,238 @@
+# Development
+
+## Requirements
+
+- Flutter 3.50 or later. The repository pins the version in `.fvmrc`; with
+  [FVM](https://fvm.app) run `fvm install` once and prefix commands with
+  `fvm` (`fvm flutter ...`, `fvm dart ...`).
+- Xcode for iOS builds, Android Studio (or the Android SDK) and Java 17 for
+  Android builds.
+<!-- repo-specific: requirements -->
+- Chrome for the web tests of `net_cache` (`dart test -p chrome`).
+<!-- /repo-specific -->
+
+<!-- repo-specific: layout -->
+## Layout
+
+A [pub workspace](https://dart.dev/tools/pub/workspaces) with one
+`pubspec.lock` at the root:
+
+| Directory | Package |
+| --- | --- |
+| `packages/net_cache` | HTTP cache for Dart (RFC 9111). Pure Dart, no Flutter. |
+| `packages/net_http` | The native HTTP clients, with their own cache turned off. |
+| `packages/net_image` | Network images for Flutter, cached with `net_cache`. |
+| `packages/net_svg` | SVG images for `net_image`, drawn with `flutter_svg`. |
+
+`net_image` depends on `net_cache`; `net_svg` depends on both and on
+`flutter_svg`; `net_http` depends on none of them. Each package has an
+`example` (Flutter apps for `net_http`, `net_image` and `net_svg`, a Dart
+program for `net_cache`), a `README.md` and a `CHANGELOG.md`; `net_cache`,
+`net_http` and `net_image` have a `lib/testing.dart` with test doubles.
+
+Package rules:
+
+- Dependencies come only from the Dart and Flutter teams. The one
+  exception: `net_svg` gets `xml` and `petitparser` through `flutter_svg`.
+  No package has native code of its own.
+- No synchronous I/O on the main isolate. Timers stop when a cache is
+  closed or a widget is disposed.
+- The clock, the HTTP client and the store can be replaced, so every
+  behavior can be tested without real time or network.
+- Cache behavior tests are tables of cases (headers in, decision out).
+<!-- /repo-specific -->
+
+## Checks
+
+Run these before opening a pull request; CI runs the same ones.
+
+<!-- repo-specific: checks -->
+```sh
+flutter pub get
+dart format --output=none --set-exit-if-changed .
+dart analyze --fatal-infos
+(cd packages/net_cache && dart test && dart test -p chrome && dart test -p chrome -c dart2wasm)
+(cd packages/net_http && flutter test)
+(cd packages/net_image && flutter test && flutter test --platform chrome test/web_cache_test.dart)
+(cd packages/net_svg && flutter test && flutter test --platform chrome && flutter test --platform chrome --wasm)
+dart run tool/check_readme_snippets.dart
+```
+
+`tool/check_readme_snippets.dart` compiles the Dart blocks of each package
+README. A block that is not a complete example is preceded by
+`<!-- no-check -->`.
+<!-- /repo-specific -->
+
+<!-- shared: versions -->
+## Versions
+
+### Rules
+
+- **Flutter and Dart.** The lowest supported Flutter and Dart versions are
+  raised only when a needed feature or fix requires it. `.fvmrc` pins the
+  Flutter version used for development and CI, and may move to the latest
+  stable release at any time.
+- **Flutter beta.** A weekly workflow, which can also be run by hand,
+  runs the analysis, the tests, the check of the README code examples and
+  the example builds for Android and iOS (with Swift Package Manager and
+  with CocoaPods) on the latest Flutter beta, to find breaking changes
+  before they reach a stable release. Pull request CI runs on the pinned
+  stable version only.
+- **Build values follow Flutter.** The values below are the defaults of the
+  lowest supported Flutter and of its plugin template. They are reviewed
+  together whenever the lowest supported Flutter is raised. There are two
+  exceptions: the podspec's `swift_version`, and the JDK of the CI jobs that
+  run Robolectric on new Android versions.
+- **Android.**
+  - `compileSdk` and `minSdk` are Flutter's defaults. Packages do not set
+    `targetSdk`; the app does.
+  - The Android Gradle Plugin of the packages, the examples and CI, and the
+    Kotlin Gradle plugin of the packages that use Kotlin, are the plugin
+    template's values. Dependabot does not update them.
+  - The examples use the latest Gradle and the latest versions of their
+    other plugins.
+  - Every `gradle-wrapper.properties` sets `distributionSha256Sum` to the
+    checksum Gradle publishes for the distribution, so the wrapper rejects
+    any other download. Update it together with `distributionUrl`.
+  - Java code compiles for Java 17, and CI uses JDK 17. Only the CI jobs
+    that run Robolectric on new Android versions use JDK 21.
+  - Every API above `minSdk` sits behind a `Build.VERSION.SDK_INT` check.
+    Each package's Android lint checks `NewApi` with `abortOnError = true`,
+    and CI runs it.
+- **iOS.**
+  - The minimum iOS version and the Swift version are Flutter's defaults.
+    The podspec's `swift_version` matches the `swift-tools-version` of
+    `Package.swift` (not the plugin template's `5.0`).
+  - Each package ships a privacy manifest (`PrivacyInfo.xcprivacy`) in its
+    sources, declared as a resource in `Package.swift` and bundled by the
+    podspec.
+  - Packages support both Swift Package Manager and CocoaPods. CI builds
+    both, with the current Xcode (`macos-latest`) and with the next Xcode
+    (a runner chosen by name).
+- **Dependabot.** Packages and examples have separate Gradle entries. The
+  package entry ignores the Android Gradle Plugin and the Kotlin Gradle
+  plugin; the example entry ignores the Android Gradle Plugin.
+- **pub dependencies.**
+  - Dependencies use caret ranges (`^`). The lower bound is the oldest
+    version that has the needed features and no known bug or vulnerability
+    that affects the package. When a fix for such a problem is released, the
+    next release raises the lower bound.
+  - Each release reviews the changelogs and security advisories of the
+    dependencies ([releasing.md](releasing.md)).
+  - CI runs analyze and the tests with the versions in `pubspec.lock`,
+    which Dependabot updates every week, and again after
+    `flutter pub downgrade`.
+- **Where versions are written.** The policy and the values live in this
+  document. The README states only the requirements users need: the lowest
+  supported Flutter (for example "Flutter 3.50 or later") and the minimum
+  OS versions.
+
+### Current values
+
+| Item | Value |
+| --- | --- |
+| Flutter (lowest supported) | 3.50.0 |
+| Dart (lowest supported) | 3.14.0 |
+| Android compileSdk | 36 |
+| Android minSdk | 24 |
+| Android Gradle Plugin | 9.3.1 |
+| Kotlin (packages that use Kotlin) | 2.4.20 |
+| Java (compilation and CI) | 17 |
+| JDK of CI jobs that run Robolectric on new Android | 21 |
+| iOS minimum | 15.0 |
+| Swift (Package.swift and podspec) | 5.9 |
+<!-- /shared -->
+
+<!-- repo-specific: version-exceptions -->
+- No package has Android or iOS code of its own, so the Kotlin, Swift,
+  podspec, privacy manifest and Android lint rules apply only through the
+  dependencies (`cronet_http`, `cupertino_http`, `path_provider`).
+- `net_cache` is a Dart package; it supports any Dart program with the Dart
+  version of the lowest supported Flutter.
+- Without native code of their own, the packages have no Android lint, no
+  next-Xcode job and no CocoaPods build in pull request CI: the examples
+  are built for iOS with the default dependency manager on `macos-latest`,
+  and the weekly workflow also builds them with CocoaPods.
+<!-- /repo-specific -->
+
+## Pull requests and CI
+
+- Work on a branch, open a pull request and squash-merge it once every CI
+  job passes. The squash commit takes the pull request's title and
+  description, so write them as the commit message.
+- Workflows run with read-only repository permissions (`contents: read`)
+  and use no secrets. Pull requests from forks use the `pull_request`
+  event, never `pull_request_target`. Workflows of first-time contributors
+  wait for approval.
+- Actions are pinned to a full commit SHA, with the version in a comment.
+  Dependabot updates them.
+- Pull requests that change only Markdown files and `docs/` skip the builds
+  and tests that the change cannot affect; required checks still report.
+
+<!-- repo-specific: ci -->
+CI (`.github/workflows/ci.yaml`) runs these jobs on the stable Flutter in
+`.fvmrc`:
+
+- `analyze-test`: format, analyze, the README code examples, the tests of
+  every package and example, and `dart pub publish --dry-run` of every
+  package. It always runs.
+- `analyze-test-lowest`: analyze and the tests after `flutter pub
+  downgrade`. The root `pubspec.yaml` raises two lower bounds of tools
+  (`frontend_server_client`, `platform`) whose oldest versions do not run
+  on the current Dart SDK.
+- `net-cache-platforms`: the `net_cache` tests on macOS and Windows, and in
+  Chrome with JavaScript and WebAssembly.
+- `net-svg-web`: the `net_svg` widget tests in Chrome with JavaScript and
+  WebAssembly. Tests that decode raster images are skipped there, since
+  decoding does not finish in browser widget tests.
+- `build-android`, `build-web` and `build-apple` (iOS simulator and macOS):
+  the `net_http` and `net_image` examples.
+
+`analyze-test` always runs. The other jobs wait for the `changes` job
+(`.github/workflows/changes.yaml`), which tells whether a pull request
+changes more than `*.md` files and `docs/`. When it does not,
+`analyze-test-lowest` is skipped and the matrix jobs run on Linux with every
+step skipped, so that their checks still report.
+
+The benchmark workflow (`.github/workflows/benchmark.yaml`) runs the
+`net_cache` disk store benchmarks (`packages/net_cache/benchmark`, see its
+README) on pull requests and pushes to `main` that change
+`packages/net_cache` or the workflow, and weekly on `main`. It runs the
+compiled benchmark three times, takes the median of each result, and
+compares them with the latest run on `main` (kept in the Actions cache). It
+adds a warning for each result 30% or more slower (and, for times, at least
+0.5 ms or 0.05 µs slower), and for each result over its limit (an event-loop
+pause over 2 ms, index memory over 500 bytes per entry); it never fails for
+these, since shared runners vary. The table is in the run summary and the
+results are an artifact of the run. A run on `main` becomes the next
+reference.
+
+The same benchmarks run on a phone in the Flutter app in
+`packages/net_cache/benchmark` (`flutter run --profile`), where the pause
+limit is 8 ms. The numbers in the `net_cache` README come from a release
+build on a mid-range Android phone (and an iPhone), never from `dart run`.
+
+`packages/net_image/benchmark` measures the BlurHash decoding and encoding
+the same way, from the command line (`dart build cli`, since a dependency
+has build hooks) or in its Flutter app; decoding to 32 × 32 has a limit of
+1 ms. It does not run in CI.
+
+The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis,
+the tests, the README code examples, the web tests and builds, and the
+Android and iOS builds (with Swift Package Manager and with CocoaPods) on
+the latest Flutter beta.
+<!-- /repo-specific -->
+
+## History and commits
+
+- Everything pushed is public and stays in the history, even after it is
+  removed from a later commit. Check the diff and the commit message before
+  every push.
+- Never commit secrets (tokens, keys, passwords) or personal details (email
+  addresses, local paths, user or machine names), including in scripts,
+  sample output and logs.
+- Commits use the GitHub `noreply` email address.
+- `main` is changed only through pull requests; its history is never
+  rewritten.
+
+Releases follow [releasing.md](releasing.md).

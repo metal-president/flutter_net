@@ -1,0 +1,246 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Whether this pull request changes more than documentation.
+  changes:
+    uses: ./.github/workflows/changes.yaml
+
+  # Always runs: it also compiles the README code examples.
+  analyze-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      # First, on the clean checkout: a warning (such as a changed file)
+      # fails the dry run.
+      - name: Check the published contents
+        run: |
+          for dir in packages/*/; do
+            (cd "$dir" && dart pub publish --dry-run)
+          done
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: dart analyze --fatal-infos
+      - name: Check README code examples
+        run: dart run tool/check_readme_snippets.dart
+      - name: Test every package and example that has tests
+        run: |
+          for dir in packages/*/ packages/*/example/; do
+            if [ -d "$dir/test" ]; then
+              if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
+                (cd "$dir" && flutter test)
+              else
+                (cd "$dir" && dart test)
+              fi
+            fi
+          done
+
+  # The lowest dependency versions that the pubspec constraints allow.
+  analyze-test-lowest:
+    needs: changes
+    # Skipped for docs-only pull requests; runs if the check itself failed.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub downgrade
+      - run: dart analyze --fatal-infos
+      - name: Test every package and example that has tests
+        run: |
+          for dir in packages/*/ packages/*/example/; do
+            if [ -d "$dir/test" ]; then
+              if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
+                (cd "$dir" && flutter test)
+              else
+                (cd "$dir" && dart test)
+              fi
+            fi
+          done
+
+  # net_cache's file storage and locking on macOS and Windows, and the
+  # package in a browser (JavaScript and WebAssembly).
+  net-cache-platforms:
+    needs: changes
+    # Matrix jobs run and skip their steps for docs-only pull requests, on
+    # a Linux runner, so that every check name still reports.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.code != 'false' && matrix.os || 'ubuntu-latest' }}
+    env:
+      CODE: ${{ needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            args: ""
+          - name: windows
+            os: windows-latest
+            args: ""
+          - name: chrome-js
+            os: ubuntu-latest
+            args: -p chrome
+          - name: chrome-wasm
+            os: ubuntu-latest
+            args: -p chrome -c dart2wasm
+    name: net-cache-platforms (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CODE == 'true'
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        if: env.CODE == 'true'
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+        if: env.CODE == 'true'
+      - run: dart test ${{ matrix.args }}
+        if: env.CODE == 'true'
+        working-directory: packages/net_cache
+
+  # net_svg widget tests and net_image's web cache test in a browser:
+  # CanvasKit with JavaScript, skwasm with WebAssembly.
+  net-svg-web:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      CODE: ${{ needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: js
+            args: --platform chrome
+          - name: wasm
+            args: --platform chrome --wasm
+    name: net-svg-web (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CODE == 'true'
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        if: env.CODE == 'true'
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+        if: env.CODE == 'true'
+      - run: flutter test ${{ matrix.args }}
+        if: env.CODE == 'true'
+        working-directory: packages/net_svg
+      - run: flutter test ${{ matrix.args }} test/web_cache_test.dart
+        if: env.CODE == 'true'
+        working-directory: packages/net_image
+
+  build-android:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      CODE: ${{ needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [net_http, net_image]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CODE == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: env.CODE == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        if: env.CODE == 'true'
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter build apk --debug
+        if: env.CODE == 'true'
+        working-directory: packages/${{ matrix.example }}/example
+
+  build-web:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      CODE: ${{ needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [net_http, net_image]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CODE == 'true'
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        if: env.CODE == 'true'
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter build web
+        if: env.CODE == 'true'
+        working-directory: packages/${{ matrix.example }}/example
+      - run: flutter build web --wasm
+        if: env.CODE == 'true'
+        working-directory: packages/${{ matrix.example }}/example
+
+  build-apple:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.code != 'false' && 'macos-latest' || 'ubuntu-latest' }}
+    env:
+      CODE: ${{ needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [net_http, net_image]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CODE == 'true'
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        if: env.CODE == 'true'
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: xcodebuild -version
+        if: env.CODE == 'true'
+      - run: flutter build ios --debug --no-codesign
+        if: env.CODE == 'true'
+        working-directory: packages/${{ matrix.example }}/example
+      - run: flutter build macos --debug
+        if: env.CODE == 'true'
+        working-directory: packages/${{ matrix.example }}/example

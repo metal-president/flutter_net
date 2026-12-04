@@ -1,0 +1,551 @@
+# net_image
+
+Network images for Flutter that just work: `NetImage(url)` caches on disk
+and in memory, decodes at the displayed size, shows images that are
+already loaded without flicker, handles errors without exceptions, and
+cancels downloads that are no longer needed. Caching follows the HTTP
+standard through [`net_cache`](https://pub.dev/packages/net_cache).
+
+```dart
+const image = NetImage('https://example.com/photo.jpg');
+```
+
+**Requirements:** Flutter 3.50 or later. Android, iOS, macOS, Windows,
+Linux and the web (JavaScript and WebAssembly). No native code.
+
+> **Status:** 0.1.x. Breaking changes come with a new minor version
+> (0.2.0).
+
+## Contents
+
+- [Getting started](#getting-started)
+- [Common settings](#common-settings)
+- [Showing images without flicker](#showing-images-without-flicker)
+- [BlurHash placeholders](#blurhash-placeholders)
+- [Memory: decoding at the displayed size](#memory-decoding-at-the-displayed-size)
+- [Caching](#caching)
+- [When an image changes on the server](#when-an-image-changes-on-the-server)
+- [Errors and retries](#errors-and-retries)
+- [Network use](#network-use)
+- [Prefetching and uploads](#prefetching-and-uploads)
+- [Signed URLs and cloud storage](#signed-urls-and-cloud-storage)
+- [App-wide settings](#app-wide-settings)
+- [SVG and other formats](#svg-and-other-formats)
+- [On the web](#on-the-web)
+- [Notes](#notes)
+- [Testing](#testing)
+- [Maintenance](#maintenance)
+- [License](#license)
+
+## Getting started
+
+```sh
+flutter pub add net_image
+```
+
+```dart
+import 'package:net_image/net_image.dart';
+
+const avatar = NetImage('https://example.com/avatar.png', width: 48, height: 48);
+```
+
+Images loaded with an `Authorization` or `Cookie` header are cached too.
+**When the user signs out or switches accounts, call
+`NetImage.clearAuthorized()`**, so that the next user never sees the
+previous user's images. Pass such headers with `headers` or
+`headersBuilder`: headers that a custom `client` adds itself are not seen
+by the cache, so `clearAuthorized()` would not find those images.
+
+## Common settings
+
+```dart
+final image = NetImage(
+  'https://example.com/photo.jpg',
+  width: 120,
+  height: 120,
+  fit: BoxFit.cover,
+  placeholder: const ColoredBox(color: Color(0x11000000)),
+  errorBuilder: (context, error, retry) =>
+      TextButton(onPressed: retry, child: const Text('Reload')),
+  headers: {'authorization': 'Bearer token'},
+  onLoad: (info) => debugPrint('from ${info.source}'),
+);
+```
+
+- A null, empty or invalid URL shows the error widget; nothing is thrown.
+- `errorBuilder` gets a `NetImageLoadException`: `NetImageHttpStatusException`
+  (with `statusCode`), `NetImageNetworkException`,
+  `NetImageTimeoutException`, `NetImageDecodeException`,
+  `NetImageInvalidUrlException` or `NetImageCancelledException`. Expected
+  failures are never thrown or sent to `FlutterError.onError`, so crash
+  reporting stays clean. `onError` and the `onError` of
+  `NetImage.configure` receive them too.
+- `loadingBuilder` shows download progress.
+- `onLoad` tells where the image came from (`NetImageLoadInfo.source`):
+  `memory` (already decoded), `cache`, `revalidated`, `network` or
+  `stale` (shown while it is revalidated, or because the server or the
+  network failed). `cacheInfo` has the cache metadata, and `format` the
+  added format that showed it (such as `svg`), if any.
+- The other arguments of Flutter's `Image` (`alignment`, `repeat`,
+  `centerSlice`, `color`, `colorBlendMode`, `opacity`, `filterQuality`,
+  `isAntiAlias`, `semanticLabel`, `excludeFromSemantics` and so on) work
+  the same, with the same defaults. Placeholders and error widgets get the
+  same `width` and `height`, so the layout does not move.
+- Without a `fit`, a raster image uses `BoxFit.scaleDown` (`BoxFit.fill`
+  with a `centerSlice`), as `Image` does, so it is never drawn larger than
+  its size. An added format that is sharp at any size, such as SVG, uses
+  `BoxFit.contain`, so it fills its box. A given `fit` applies to every
+  format. With `NetImage.provider`, the widget that paints the image (such
+  as `DecorationImage`) chooses the fit.
+
+`NetImage.provider(url)` returns an `ImageProvider` for
+`DecorationImage`, `CircleAvatar.backgroundImage`, `Ink.image` and
+`precacheImage`.
+
+## Showing images without flicker
+
+- An image already decoded (in Flutter's `ImageCache`) appears in the first
+  frame, with no placeholder and no fade: when going back to a page, when
+  scrolling back, and when a parent rebuilds.
+- An image read from the disk cache appears without a placeholder unless
+  it takes longer than 150 ms (`placeholderDelay`).
+- Only images downloaded from the network fade in (250 ms; `fadeIn`,
+  `fadeInDuration`, `fadeInCurve`), over the placeholder if it was shown.
+- The image key compares by value (URL or `cacheKey`, scale, decoded size,
+  animation), never headers, so rebuilds do not reload.
+- `Hero` works from the first flight: while a new size decodes, another
+  decoded size of the same image is shown.
+- `keepOldImageOnUrlChange: true` keeps the previous image until the new
+  URL's image is ready (only one previous image is kept).
+- `thumbnailUrl` shows a small image first and cross-fades to the full
+  image. If the full image fails, the thumbnail stays and only `onError` is
+  called (`showErrorOverThumbnail: true` shows the error widget instead).
+- `animate: false` stops GIF and WebP animations on their first frame.
+
+## BlurHash placeholders
+
+A BlurHash is a short string (20 to 30 characters) that describes a blurred
+version of an image. Sent with the image's URL, for example in the same
+API response, it shows the image's colors while the image loads:
+
+```dart
+const photo = NetImage(
+  'https://example.com/photo.jpg',
+  width: 300,
+  height: 200,
+  fit: BoxFit.cover,
+  blurHash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj',
+);
+```
+
+- The string is decoded in plain Dart in the first frame (about 0.1 ms), to
+  32 pixels on the longer side with the aspect ratio of `width` and
+  `height` (square when they are not both given), and stretched over the
+  space of the image with its `fit` (`BoxFit.fill` when there is none) and
+  `alignment`, with smooth color between the pixels. The 200 most recently
+  decoded BlurHash images are kept in memory.
+- It is a placeholder: it appears after `placeholderDelay` like any other,
+  and it wins over `placeholder` and `placeholderBuilder` (a debug warning
+  says so when both are set).
+- An invalid string is not shown, and the placeholder (if any) is shown
+  instead, with a debug warning; nothing is thrown.
+- `blurHashPunch` raises (above 1.0) or lowers the contrast.
+
+The algorithm is the published BlurHash algorithm, so strings made by any
+BlurHash encoder work. The best place to make one is where the image is
+uploaded, once, and stored next to the image's URL. In the app,
+`BlurHash.encode` makes one from a `ui.Image`; it scales the image down to
+64 pixels a side and computes the string in another isolate (in the same
+isolate on the web):
+
+```dart
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:net_image/net_image.dart';
+
+Future<String> blurHashOf(Uint8List bytes) async {
+  final codec = await ui.instantiateImageCodec(bytes, targetWidth: 64);
+  final frame = await codec.getNextFrame();
+  codec.dispose();
+  try {
+    // 4 × 3 components; up to 9 × 9 keeps more detail in a longer string.
+    return await BlurHash.encode(frame.image);
+  } finally {
+    frame.image.dispose();
+  }
+}
+```
+
+`BlurHash.decode` returns the pixels of a string, for drawing it
+elsewhere. The times are measured by the benchmarks in
+[`benchmark/`](https://github.com/metal-president/flutter_net/tree/main/packages/net_image/benchmark),
+as profile builds on a Galaxy A53 5G (Android 14) and an iPhone 17
+(iOS 27.2.1), medians of 3 runs. Decoding a string to 32 × 32 pixels has a
+limit of 1 ms, since it runs in the first frame.
+
+| BlurHash | Galaxy A53 5G | iPhone 17 |
+| --- | ---: | ---: |
+| Decode 4 × 3 components to 32 × 32 pixels | 0.15 ms | 0.16 ms |
+| Decode 4 × 3 components to 32 × 18 pixels | 0.08 ms | 0.06 ms |
+| Decode 9 × 9 components to 32 × 32 pixels | 0.39 ms | 0.23 ms |
+| Encode 64 × 64 pixels, 4 × 3 components | 1.1 ms | 0.34 ms |
+| Encode 64 × 64 pixels, 9 × 9 components | 6.4 ms | 1.5 ms |
+
+## Memory: decoding at the displayed size
+
+By default (`resize: NetImageResize.auto`) an image is decoded at its
+laid-out size times the device pixel ratio, keeping the aspect ratio and
+never enlarging it. A grid of large photos then uses a fraction of the
+memory, and decoded images stay in the `ImageCache` instead of being
+evicted and reloaded. Sizes are rounded up to steps of 64 pixels so that
+small layout changes do not decode again. While a size animates (a `Hero`
+flight, an `AnimatedContainer`), a larger decoded variant already in the
+`ImageCache` is used, and the image is decoded again only when the size
+grows past it.
+
+- When one side is unbounded (for example in a scroll direction), only the
+  other side limits the size; when both are, the screen size does.
+- `BoxFit.cover` decodes to cover the box; `BoxFit.none` decodes at full
+  size.
+- `NetImageResize.none` turns this off; `NetImageResize.exact(width: ...,
+  height: ...)` sets the size in physical pixels. `NetImageProvider` alone
+  uses only explicit sizes.
+- The disk cache keeps one original per image; each decoded size is a
+  separate entry of Flutter's `ImageCache`, whose size limits apply.
+
+## Caching
+
+| Setting | Default |
+| --- | --- |
+| Store | Disk with a memory cache in front (web: memory only) |
+| Disk size | 200 MB, in the application cache directory |
+| Persistent cache on the web (`webPersistentCache`) | No; when enabled, IndexedDB, 50 MB |
+| Memory cache | 32 MB (decoded images: Flutter's `ImageCache` settings) |
+| Entries unused for this long are removed | 30 days |
+| Heuristic freshness with `Last-Modified` | 10%, at most 7 days |
+| Heuristic freshness without `Last-Modified` | 7 days |
+| Stale images while offline | Yes |
+| Continuing interrupted downloads | From 512 KB received, on disk (not on the web); the received part is removed after 24 hours |
+| Timeouts (response headers, body idle) | 30 s, 30 s |
+| Retries of transient failures | 2 |
+| Longest `Retry-After` wait that is retried | 30 s |
+| Connections (per host, total) | 6, 12 |
+| Conditional requests on the web | No (the browser revalidates) |
+| Images loaded with `Authorization` or `Cookie` | Stored and marked (`NetImage.clearAuthorized()` removes them) |
+| `Set-Cookie` | Not stored |
+| 404 and 410 without explicit freshness | Remembered in memory for 1 minute (not on `retry`) |
+| Disk cache that cannot use its directory | Keeps working in memory, with a warning |
+| Decoding | At the displayed size, rounded up to 64 physical pixels |
+| Placeholder | After 150 ms (`placeholderDelay`) |
+| BlurHash decoded size, decoded images kept in memory | 32 × 32, 200 |
+| Fade-in | Only when the image waited for the network, 250 ms |
+| Old image kept while a new URL loads | No (`keepOldImageOnUrlChange`) |
+| Automatic updates, animations | Yes, yes (`autoUpdate`, `animate`) |
+| Kind of cache | Private (the shared mode of `net_cache` is not used) |
+| Store encryption | None (for the disk mode, set `NetImage.defaultCache = NetImage.createCache(store: DiskStore(..., cipher: ...))`; on the web, the same with `IndexedDbStore` and `webPersistentCache`) |
+| Log level | `LogLevel.warning` (expected network errors are not logged) |
+
+**Freshness** (how long an image is used without asking the server) comes
+from the server's `Cache-Control` and `Expires` headers; without them,
+heuristic freshness applies. **Retention** (how long it stays on disk, and
+how much space the cache uses) is separate: stale images stay, so they can
+be revalidated with a cheap 304 and shown while offline. See the
+[`net_cache` README](https://pub.dev/packages/net_cache) for details.
+
+`mode` chooses the cache: `NetImageMode.disk` (default), `memory` or
+`none`. `cache` passes your own `NetCache`, for example a separate
+directory and size for avatars:
+
+<!-- no-check -->
+```dart
+final avatars = NetCache(
+  store: DiskStore(avatarDirectory, maxBytes: 20 * 1024 * 1024),
+  freshness: FreshnessOptions.images,
+);
+NetImage(url, cache: avatars);
+```
+
+`NetImage.defaultCache` can be replaced, and `NetImage.createCache` makes
+a cache with the image defaults.
+
+## When an image changes on the server
+
+Either give the new image a new URL (best: the old one can be cached
+forever), or have the server send `Cache-Control: no-cache` with an `ETag`
+so every use is revalidated cheaply.
+
+- `autoUpdate` (on by default) switches a shown image to the new content
+  when its cache entry is updated, for example by a background
+  revalidation (`stale-while-revalidate`).
+- `NetImage.refresh(url)` asks the server without removing the image;
+  shown images change if the content did.
+- `NetImage.evict(url)` removes the image from the disk and memory caches
+  and every decoded size from the `ImageCache`, and reloads shown images.
+- `NetImage.clearAll()` removes everything.
+
+## Errors and retries
+
+- Transient failures (network errors, timeouts, 408, 429, 500, 502, 503,
+  504) are retried twice with backoff; 404 and other client errors are
+  not.
+- A response other than 2xx is never decoded.
+- When a stored image cannot be decoded, it is removed and downloaded once
+  more; if the downloaded image cannot be decoded either, the error is
+  shown.
+- Failed images are not kept in the `ImageCache`. A rebuild, the `retry`
+  callback or `NetImage.retryAll()` (for example from pull-to-refresh)
+  loads them again. When the app returns from the background, failed
+  images on screen are retried once.
+
+## Network use
+
+- When a `NetImage` is disposed and no other widget waits for the same
+  image, its download is cancelled, and a queued request is dropped. Fast
+  scrolling therefore does not delay the images on screen.
+- Decoding is deferred while scrolling fast.
+- Images with the same URL share one download.
+
+## Prefetching and uploads
+
+```dart
+// Download into the disk cache only.
+await NetImage.prefetch('https://example.com/next.jpg');
+// Download and decode, so the image appears in the first frame.
+await NetImage.precache(context, 'https://example.com/next.jpg');
+// Store bytes you just uploaded, so they are not downloaded again.
+await NetImage.put(
+  'https://example.com/avatar.png',
+  [/* bytes */],
+  freshFor: const Duration(days: 30),
+  contentType: 'image/png',
+);
+```
+
+`prefetch` returns `true` when the image is stored (also when it was
+already fresh) and `false` when it failed; it never throws, so it can be
+called without `await`. Failures go to the `onError` of `NetImage.configure`
+and to the log.
+
+`put` needs `freshFor`, since there are no server headers to tell how
+long the image stays valid; `Duration.zero` stores it but asks the server
+before each use. `etag` and `lastModified` (for example from the upload
+response) make that a cheap revalidation. `NetImage` widgets showing the
+same URL switch to the new image.
+
+## Signed URLs and cloud storage
+
+```dart
+final image = NetImage.resolve(
+  cacheKey: 'avatars/42',
+  resolveUrl: () async => Uri.parse('https://storage.example.com/a?token=1'),
+);
+```
+
+The image is stored under `cacheKey`; `resolveUrl` is called only when the
+network is needed, so a fresh image never waits for a new download URL.
+
+## App-wide settings
+
+Network and cache settings are set once, before `runApp`. All are
+optional:
+
+```dart
+NetImage.configure(
+  diskCacheBytes: 500 * 1024 * 1024,
+  memoryCacheBytes: 64 * 1024 * 1024,
+  maxRetries: 3,
+  logLevel: LogLevel.error,
+  onError: (error) => debugPrint('Image failed: $error'),
+);
+```
+
+`client`, `maxRetries`, logging and `onError` apply to later requests.
+`cacheDirectory` and the sizes apply only before the first image loads;
+after that they are ignored with a warning.
+
+Logging uses the levels and records of `net_cache`: `onLog` receives a
+`NetLogRecord` with the level, message, package name, time, error and
+stack trace. The default caches log through the same settings, with the
+package name `net_cache`. Expected network errors are logged at `info`,
+so the default level (`warning`) does not show them.
+
+Display settings are set with `NetImageDefaults` around the app (or a
+subtree), or with `NetImage.defaults`:
+
+```dart
+final app = NetImageDefaults(
+  data: NetImageDefaultsData(
+    placeholder: const ColoredBox(color: Color(0x11000000)),
+    fadeInDuration: const Duration(milliseconds: 150),
+  ),
+  child: const MaterialApp(home: Placeholder()),
+);
+```
+
+The arguments of a `NetImage` win over `NetImageDefaults`, which wins over
+`NetImage.defaults`.
+
+To send image requests through the native HTTP clients, use
+[`net_http`](https://pub.dev/packages/net_http):
+
+<!-- no-check -->
+```dart
+NetImage.configure(client: nativeHttpClient());
+```
+
+## SVG and other formats
+
+`NetImage` shows the formats the platform decodes (JPEG, PNG, GIF, WebP,
+BMP, and HEIC where the platform supports it). Other formats are added
+with `NetImage.configure(formats: [...])`. For SVG, add
+[`net_svg`](https://pub.dev/packages/net_svg) and register its format
+before `runApp`:
+
+<!-- no-check -->
+```dart
+NetImage.configure(formats: [svgFormat]);
+```
+
+Then `NetImage(url)` and `NetImageProvider(url)` show SVG responses as
+well, detected by `Content-Type` and content. Without it, an SVG response
+fails with a `NetImageDecodeException` that says how to add it.
+
+Settings of one image for a format go in `formatOptions`, which
+`NetImage` and `NetImageProvider` both take and which are part of the
+image's key. Each format reads only its own type:
+
+<!-- no-check -->
+```dart
+NetImage(url, formatOptions: const [SvgOptions(currentColor: Colors.blue)])
+```
+
+A format implements `NetImageFormat`: it tells whether a response is in
+the format (from its `Content-Type`, its first 4 KB and its URL), and
+parses the body, with the image's `formatOptions`, into a
+`ParsedNetImage`, which builds a widget and rasterizes itself for
+`NetImageProvider`. Parsed images are kept in memory, so they show in the
+first frame when displayed again; `evict`, `clearAll`, `clearAuthorized`
+and updates drop them like decoded images. Settings of a format's own
+are subclasses of `NetImageFormatOptions` with `==` and `hashCode`.
+
+An AVIF or HEIC image that the platform cannot decode fails with a
+`NetImageDecodeException` that says so. It is not downloaded again, and
+stays stored, since another download would give the same result.
+
+## On the web
+
+- Images are fetched with `http` (the browser's `fetch`), so headers,
+  resized decoding, progress and errors work as on other platforms. The
+  browser's own HTTP cache keeps images across visits when the server
+  sends `Cache-Control`.
+- When CORS does not allow reading an image, it is shown with an HTML
+  `<img>` element instead (`webFallback: NetImageWebFallback.auto`).
+  Headers, resized decoding and cache management do not apply to such
+  images; errors still reach `errorBuilder`. `NetImageWebFallback.never`
+  and `always` change this.
+- The browser turns 304 responses into 200 responses, so `revalidated` is
+  not always reported. An image whose new body is the same as the stored
+  one is not decoded again.
+- By default the cache is in memory, and the browser's HTTP cache keeps
+  images across visits. One line keeps them in IndexedDB instead, so that
+  they survive reloads even when the server's `Cache-Control` is short or
+  missing:
+
+  ```dart
+  NetImage.configure(webPersistentCache: true);
+  ```
+
+  The cache then holds up to 50 MB (`diskCacheBytes`), or less when the
+  browser grants less, and `NetImageMode.disk` becomes the default mode.
+  Tabs of the same site share it, without following each other's changes
+  while open. In a private window or when storage is blocked, it works in
+  memory, with a warning. Call it before the first image loads.
+
+## Notes
+
+- The disk cache lives in the application cache directory, which the
+  operating system may clear when space is low.
+- Each isolate needs its own cache; the default disk cache is for the main
+  isolate. Another isolate needs a cache in another directory: on Android,
+  iOS, macOS and Linux the file lock cannot tell isolates of one app apart.
+- When the disk cache cannot use its directory, images keep loading with
+  a memory cache, and a warning is logged. `NetImage.isDiskAvailable()`
+  tells whether the disk is in use.
+- During development on Windows, a hot restart can leave the old isolate
+  holding the lock of the disk cache, so the default cache works in memory
+  until the app is restarted.
+
+## Testing
+
+`package:net_image/testing.dart` replaces the network and every cache with
+one line. Decoding needs real time, which widget tests do not give by
+default, so let it run with `tester.runAsync`:
+
+<!-- no-check -->
+```dart
+Future<void> loadImages(WidgetTester tester) async {
+  for (var i = 0; i < 5; i++) {
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration(milliseconds: 10)));
+  }
+  await tester.pump();
+}
+
+void main() {
+  late FakeNetImage images;
+
+  setUp(() {
+    images = FakeNetImage()
+      ..image('https://example.com/a.png') // A 1 × 1 PNG.
+      ..image('https://example.com/b.png',
+          bytes: FakeNetImage.solidPng(400, 200))
+      ..status('https://example.com/missing.png', 404);
+    NetImage.debugOverride = images;
+  });
+
+  tearDown(() => NetImage.debugOverride = null);
+
+  testWidgets('shows the image', (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+      home: NetImage('https://example.com/a.png'),
+    ));
+    await loadImages(tester);
+    expect(find.byType(RawImage), findsOneWidget);
+    await tester.pumpAndSettle(); // Finishes: no timers are left.
+  });
+
+  testWidgets('shows the error widget', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: NetImage(
+        'https://example.com/missing.png',
+        errorBuilder: (context, error, retry) => const Text('failed'),
+      ),
+    ));
+    await loadImages(tester);
+    expect(find.text('failed'), findsOneWidget);
+  });
+
+  testWidgets('shows the placeholder', (tester) async {
+    images.pending('https://example.com/a.png', Completer<FakeResponse>().future);
+    await tester.pumpWidget(const MaterialApp(
+      home: NetImage('https://example.com/a.png', placeholder: Text('...')),
+    ));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('...'), findsOneWidget);
+  });
+}
+```
+
+`FakeNetImage` also has `chunkedImage` (for progress), `networkError`,
+`offline`, `requests(url)`, and `network` and `clock` for finer control.
+
+## Maintenance
+
+The package supports the Flutter versions listed under Requirements and is
+tested on stable and beta. Changes are listed in the
+[changelog](CHANGELOG.md); versions follow semantic versioning.
+
+## License
+
+MIT
