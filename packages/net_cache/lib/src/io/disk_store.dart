@@ -80,7 +80,11 @@ final class DiskStore extends CacheStore {
   ///   used (locked by another instance, not writable), with a warning in the
   ///   log and a call to [onError]. False by default: the operations throw the
   ///   error (such as [NetCacheStoreLockedException]) instead, so that the
-  ///   problem is not hidden. [isDiskAvailable] tells which happened.
+  ///   problem is not hidden. [isDiskAvailable] tells which happened. A
+  ///   store whose directory was deleted while it runs, and that finds the
+  ///   directory locked by a store of another process when it makes it
+  ///   again, works in memory whatever this setting (on Android, iOS, macOS
+  ///   and Linux).
   /// - [flushDelay]: how long metadata changes may wait before they are written
   ///   (1 second). [flush] writes them at once.
   /// - [onError]: called for errors of background work, such as a failed index
@@ -254,7 +258,8 @@ final class DiskStore extends CacheStore {
   Duration? get maxUnusedAge => _maxUnusedAge;
 
   /// Whether the store fell back to memory because its directory could not
-  /// be used. Known after the first operation; see [isDiskAvailable].
+  /// be used. Known after the first operation, and may become true later
+  /// (see [fallbackToMemory]); see [isDiskAvailable].
   bool get isUsingMemoryFallback => _fallback != null;
 
   /// Opens the store if needed, and returns whether it uses its directory
@@ -395,10 +400,11 @@ final class DiskStore extends CacheStore {
     }
   }
 
-  /// Makes the directories of the store again, and the index file from the
-  /// entries in memory if it is gone, after they were deleted while the
-  /// store is open. The entries whose files went are dropped when they are
-  /// read.
+  /// Makes the directories of the store again after they were deleted while
+  /// the store is open, locks the directory again if needed (see
+  /// [_restoreLock]), and writes the index file from the entries in memory
+  /// if it is gone or the directory was locked again. The entries whose
+  /// files went are dropped when they are read.
   Future<void> _restoreDirectories() async {
     if (_fallback != null) return;
     try {

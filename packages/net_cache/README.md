@@ -204,7 +204,7 @@ never overridden.
 | `Set-Cookie` | Not stored |
 | Responses to POST | Not stored, unless the request has `CachePost` |
 | 404 and 410 without explicit freshness | Remembered in memory for 1 minute (`FreshnessOptions.errorCacheDuration`) |
-| Disk store that cannot use its directory | The error is thrown, for example `NetCacheStoreLockedException` (`DiskStore(fallbackToMemory: false)`) |
+| Disk store that cannot use its directory | The error is thrown when the store opens, for example `NetCacheStoreLockedException` (`DiskStore(fallbackToMemory: false)`); see "Disk store" for a directory deleted while the app runs |
 | `getFile`: kept from eviction until `release()` / temporary files removed after | 24 hours / 24 hours |
 | Persistent store on the web | None (`IndexedDbStore`, 50 MB, when passed) |
 | Store encryption | None (`cipher:` of `DiskStore` and `IndexedDbStore`, see [Encryption](#encryption)) |
@@ -801,8 +801,11 @@ rules of RFC 9111 for shared caches:
   index) again: the responses being written at that moment are passed on
   but not stored (`onError` gets the errors), and the entries whose files
   went are downloaded again. On Android, iOS, macOS and Linux it locks
-  the directory again; if a store of another process opened it meanwhile,
-  it works in memory until the app restarts.
+  the directory again; if a store of another process holds it now, it
+  works in memory until the app restarts: it stores and deletes nothing
+  more in the directory, and the responses being written are passed on
+  but not stored (their temporary files stay until a store opens the
+  directory again).
 - Native HTTP clients work only in the isolate that created them; create a
   client and a cache in each isolate.
 
