@@ -18,7 +18,7 @@ resolution: workspace
 dependencies:
   flutter:
     sdk: flutter
-  flutter_svg: ^2.2.0
+  flutter_svg: ^2.3.3
   net_cache: ^0.1.0
   net_image: ^0.1.0
 

@@ -54,7 +54,8 @@ final class NativeHttpOptions {
   /// personal hotspot (NSURLSession).
   final bool? allowsExpensiveNetworkAccess;
 
-  /// The most connections to one host at a time (NSURLSession).
+  /// The most connections to one host at a time (NSURLSession), over
+  /// HTTP/1.1: HTTP/2 and later ignore it. 6 by default.
   final int? maxConnectionsPerHost;
 
   @override

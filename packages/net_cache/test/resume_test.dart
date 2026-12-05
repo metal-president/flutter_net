@@ -188,6 +188,177 @@ void main() {
       expect(r.cacheInfo.resumedFrom, kept);
     });
 
+    test('is continued when the store keeps one file open', () async {
+      await h.close();
+      h = Harness(
+        store: DiskStore(
+          root,
+          maxBytes: 8 << 20,
+          flushDelay: Duration.zero,
+          maxOpenFiles: 1,
+        ),
+      );
+      await interruptOnce();
+      h.serve(rangeAnswer);
+      // The kept bytes are read before the writer opens the file.
+      final r = await h.get().timeout(const Duration(seconds: 10));
+      expect(r.bodyBytes, whole);
+      expect(r.cacheInfo.resumedFrom, kept);
+      await settle();
+      expect(await h.cache.contains(url), isTrue);
+    });
+
+    test('whose partial body is removed before it is continued is passed on '
+        'whole, without an error', () async {
+      await h.close();
+      final store = _LosingPartialStore(open());
+      h = Harness(store: store);
+      await interruptOnce();
+      // Removed (cleared, for example) just before the writer continues it.
+      store.losePartial = true;
+      h.serve(rangeAnswer);
+      final r = await h.get();
+      expect(r.bodyBytes, whole);
+      expect(r.cacheInfo.resumedFrom, kept);
+      expect(r.cacheInfo.isStored, isFalse);
+      await settle();
+      expect(h.errors, isEmpty);
+    });
+
+    test('replaced while a resume waits for its 206 is not mixed with the '
+        'other one', () async {
+      final other = Uint8List.fromList(List.filled(whole.length, 0xab));
+      final bGo = Completer<void>();
+      final release = Completer<void>();
+      final rangeSent = Completer<void>();
+      var n = 0;
+      h.serve((r) async {
+        n++;
+        // The first download stops after the kept bytes.
+        if (n == 1) return interrupted200();
+        if (n == 2) {
+          // Another version, slow, stopping after 800 KiB.
+          final body = StreamController<List<int>>();
+          scheduleMicrotask(() async {
+            await bGo.future;
+            for (var at = 0; at < 800 * 1024; at += 64 * 1024) {
+              body.add(other.sublist(at, at + 64 * 1024));
+              await Future<void>.delayed(Duration.zero);
+            }
+            body.addError(http.ClientException('Connection reset'));
+            await body.close();
+          });
+          return FakeResponse(
+            200,
+            body: body.stream,
+            headers: headersOf(etag: '"v2"'),
+            contentLength: other.length,
+          );
+        }
+        // The rest of the first version, late; then the whole of it.
+        if (r.headers['range'] != null) {
+          if (!rangeSent.isCompleted) rangeSent.complete();
+          await release.future;
+        }
+        return rangeAnswer(r);
+      });
+      final first = await h.cache.send(http.Request('GET', uri));
+      final reload = await h.cache.send(
+        http.Request('GET', uri),
+        policy: CachePolicy.reload,
+      );
+      final reloading = reload.stream.drain<void>().catchError((Object _) {});
+      await expectLater(first.stream.drain<void>(), throwsA(anything));
+      await partialKept(size: kept);
+      final resumed = h.get();
+      // The first partial body was read, and its rest asked for.
+      await rangeSent.future.timeout(const Duration(seconds: 10));
+      // The other version replaces the partial body meanwhile.
+      bGo.complete();
+      await reloading;
+      await partialKept(size: 832 * 1024);
+      final replaced = await h.cache.store.partialBody(NetCache.keyOf(url));
+      expect(replaced?.etag, '"v2"');
+      release.complete();
+      final r = await resumed;
+      expect(r.bodyBytes, whole);
+      await settle();
+      final stored = await h.get(policy: CachePolicy.cacheOnly);
+      if (stored.statusCode == 200) expect(stored.bodyBytes, whole);
+      // The other download's partial body is kept for it.
+      final left = await h.cache.store.partialBody(NetCache.keyOf(url));
+      expect(left?.etag, '"v2"');
+    });
+
+    test(
+      'not continued is removed, and not another one kept meanwhile',
+      () async {
+        await h.close();
+        final store = _LosingPartialStore(open());
+        h = Harness(store: store);
+        await interruptOnce();
+        final other = Uint8List.fromList(List.filled(whole.length, 0xab));
+        h.serve((r) {
+          // The rest of the partial body is not available: 416.
+          if (r.headers['range'] != null) {
+            return FakeResponse(
+              416,
+              headers: {
+                ...headersOf(),
+                'content-range': 'bytes */${whole.length}',
+              },
+            );
+          }
+          if (r.headers['x-other'] != null) {
+            // Another version, cut off after 800 KiB.
+            final body = StreamController<List<int>>();
+            scheduleMicrotask(() async {
+              for (var at = 0; at < 800 * 1024; at += 64 * 1024) {
+                body.add(other.sublist(at, at + 64 * 1024));
+                await Future<void>.delayed(Duration.zero);
+              }
+              body.addError(http.ClientException('Connection reset'));
+              await body.close();
+            });
+            return FakeResponse(
+              200,
+              body: body.stream,
+              headers: headersOf(etag: '"v2"'),
+              contentLength: other.length,
+            );
+          }
+          return rangeAnswer(r);
+        });
+        // The removal of the partial body that is not continued takes a
+        // while, during which the other download stops and keeps its part.
+        var removals = 0;
+        final removing = Completer<void>();
+        store.beforeRemovePartial = () async {
+          if (removals++ == 0) {
+            removing.complete();
+            await Future<void>.delayed(const Duration(seconds: 2));
+          }
+        };
+        final resumed = h.get();
+        // The resume removes the partial body it could not continue.
+        await removing.future.timeout(const Duration(seconds: 10));
+        final otherResponse = await h.cache.send(
+          http.Request('GET', uri)..headers['x-other'] = '1',
+          policy: CachePolicy.reload,
+        );
+        await otherResponse.stream.drain<void>().catchError((Object _) {});
+        expect((await resumed).bodyBytes, whole);
+        // The slow removal ended too (removals are not waited for).
+        for (var i = 0; i < 500 && store.removedPartials < removals; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        store.beforeRemovePartial = null;
+        await partialKept(size: 832 * 1024);
+        final left = await h.cache.store.partialBody(NetCache.keyOf(url));
+        expect(left?.etag, '"v2"');
+      },
+    );
+
     test('that stops again keeps a longer partial body', () async {
       await interruptOnce();
       final body = StreamController<List<int>>();
@@ -496,6 +667,91 @@ void main() {
       expect(await h.cache.store.partialBodies(), isEmpty);
     });
 
+    test('of an authorized request is marked, and so is the entry it '
+        'becomes when continued', () async {
+      h.serve((_) => interrupted200());
+      final response = await h.cache.send(
+        http.Request('GET', uri)..headers['authorization'] = 'Bearer a',
+      );
+      await expectLater(response.stream.drain<void>(), throwsA(anything));
+      await partialKept();
+      final partial = await h.cache.store.partialBody(NetCache.keyOf(url));
+      expect(partial!.authorized, isTrue);
+      // Continued by a request without authorization.
+      h.serve(rangeAnswer);
+      final r = await h.get();
+      expect(r.cacheInfo.resumedFrom, kept);
+      await settle();
+      expect((await h.cache.entries()).single.authorized, isTrue);
+      expect(await h.cache.clearAuthorized(), 1);
+      expect(await h.cache.contains(url), isFalse);
+    });
+
+    for (final storage in [
+      AuthorizedStorage.memoryOnly,
+      AuthorizedStorage.none,
+    ]) {
+      test(
+        'of an authorized request is not kept with ${storage.name}',
+        () async {
+          await h.close();
+          h = Harness(store: open(), storeAuthorizedResponses: storage);
+          h.serve((_) => interrupted200());
+          final response = await h.cache.send(
+            http.Request('GET', uri)..headers['authorization'] = 'Bearer a',
+          );
+          await expectLater(response.stream.drain<void>(), throwsA(anything));
+          await partialKept(kept: false);
+          expect(await h.cache.store.partialBodies(), isEmpty);
+          expect(
+            Directory('${root.path}/partial').existsSync()
+                ? Directory('${root.path}/partial').listSync()
+                : const <FileSystemEntity>[],
+            isEmpty,
+          );
+        },
+      );
+    }
+
+    test('of an authorized request kept with AuthorizedStorage.store is not '
+        'continued once the setting changes', () async {
+      h.serve((_) => interrupted200());
+      final response = await h.cache.send(
+        http.Request('GET', uri)..headers['authorization'] = 'Bearer a',
+      );
+      await expectLater(response.stream.drain<void>(), throwsA(anything));
+      await partialKept();
+      await h.close();
+      h = Harness(
+        store: open(),
+        storeAuthorizedResponses: AuthorizedStorage.memoryOnly,
+      );
+      h.serve(rangeAnswer);
+      final r = await h.get();
+      expect(r.bodyBytes, whole);
+      expect(r.cacheInfo.resumedFrom, isNull);
+      expect(h.network.last()!.headers.containsKey('range'), isFalse);
+      expect(await h.cache.store.partialBodies(), isEmpty);
+    });
+
+    test('of an authorized request kept with AuthorizedStorage.store is '
+        'removed by trim once the setting changes', () async {
+      h.serve((_) => interrupted200());
+      final response = await h.cache.send(
+        http.Request('GET', uri)..headers['authorization'] = 'Bearer a',
+      );
+      await expectLater(response.stream.drain<void>(), throwsA(anything));
+      await partialKept();
+      await h.close();
+      h = Harness(
+        store: open(),
+        storeAuthorizedResponses: AuthorizedStorage.memoryOnly,
+      );
+      expect(await h.cache.store.partialBodies(), hasLength(1));
+      await h.cache.trim();
+      expect(await h.cache.store.partialBodies(), isEmpty);
+    });
+
     test('whose files are damaged is removed when the store opens', () async {
       await interruptOnce();
       await h.close();
@@ -565,4 +821,97 @@ void main() {
       expect(await h.cache.contains(used), isTrue);
     });
   });
+}
+
+/// A disk store whose partial body is removed when a download continues
+/// it, while it is read, as when the cache is cleared at that moment.
+final class _LosingPartialStore extends CacheStore {
+  _LosingPartialStore(this.inner);
+
+  final DiskStore inner;
+  bool losePartial = false;
+
+  /// Called before a partial body is removed.
+  Future<void> Function()? beforeRemovePartial;
+
+  /// How many removals of partial bodies ended.
+  int removedPartials = 0;
+
+  @override
+  int get maxBytes => inner.maxBytes;
+
+  @override
+  int? get maxEntries => inner.maxEntries;
+
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+
+  @override
+  bool get keepsPartialBodies => inner.keepsPartialBodies;
+
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  @override
+  Future<void> remove(String id) => inner.remove(id);
+
+  @override
+  Future<void> clear() => inner.clear();
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+
+  @override
+  Future<void> flush() => inner.flush();
+
+  @override
+  Future<void> close() => inner.close();
+
+  @override
+  Future<bool> keepPartial(CacheWriter writer, CacheEntry partial) =>
+      inner.keepPartial(writer, partial);
+
+  @override
+  Future<CacheEntry?> partialBody(String key) => inner.partialBody(key);
+
+  @override
+  Future<List<CacheEntry>> partialBodies() => inner.partialBodies();
+
+  @override
+  Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) =>
+      inner.openReadPartial(partial);
+
+  @override
+  Future<CacheWriter> openWriteAfterPartial(
+    CacheEntry entry,
+    CacheEntry partial,
+  ) async {
+    if (losePartial) await inner.removePartial(partial.key);
+    return inner.openWriteAfterPartial(entry, partial);
+  }
+
+  @override
+  Future<void> removePartial(String key) async {
+    await beforeRemovePartial?.call();
+    await inner.removePartial(key);
+    removedPartials++;
+  }
 }

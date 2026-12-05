@@ -145,6 +145,19 @@ Future<void> load(WidgetTester tester) async {
   await tester.pump();
 }
 
+/// Waits for [future] while the test's fake clock runs: the cache returns
+/// to the event loop between slices of its work, on the test's timers.
+Future<T> completed<T>(WidgetTester tester, Future<T> future) async {
+  var done = false;
+  future.whenComplete(() => done = true).ignore();
+  while (!done) {
+    // With a duration, so that the timers due now run.
+    await tester.pump(Duration.zero);
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+  }
+  return future;
+}
+
 Widget app(Widget child) => Directionality(
   textDirection: TextDirection.ltr,
   child: MediaQuery(
@@ -1212,9 +1225,7 @@ void main() {
       );
       await load(tester);
       await tester.pumpAndSettle();
-      final clearing = NetImage.clearAuthorized();
-      await load(tester);
-      expect(await clearing, 1);
+      expect(await completed(tester, NetImage.clearAuthorized()), 1);
       await load(tester);
       await tester.pumpAndSettle();
       expect(images.requests(url), 2);

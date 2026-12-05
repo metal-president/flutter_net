@@ -8,15 +8,19 @@ URL whose format is not known in advance needs only `NetImage`.
 
 <!-- no-check -->
 ```dart
+import 'package:net_image/net_image.dart';
+import 'package:net_svg/net_svg.dart';
+
 void main() {
   NetImage.configure(formats: [svgFormat]);
   runApp(const MyApp());
 }
 ```
 
-**Requirements:** Flutter 3.50 or later. Android, iOS, macOS, Windows,
-Linux and the web. SVG is drawn with
-[`flutter_svg`](https://pub.dev/packages/flutter_svg).
+**Requirements:** Flutter 3.50 or later. Android 7.0 (API 24), iOS 15
+and macOS 12 or later, Windows, Linux and the web. SVG is drawn with
+[`flutter_svg`](https://pub.dev/packages/flutter_svg). Platform setup
+(network permission and entitlements) is the same as for `net_image`.
 
 > **Status:** 0.1.x. Breaking changes come with a new minor version
 > (0.2.0).
@@ -55,13 +59,14 @@ whose message says how to add it.
 
 ## How SVG is detected
 
-A response is SVG when its `Content-Type` is `image/svg+xml`, or when its
-body starts with an `<svg>` element, after a byte order mark, white space,
-an XML declaration, comments and a DOCTYPE. Only the first 4 KB of the
-body are examined. The URL's extension is not used, and a body that
-starts like a PNG, JPEG, GIF, WebP or BMP image is never SVG, so a wrong
-`Content-Type` (such as `text/plain` or `application/octet-stream`) does
-not matter.
+A response is SVG when its `Content-Type` is `image/svg+xml`, or when
+its body starts with an `<svg>` element, after a byte order mark, white
+space, an XML declaration, comments and a DOCTYPE. Only the first 4 KB
+of the body are examined. The URL's extension is not used (except
+`.svgz` for compressed files, see [Limits and
+errors](#limits-and-errors)), and a body that starts like a PNG, JPEG,
+GIF, WebP or BMP image is never SVG, so a wrong `Content-Type` (such as
+`text/plain` or `application/octet-stream`) does not matter.
 
 ## Display
 
@@ -78,12 +83,14 @@ not matter.
   (`BlendMode.srcIn` by default), for example to tint an icon.
 - `repeat`, `centerSlice`, `filterQuality`, `isAntiAlias`, `resize` and
   `animate` only mean something for raster images and are ignored.
-- Parsed SVG images are kept in memory (100 by default), so an SVG shown
-  again (in a list, after navigation, in a `Hero`) appears in the first
-  frame without a placeholder or fade. A parsed image is used only while
-  its stored response is fresh, and is dropped when the image is evicted,
-  cleared, updated on the server or removed by `clearAuthorized()`.
-- `NetImage.precache` parses an SVG, so that it shows in the first frame.
+- Parsed SVG images are kept in memory (100 by default,
+  `maxCachedImages` of `SvgFormat`), so an SVG shown again (in a list,
+  after navigation, in a `Hero`) appears in the first frame without a
+  placeholder or fade. A parsed image is used only while its stored
+  response is fresh, and is dropped when the image is evicted, cleared,
+  updated on the server or removed by `clearAuthorized()`. -
+  `NetImage.precache` parses an SVG, so that it shows in the first
+  frame.
 
 `SvgFormat` sets the options for every SVG, and `formatOptions` those of
 one image, overriding the values it sets:
@@ -179,10 +186,11 @@ other paint arguments do not apply then.
 
 ## Dependencies
 
-`net_svg` depends on `flutter_svg`, which depends on `xml` and
-`petitparser`. Those limit the versions of `xml` an app can use (for
-example, at most 7.0.x); when an app needs a newer `xml`, dependency
-resolution fails until `flutter_svg` allows it. `net_image` and
+`net_svg` depends on `flutter_svg`, which depends (through
+`vector_graphics_compiler`) on `xml` and `petitparser`. Those limit the
+versions of `xml` an app can use (for example, at most 7.0.1); when an
+app needs a newer `xml`, dependency resolution fails until they allow
+it. `net_image` and
 `net_cache` do not depend on `flutter_svg`.
 
 ## Maintenance

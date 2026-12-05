@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'cache_entry.dart';
+import 'staged_writer.dart' as staged;
+import 'staged_writer.dart' show StagedCacheWriter;
 import 'store.dart';
 
 /// Keeps small bodies of [inner] in memory, so that they are served without
@@ -41,7 +43,7 @@ final class MemoryFrontStore extends CacheStore {
   void _keep(CacheEntry entry, Map<String, String> headers, Uint8List bytes) {
     if (bytes.length > _largest || bytes.length != entry.size) return;
     _forget(entry.id);
-    _bodies[entry.id] = _Body(entry.storedAt, headers, bytes);
+    _bodies[entry.id] = _Body(entry, headers, bytes);
     _bytes += bytes.length;
     while (_bytes > memoryMaxBytes && _bodies.isNotEmpty) {
       _forget(_bodies.keys.first);
@@ -70,8 +72,8 @@ final class MemoryFrontStore extends CacheStore {
   Future<StoredResponse?> openRead(CacheEntry entry) async {
     final kept = _bodies.remove(entry.id);
     if (kept != null) {
-      // The same body while the entry has the same storedAt and size.
-      if (kept.storedAt == entry.storedAt && kept.bytes.length == entry.size) {
+      // The body of the same version only.
+      if (kept.isOf(entry)) {
         _bodies[entry.id] = kept;
         return StoredResponse(kept.headers, Stream.value(kept.bytes));
       }
@@ -95,7 +97,7 @@ final class MemoryFrontStore extends CacheStore {
   ) async {
     final kept = _bodies.remove(entry.id);
     if (kept != null) {
-      if (kept.storedAt == entry.storedAt && kept.bytes.length == entry.size) {
+      if (kept.isOf(entry)) {
         _bodies[entry.id] = kept;
         return StoredResponse(
           kept.headers,
@@ -110,7 +112,7 @@ final class MemoryFrontStore extends CacheStore {
   @override
   Future<Map<String, String>?> readHeaders(CacheEntry entry) async {
     final kept = _bodies[entry.id];
-    if (kept != null && kept.storedAt == entry.storedAt) return kept.headers;
+    if (kept != null && kept.isOf(entry)) return kept.headers;
     return inner.readHeaders(entry);
   }
 
@@ -169,9 +171,12 @@ final class MemoryFrontStore extends CacheStore {
   @override
   Future<void> update(CacheEntry entry) async {
     await inner.update(entry);
-    // A 304 keeps the body; the stored time and headers may change.
+    // A 304 keeps the body (the stored time, the size and the digest) and
+    // may change the headers. A body kept of another version goes.
     final kept = _bodies[entry.id];
-    if (kept != null) {
+    if (kept != null && !kept.isOf(entry)) {
+      _forget(entry.id);
+    } else if (kept != null) {
       final headers = entry.hasAllHeaders
           ? entry.headers
           : {
@@ -179,7 +184,7 @@ final class MemoryFrontStore extends CacheStore {
                 if (!CacheEntry.indexedHeaders.contains(key)) key: value,
               ...entry.headers,
             };
-      _bodies[entry.id] = _Body(entry.storedAt, headers, kept.bytes);
+      _bodies[entry.id] = _Body(entry, headers, kept.bytes);
     }
   }
 
@@ -227,14 +232,25 @@ final class MemoryFrontStore extends CacheStore {
 }
 
 final class _Body {
-  _Body(this.storedAt, this.headers, this.bytes);
+  _Body(CacheEntry entry, this.headers, this.bytes)
+    : storedAt = entry.storedAt.millisecondsSinceEpoch,
+      digest = entry.digest;
 
-  final DateTime storedAt;
+  /// The version of the entry that the body is of: when it was stored (to
+  /// the millisecond, as the stores keep it), and the digest of the body.
+  final int storedAt;
+  final String? digest;
   final Map<String, String> headers;
   final Uint8List bytes;
+
+  /// Whether this is the body of the version of [entry].
+  bool isOf(CacheEntry entry) =>
+      storedAt == entry.storedAt.millisecondsSinceEpoch &&
+      digest == entry.digest &&
+      bytes.length == entry.size;
 }
 
-final class _FrontWriter implements CacheWriter {
+final class _FrontWriter implements StagedCacheWriter {
   _FrontWriter(this._front, this._inner, {bool keepInMemory = true})
     : _small = keepInMemory ? BytesBuilder() : null;
 
@@ -265,6 +281,9 @@ final class _FrontWriter implements CacheWriter {
     }
     return committed;
   }
+
+  @override
+  Future<void> finishWriting() => staged.finishWriting(_inner);
 
   @override
   Future<void> abort() => _inner.abort();

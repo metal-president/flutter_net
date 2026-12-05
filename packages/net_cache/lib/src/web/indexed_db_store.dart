@@ -11,6 +11,7 @@ import 'package:web/web.dart' as web;
 
 import '../cache_entry.dart';
 import '../digest.dart';
+import '../entry_binding.dart';
 import '../errors.dart';
 import '../logging.dart';
 import '../memory_store.dart';
@@ -18,7 +19,7 @@ import '../store.dart';
 import '../store_cipher.dart';
 
 const _formatName = 'net_cache.idb';
-const _formatVersion = 1;
+const _formatVersion = 2;
 
 const _indexStore = 'index';
 const _bodyStore = 'bodies';
@@ -636,7 +637,8 @@ final class IndexedDbStore extends CacheStore {
       await for (final chunk in cipher.decryptStream(Stream.value(stored))) {
         builder.add(chunk);
       }
-      final body = builder.takeBytes();
+      // The body starts with the binding to its entry.
+      final body = unbound(builder.takeBytes(), record.entry.id);
       if (body.length != record.entry.size) {
         throw const FormatException('The body has another size');
       }
@@ -726,7 +728,9 @@ final class IndexedDbStore extends CacheStore {
       value = body;
     } else {
       final builder = BytesBuilder(copy: false);
-      await for (final chunk in cipher.encryptStream(Stream.value(body))) {
+      // The body starts with the binding to its entry.
+      final plain = Stream.fromIterable([entryBinding(entry.id), body]);
+      await for (final chunk in cipher.encryptStream(plain)) {
         builder.add(chunk);
       }
       value = builder.takeBytes();

@@ -170,20 +170,23 @@ const _extensionsByType = {
 
 final _safeExtension = RegExp(r'^[a-z0-9]{1,10}$');
 
+/// [value] as a file extension without the dot, in lower case, or null
+/// when it is not 1 to 10 letters or digits.
+@internal
+String? plainFileExtension(String? value) {
+  if (value == null) return null;
+  var ext = value.trim().toLowerCase();
+  if (ext.startsWith('.')) ext = ext.substring(1);
+  return _safeExtension.hasMatch(ext) ? ext : null;
+}
+
 /// The file extension (without the dot) for a response: [preferred] if it is
 /// given, else the one for the `Content-Type` [contentType], else the one at
 /// the end of the path of [url]. Returns null when none is found. Only
 /// short alphanumeric extensions are returned.
 @internal
 String? fileExtension({String? preferred, String? contentType, Uri? url}) {
-  String? clean(String? value) {
-    if (value == null) return null;
-    var ext = value.trim().toLowerCase();
-    if (ext.startsWith('.')) ext = ext.substring(1);
-    return _safeExtension.hasMatch(ext) ? ext : null;
-  }
-
-  final fromPreferred = clean(preferred);
+  final fromPreferred = plainFileExtension(preferred);
   if (fromPreferred != null) return fromPreferred;
   if (contentType != null) {
     try {
@@ -199,7 +202,7 @@ String? fileExtension({String? preferred, String? contentType, Uri? url}) {
     final last = segments.isEmpty ? '' : segments.last;
     final dot = last.lastIndexOf('.');
     if (dot > 0 && dot < last.length - 1) {
-      return clean(last.substring(dot + 1));
+      return plainFileExtension(last.substring(dot + 1));
     }
   }
   return null;

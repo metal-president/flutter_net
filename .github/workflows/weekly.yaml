@@ -2,8 +2,9 @@ name: Weekly
 
 # The analysis, the tests, the README code examples and the example builds
 # on the latest Flutter beta, once a week and on demand, to find breaking
-# changes before they reach a stable release. Pull request CI runs on the
-# stable version in .fvmrc only.
+# changes before they reach a stable release (pull request CI runs on the
+# stable version in .fvmrc only), and the stress test of net_cache with
+# many seeds.
 on:
   schedule:
     - cron: "23 3 * * 1"
@@ -61,6 +62,36 @@ jobs:
           for dir in packages/net_http/example packages/net_image/example; do
             (cd "$dir" && flutter build web && flutter build web --wasm)
           done
+
+  # The randomized concurrency test of net_cache with many seeds, on the
+  # Flutter version of .fvmrc. A failure prints the seed that replays it
+  # (docs/development.md).
+  stress:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      - name: Run 100 seeds, new ones each week
+        shell: bash
+        working-directory: packages/net_cache
+        env:
+          STRESS_SEEDS: "100"
+          STRESS_OPS: "600"
+        run: |
+          export STRESS_FIRST_SEED=$(( ${{ github.run_number }} * 1000 ))
+          echo "Seeds from $STRESS_FIRST_SEED"
+          dart test -t stress --reporter expanded
 
   build-android-beta:
     runs-on: ubuntu-latest

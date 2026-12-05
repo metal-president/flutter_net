@@ -29,8 +29,9 @@ slowdown warnings in CI:
   inside it, and so does a pause; a collection takes several milliseconds
   at a time on a phone whatever the cache does.
 
-Numbers to publish come from a release build (AOT) on a mid-range Android
-phone, and an iPhone if possible, never from `dart run` (JIT).
+Numbers to publish come from a profile build (AOT, as in a release build)
+on a mid-range Android phone, and an iPhone if possible, never from
+`dart run` (JIT).
 
 ## On a phone
 

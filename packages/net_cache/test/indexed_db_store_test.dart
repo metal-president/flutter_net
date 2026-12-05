@@ -202,6 +202,30 @@ void main() {
     expect(again.requests, 0);
   });
 
+  test('encrypted bodies swapped between two entries are not read as the '
+      'other entry', () async {
+    const other = 'https://example.com/other';
+    final h = harness(store(cipher: InsecureTestCipher()));
+    h.respond(200, body: 'A' * 300, headers: cacheable);
+    h.respond(200, body: 'B' * 300, headers: cacheable, path: other);
+    await h.get();
+    await h.get(path: other);
+    await h.close();
+    final keys = await _keys(name, 'bodies');
+    final values = await _values(name, 'bodies');
+    expect(keys, hasLength(2));
+    await _write(name, 'bodies', (o) {
+      o
+        ..put(values[1].buffer.toJS, keys[0].toJS)
+        ..put(values[0].buffer.toJS, keys[1].toJS);
+    });
+    final again = harness(store(cipher: InsecureTestCipher()));
+    again.respond(200, body: 'fresh A', headers: cacheable);
+    again.respond(200, body: 'fresh B', headers: cacheable, path: other);
+    expect((await again.get()).body, 'fresh A');
+    expect((await again.get(path: other)).body, 'fresh B');
+  });
+
   test('another cipher id empties the database', () async {
     final h = harness(store(cipher: InsecureTestCipher(id: 'one')));
     h.respond(200, headers: cacheable);

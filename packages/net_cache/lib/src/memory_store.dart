@@ -82,8 +82,20 @@ final class MemoryStore extends CacheStore {
     return StoredResponse(
       stored.entry.headers,
       Stream<List<int>>.value(stored.body),
+      replacedBy: _replacement(entry, stored.entry),
     );
   }
+
+  /// [current], stored with the id of [entry], when it is another version
+  /// (stored again since [entry] was read).
+  static CacheEntry? _replacement(CacheEntry entry, CacheEntry current) =>
+      // To the millisecond, like the other stores.
+      current.storedAt.millisecondsSinceEpoch ==
+              entry.storedAt.millisecondsSinceEpoch &&
+          current.size == entry.size &&
+          current.digest == entry.digest
+      ? null
+      : current;
 
   @override
   Future<StoredResponse?> openReadRange(
@@ -101,6 +113,7 @@ final class MemoryStore extends CacheStore {
     return StoredResponse(
       stored.entry.headers,
       Stream<List<int>>.value(Uint8List.sublistView(body, from, to)),
+      replacedBy: _replacement(entry, stored.entry),
     );
   }
 

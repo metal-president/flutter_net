@@ -555,6 +555,33 @@ final List<_Check> _checks = [
     ]);
     _equals('body written after clear()', await c.read(entry), [9]);
   }),
+  _Check('openRead() tells that the entry was stored again', (c) async {
+    final first = await c.write(c.entry('again'), [
+      [1],
+    ]);
+    c.clock.advance(const Duration(minutes: 1));
+    final second = await c.write(c.entry('again'), [
+      [2, 2],
+    ]);
+    for (final (name, read) in [
+      ('openRead()', await c.s.openRead(first)),
+      ('openReadRange()', await c.s.openReadRange(first, 0, 1)),
+    ]) {
+      await read?.body.drain<void>();
+      _equals(
+        '$name of the first version: replacedBy.storedAt',
+        read?.replacedBy?.storedAt,
+        second.storedAt,
+      );
+    }
+    final current = await c.s.openRead(second);
+    await current?.body.drain<void>();
+    _equals(
+      'openRead() of the version stored now: replacedBy',
+      current?.replacedBy,
+      null,
+    );
+  }),
   _Check('openRead() of an unknown entry returns null', (c) async {
     _equals('openRead()', await c.s.openRead(c.entry('unknown')), null);
   }),
@@ -780,6 +807,33 @@ final List<_Check> _checks = [
     );
     _equals('totalBytes() after commit', await c.s.totalBytes(), 8);
   }),
+  _Check(
+    'a partial body replaced by another is not read nor continued',
+    needsPartial: true,
+    (c) async {
+      final entry = c.entry('replaced');
+      await c.keepPartial(entry, [
+        [1, 2, 3],
+      ]);
+      final first = (await c.s.partialBody(entry.key))!;
+      c.clock.advance(const Duration(seconds: 1));
+      await c.keepPartial(entry.copyWith(storedAt: c.clock.now()), [
+        [7, 7, 7, 7],
+      ]);
+      _equals(
+        'openReadPartial() of the one before',
+        await c.readPartial(first),
+        null,
+      );
+      var refused = false;
+      try {
+        await c.s.openWriteAfterPartial(entry, first);
+      } on StateError {
+        refused = true;
+      }
+      _equals('openWriteAfterPartial() of the one before', refused, true);
+    },
+  ),
   _Check('a continued partial body can be kept again', needsPartial: true, (
     c,
   ) async {

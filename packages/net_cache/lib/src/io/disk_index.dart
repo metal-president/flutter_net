@@ -9,7 +9,7 @@ part of 'disk_store.dart';
 // entry is unpacked into a [_Meta] when it is used.
 
 /// The bytes of the fixed fields of a packed entry.
-const _fixedBytes = 96;
+const _fixedBytes = 104;
 
 // The offsets of the fixed fields.
 const _atAccessed = 0;
@@ -25,10 +25,13 @@ const _atDigest = 64;
 // The size of the body file, which differs from the size of the body when
 // the store encrypts.
 const _atStoredSize = 72;
+// The version of the entry's files, a part of their names: a new version
+// gets new files, so that reads of the version before go on.
+const _atVersion = 80;
 // The neighbors in the order of use (positions plus one, 0 for none). They
 // are rebuilt when the index is read, so their value in the file is unused.
-const _atPrevious = 80;
-const _atNext = 88;
+const _atPrevious = 88;
+const _atNext = 96;
 
 const _flagAuthorized = 1;
 const _flagFreshUntil = 2;
@@ -66,10 +69,12 @@ final class _Meta {
     required this.ext,
     required this.authorized,
     required this.evictFirstAfter,
+    required this.version,
   });
 
   factory _Meta.of(
     CacheEntry e, {
+    required int version,
     int? size,
     int? storedSize,
     String? ext,
@@ -95,6 +100,7 @@ final class _Meta {
       ext: _intern(ext ?? e.fileExtension),
       authorized: e.authorized,
       evictFirstAfter: e.evictFirstAfter?.millisecondsSinceEpoch,
+      version: version,
     );
   }
 
@@ -127,6 +133,7 @@ final class _Meta {
           ? null
           : view.getInt64(start + _atFreshUntil, Endian.little),
       authorized: flags & _flagAuthorized != 0,
+      version: view.getInt64(start + _atVersion, Endian.little),
     );
   }
 
@@ -160,6 +167,9 @@ final class _Meta {
   final String? ext;
   final bool authorized;
   final int? evictFirstAfter;
+
+  /// The version of the entry's files (see [_atVersion]).
+  final int version;
 
   /// The packed entry: the fixed fields, then the strings (id, key, url,
   /// reason, headers, vary, extension), each as its UTF-8 length plus one
@@ -202,6 +212,7 @@ final class _Meta {
       ..setInt64(_atStored, storedAt, Endian.little)
       ..setInt64(_atSize, size, Endian.little)
       ..setInt64(_atStoredSize, storedSize, Endian.little)
+      ..setInt64(_atVersion, version, Endian.little)
       ..setInt64(_atFreshUntil, freshUntil ?? 0, Endian.little)
       ..setInt32(_atStatus, status, Endian.little)
       ..setUint8(
@@ -285,6 +296,19 @@ final class _StringReader {
   final Uint8List _bytes;
   int _at;
 
+  /// Goes past the next string without decoding it.
+  void skip() {
+    var length = 0;
+    var shift = 0;
+    for (;;) {
+      final byte = _bytes[_at++];
+      length |= (byte & 0x7f) << shift;
+      if (byte < 0x80) break;
+      shift += 7;
+    }
+    if (length > 0) _at += length - 1;
+  }
+
   String? next() {
     var length = 0;
     var shift = 0;
@@ -302,6 +326,39 @@ final class _StringReader {
       allowMalformed: true,
     );
   }
+}
+
+/// An id that is a plain file name: letters, digits, `-` and `_` (the ids
+/// that `NetCache` makes are 64 hexadecimal digits).
+final _plainId = RegExp(r'^[0-9A-Za-z_-]{1,128}$');
+
+/// A file extension that is a plain part of a file name.
+final _plainExtension = RegExp(r'^[a-z0-9]{1,10}$');
+
+/// The names of devices on Windows, which are not files there, whatever
+/// their extension.
+final _windowsDevice = RegExp(
+  r'^(con|prn|aux|nul|com[0-9]|lpt[0-9])$',
+  caseSensitive: false,
+);
+
+/// Whether [id] and [ext] can be used in file names: they never lead out
+/// of the directory of the store, or to a device.
+bool _arePlainNames(String id, String? ext) =>
+    _plainId.hasMatch(id) &&
+    !_windowsDevice.hasMatch(id) &&
+    (ext == null || _plainExtension.hasMatch(ext));
+
+/// Whether the id and the file extension of the packed entry at
+/// `bytes[start..end)` (see [_isPacked]) are plain names.
+bool _hasPlainNames(Uint8List bytes, int start) {
+  final reader = _StringReader(bytes, start + _fixedBytes);
+  final id = reader.next();
+  // After the id: the key, URL, reason, headers and Vary.
+  for (var i = 0; i < 5; i++) {
+    reader.skip();
+  }
+  return id != null && _arePlainNames(id, reader.next());
 }
 
 /// Whether `bytes[start..end)` is a packed entry: the fixed fields and
@@ -513,6 +570,9 @@ final class _Entries {
 
   int accessedAt(int pos) =>
       _views[_segment(pos)]!.getInt64(_start(pos) + _atAccessed, Endian.little);
+
+  /// The version of the files of the entry at [pos].
+  int versionAt(int pos) => _int64At(pos, _atVersion);
 
   /// The size of the body file of the entry at [pos].
   int storedSizeAt(int pos) => _views[_segment(pos)]!.getInt64(
@@ -1602,7 +1662,11 @@ final class _IndexReplay {
     );
 
     switch (bytes[start]) {
-      case _putRecord when _isPacked(bytes, start + 1, end):
+      // An id or an extension that is not a plain name would be a path to
+      // another file: the record is damaged.
+      case _putRecord
+          when _isPacked(bytes, start + 1, end) &&
+              _hasPlainNames(bytes, start + 1):
         _entries.add(Uint8List.sublistView(bytes, start + 1, end));
       case _deleteRecord:
         final pos = _entries.find(idAt(start + 1));

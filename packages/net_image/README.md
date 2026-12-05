@@ -10,8 +10,15 @@ standard through [`net_cache`](https://pub.dev/packages/net_cache).
 const image = NetImage('https://example.com/photo.jpg');
 ```
 
-**Requirements:** Flutter 3.50 or later. Android, iOS, macOS, Windows,
-Linux and the web (JavaScript and WebAssembly). No native code.
+**Requirements:** Flutter 3.50 or later. Android 7.0 (API 24), iOS 15 and
+macOS 12 or later, Windows, Linux and the web (JavaScript and
+WebAssembly). No native code. A macOS app needs the
+`com.apple.security.network.client` entitlement in
+`macos/Runner/DebugProfile.entitlements` and `Release.entitlements` to
+reach the network. A Flutter app for Android needs
+`<uses-permission android:name="android.permission.INTERNET"/>` in
+`android/app/src/main/AndroidManifest.xml` for release builds (Flutter's
+template has it only in the debug and profile manifests).
 
 > **Status:** 0.1.x. Breaking changes come with a new minor version
 > (0.2.0).
@@ -111,8 +118,10 @@ final image = NetImage(
   it takes longer than 150 ms (`placeholderDelay`).
 - Only images downloaded from the network fade in (250 ms; `fadeIn`,
   `fadeInDuration`, `fadeInCurve`), over the placeholder if it was shown.
-- The image key compares by value (URL or `cacheKey`, scale, decoded size,
-  animation), never headers, so rebuilds do not reload.
+- The image key compares by value (URL or `cacheKey`, scale, decoded size
+  and fit, animation, device pixel ratio, format options and the
+  `NetCache` given to the image), never headers, so rebuilds do not
+  reload.
 - `Hero` works from the first flight: while a new size decodes, another
   decoded size of the same image is shown.
 - `keepOldImageOnUrlChange: true` keeps the previous image until the new
@@ -208,9 +217,9 @@ grows past it.
   other side limits the size; when both are, the screen size does.
 - `BoxFit.cover` decodes to cover the box; `BoxFit.none` decodes at full
   size.
-- `NetImageResize.none` turns this off; `NetImageResize.exact(width: ...,
-  height: ...)` sets the size in physical pixels. `NetImageProvider` alone
-  uses only explicit sizes.
+- `NetImageResize.none` turns this off;
+  `NetImageResize.exact(width: ..., height: ...)` sets the size in
+  physical pixels. `NetImageProvider` alone uses only explicit sizes.
 - The disk cache keeps one original per image; each decoded size is a
   separate entry of Flutter's `ImageCache`, whose size limits apply.
 
@@ -243,7 +252,7 @@ grows past it.
 | Old image kept while a new URL loads | No (`keepOldImageOnUrlChange`) |
 | Automatic updates, animations | Yes, yes (`autoUpdate`, `animate`) |
 | Kind of cache | Private (the shared mode of `net_cache` is not used) |
-| Store encryption | None (for the disk mode, set `NetImage.defaultCache = NetImage.createCache(store: DiskStore(..., cipher: ...))`; on the web, the same with `IndexedDbStore` and `webPersistentCache`) |
+| Store encryption | None (set `NetImage.defaultCache` to a `NetCache` with `DiskStore(..., cipher: ...)` from `package:net_cache/io.dart`, or on the web `IndexedDbStore` from `package:net_cache/web.dart`; see below) |
 | Log level | `LogLevel.warning` (expected network errors are not logged) |
 
 **Freshness** (how long an image is used without asking the server) comes
@@ -255,13 +264,18 @@ be revalidated with a cheap 304 and shown while offline. See the
 
 `mode` chooses the cache: `NetImageMode.disk` (default), `memory` or
 `none`. `cache` passes your own `NetCache`, for example a separate
-directory and size for avatars:
+directory and size for avatars. `DiskStore` is in
+`package:net_cache/io.dart`: add `net_cache` (`flutter pub add net_cache`)
+and import it.
 
 <!-- no-check -->
 ```dart
+import 'package:net_cache/io.dart';
+
 final avatars = NetCache(
   store: DiskStore(avatarDirectory, maxBytes: 20 * 1024 * 1024),
   freshness: FreshnessOptions.images,
+  retry: const RetryOptions(maxRetries: 2), // as for the default caches
 );
 NetImage(url, cache: avatars);
 ```
@@ -273,7 +287,12 @@ a cache with the image defaults.
 
 Either give the new image a new URL (best: the old one can be cached
 forever), or have the server send `Cache-Control: no-cache` with an `ETag`
-so every use is revalidated cheaply.
+so every use is revalidated cheaply. An image sent with `no-cache` (or
+`must-revalidate`) is not shown from the cache when the server cannot be
+reached, since it must be revalidated first, even with `stale-if-error`;
+for an image that should still show offline, send `max-age=0` with the
+`ETag` instead (see "Offline" in the
+[`net_cache` README](https://pub.dev/packages/net_cache#network-behavior)).
 
 - `autoUpdate` (on by default) switches a shown image to the new content
   when its cache entry is updated, for example by a background
@@ -360,9 +379,10 @@ NetImage.configure(
 );
 ```
 
-`client`, `maxRetries`, logging and `onError` apply to later requests.
-`cacheDirectory` and the sizes apply only before the first image loads;
-after that they are ignored with a warning.
+`client`, `maxRetries`, logging, `onError` and `formats` apply to later
+loads. `cacheDirectory`, the sizes and `webPersistentCache` apply only
+before the first image loads; after that they are ignored with a
+warning.
 
 Logging uses the levels and records of `net_cache`: `onLog` receives a
 `NetLogRecord` with the level, message, package name, time, error and
@@ -436,9 +456,7 @@ stays stored, since another download would give the same result.
 ## On the web
 
 - Images are fetched with `http` (the browser's `fetch`), so headers,
-  resized decoding, progress and errors work as on other platforms. The
-  browser's own HTTP cache keeps images across visits when the server
-  sends `Cache-Control`.
+  resized decoding, progress and errors work as on other platforms.
 - When CORS does not allow reading an image, it is shown with an HTML
   `<img>` element instead (`webFallback: NetImageWebFallback.auto`).
   Headers, resized decoding and cache management do not apply to such
@@ -484,6 +502,13 @@ default, so let it run with `tester.runAsync`:
 
 <!-- no-check -->
 ```dart
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:net_image/net_image.dart';
+import 'package:net_image/testing.dart';
+
 Future<void> loadImages(WidgetTester tester) async {
   for (var i = 0; i < 5; i++) {
     await tester.pump();
