@@ -21,7 +21,9 @@ final class _CountingClient extends http.BaseClient {
 
   final int chunks;
 
-  /// The time between two chunks.
+  /// The time between two chunks, on average: a timer that wakes up late
+  /// (Windows wakes timers up every 15.6 ms or so) does not slow the body
+  /// down, since the next chunks catch up, by at most 10 chunks.
   final Duration delay;
 
   /// Whether the response has a Content-Length.
@@ -31,10 +33,15 @@ final class _CountingClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     Stream<List<int>> body() async* {
+      final clock = Stopwatch()..start();
+      var next = Duration.zero;
       for (var i = 0; i < chunks; i++) {
         produced++;
         yield Uint8List(chunkBytes);
-        await Future<void>.delayed(delay);
+        next += delay;
+        final now = clock.elapsed;
+        if (now - next > delay * 10) next = now - delay * 10;
+        await Future<void>.delayed(next > now ? next - now : Duration.zero);
       }
     }
 
