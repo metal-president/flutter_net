@@ -2888,8 +2888,10 @@ void main() {
           200,
           headers: {'cache-control': 'no-store'},
           body: () async* {
-            // After the file was placed, before its first bytes.
+            // After the file was placed, before its first bytes; its open
+            // fails before the bytes come.
             await s.transientDirectory.delete(recursive: true);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
             yield [1, 2, 3];
             // The file failed to open before the end of the body.
             await Future<void>.delayed(const Duration(milliseconds: 50));

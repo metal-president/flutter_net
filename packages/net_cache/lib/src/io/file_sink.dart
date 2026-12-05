@@ -3,11 +3,13 @@ import 'dart:io';
 
 /// Opens a sink that writes [file], to be closed with [closeFileSink].
 ///
-/// Its `done` future is listened to at once: when the file fails to open
-/// (for example because its directory was deleted), `done` completes with
-/// the error before the sink is closed, and [closeFileSink] throws it.
+/// `File.openWrite` starts opening the file at once, and an error of that
+/// open (for example because the directory was deleted) is unhandled if it
+/// comes before the sink passes its first bytes on. So the sink passes on
+/// no bytes at once, which takes the open's result, and its `done` future
+/// is listened to: the error is given to [closeFileSink] instead.
 IOSink openFileSink(File file, {FileMode mode = FileMode.write}) {
-  final sink = file.openWrite(mode: mode);
+  final sink = file.openWrite(mode: mode)..add(const <int>[]);
   unawaited(sink.done.then<void>((_) {}, onError: (Object _) {}));
   return sink;
 }
