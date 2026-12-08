@@ -1,7 +1,8 @@
 name: Benchmark
 
-# The disk store benchmarks of net_cache (packages/net_cache/benchmark),
-# compared with the previous run on main. The benchmark runs three times and
+# The benchmarks of net_cache (packages/net_cache/benchmark): the disk
+# store, and first fetches through the cache and the proxy, compared with
+# the previous run on main. The benchmark runs three times and
 # each result is the median of the runs. A result at least 30% slower, or
 # over its limit (the 99th percentile of the slices of the cache's work,
 # index memory per entry), gives a warning on the run and its summary; the
@@ -72,7 +73,7 @@ jobs:
             "$RUNNER_TEMP/run3.json" \
             | tee "$RUNNER_TEMP/table.md"
           {
-            echo "## Disk store benchmarks"
+            echo "## net_cache benchmarks"
             echo
             grep -v '^::' "$RUNNER_TEMP/table.md"
           } >> "$GITHUB_STEP_SUMMARY"

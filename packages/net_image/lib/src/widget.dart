@@ -208,6 +208,11 @@ class NetImage extends StatefulWidget {
   final HeadersBuilder? headersBuilder;
 
   /// The cache to use instead of the default cache of [mode].
+  ///
+  /// Clear such a cache through [NetImage.clearAuthorized] or
+  /// [NetImage.clearAll] (given as their `cache`), not with its own
+  /// `clear` or `clearAuthorized`: those do not tell the widgets, and the
+  /// decoded images would stay on screen and in memory.
   final NetCache? cache;
 
   /// Which default cache to use.
@@ -512,11 +517,21 @@ class NetImage extends StatefulWidget {
   );
 
   /// Downloads [url] into the cache without decoding it, for images that
-  /// will be shown soon. Returns true when the image is stored (also when a
-  /// fresh one was already stored) and false when it failed.
+  /// will be shown soon. Returns true when the request succeeded or a
+  /// fresh image was already stored, and false when it failed.
   ///
   /// Never throws, since it is often called without `await`: failures go
-  /// to `onError` of [defaults] and to the log.
+  /// to the `onError` of [configure] and to the log.
+  ///
+  /// True means that the request succeeded: a response that the cache
+  /// may not store (`no-store`, for example) gives true as well. While
+  /// the user signs out ([clearAuthorized], [clearAll]), a prefetch with
+  /// the [headers] of an authorized request sends nothing, as a load
+  /// does: it returns false once the sign-out has ended. One that was
+  /// sent before the sign-out, and whose response came after it started,
+  /// is not stored, and returns false too. (One whose response had begun
+  /// to arrive when the sign-out started is not stored either, but may
+  /// still return true.)
   static Future<bool> prefetch(
     String url, {
     String? cacheKey,
@@ -530,13 +545,26 @@ class NetImage extends StatefulWidget {
       return false;
     }
     try {
-      await NetImageGlobals.cacheFor(cache, mode).prefetchWithInfo(
+      final target = NetImageGlobals.cacheFor(cache, mode);
+      // As a load that may send credentials (see SignOutWatch): nothing
+      // is sent while a sign-out is in progress.
+      final signOutEnd = NetImageRegistry.signOutEnd;
+      if (signOutEnd != null &&
+          headers != null &&
+          isAuthorizedRequest(target, headers)) {
+        await signOutEnd;
+        return false;
+      }
+      final signOuts = NetImageRegistry.signOuts;
+      final info = await target.prefetchWithInfo(
         uri,
         headers: headers,
         cacheKey: cacheKey,
         client: NetImageGlobals.client,
       );
-      return true;
+      // Not stored for a user who signed out meanwhile.
+      return info.notStoredReason != NotStoredReason.authorized ||
+          NetImageRegistry.signOuts == signOuts;
     } on Object catch (error) {
       NetImageGlobals.reportLoadError(convertLoadError(error, uri), null);
       return false;
@@ -546,7 +574,8 @@ class NetImage extends StatefulWidget {
   /// Downloads and decodes [url] into Flutter's `ImageCache`, so that a
   /// `NetImage` with the same URL, [resize] and [formatOptions] appears in
   /// its first frame. Returns true when the image is decoded and false when
-  /// it failed.
+  /// it failed, or when the user signed out while an image of an
+  /// authorized request loaded (see [clearAuthorized]).
   ///
   /// Never throws, like [prefetch]: failures go to the `onError` of
   /// [configure] and to the log.
@@ -566,20 +595,27 @@ class NetImage extends StatefulWidget {
     }
     var ok = true;
     try {
+      final image = provider(
+        url,
+        cacheKey: cacheKey,
+        headers: headers,
+        cache: cache,
+        mode: mode,
+        resize: resize,
+        formatOptions: formatOptions,
+      );
+      // The load that precacheImage waits for: the same one, by its key
+      // in the ImageCache.
+      final stream = image.resolve(createLocalImageConfiguration(context));
       await precacheImage(
-        provider(
-          url,
-          cacheKey: cacheKey,
-          headers: headers,
-          cache: cache,
-          mode: mode,
-          resize: resize,
-          formatOptions: formatOptions,
-        ),
+        image,
         context,
         // The provider has already reported the error.
         onError: (_, _) => ok = false,
       );
+      // Not decoded for a user who signed out meanwhile: what came is
+      // the empty image of a load that ended.
+      if (endedBySignOut(stream.completer)) ok = false;
     } on Object {
       ok = false;
     }
@@ -636,48 +672,252 @@ class NetImage extends StatefulWidget {
 
   /// Removes every image from the default caches (or [cache]) and from
   /// Flutter's `ImageCache`, and reloads the shown images.
-  static Future<void> clearAll({NetCache? cache}) async {
-    for (final c in _caches(cache)) {
-      await c.clear();
-    }
-    NetImageRegistry.evictAllVariants();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    for (final client in NetImageRegistry.allClients) {
-      client.reload(keepShown: false);
-    }
-  }
+  ///
+  /// It does all that [clearAuthorized] does, also in the other caches
+  /// that images were loaded through (whose other responses stay, when
+  /// no [cache] is given): the images of authorized
+  /// requests are treated as there (a load that started before the call
+  /// gives its image to nobody, one that may send credentials and starts
+  /// during the call sends nothing, and the widgets that show or load
+  /// such an image load again after the first frame that follows the end
+  /// of the call), so that it can be called when the user signs out as
+  /// well. The widgets that show other images load again at once, unless
+  /// they have a `headersBuilder`: those load again after the call too.
+  ///
+  /// When a cache cannot be cleared (its store fails), this throws that
+  /// failure, once the other caches are cleared and the images of
+  /// authorized requests are removed from every cache, the one that
+  /// failed included (see `NetCache.clear`): no image of the user who
+  /// signed out is left for the next one. A second failure is logged.
+  static Future<void> clearAll({NetCache? cache}) => _signOut(
+    cache,
+    first: (caches) async {
+      // Every cache, also when one of them cannot be cleared (a
+      // `NetCache.clear` that fails still removes the responses of
+      // authorized requests of its cache): the first failure is thrown
+      // once the others are cleared and the widgets told, and those
+      // after it are logged.
+      Object? failure;
+      StackTrace? failureStack;
+      for (final c in caches) {
+        try {
+          await c.clear();
+        } on Object catch (error, stack) {
+          if (failure == null) {
+            failure = error;
+            failureStack = stack;
+          } else {
+            NetImageGlobals.log(
+              LogLevel.warning,
+              'Clearing another cache failed too',
+              error: error,
+              stackTrace: stack,
+            );
+          }
+        }
+      }
+      NetImageRegistry.evictAllVariants();
+      // At once: the load of a widget that may send credentials waits
+      // for the end of the sign-out, sends nothing and ends then, and the
+      // widget loads again after the frame, as the others of the sign-out
+      // (see SignOutWatch).
+      for (final client in NetImageRegistry.allClients) {
+        client.reload(keepShown: false);
+      }
+      if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
+    },
+  );
 
   /// Removes the images stored from authorized requests (by default,
   /// requests with an `Authorization` or `Cookie` header) from the default
-  /// caches (or [cache]), together with their decoded variants in
-  /// Flutter's `ImageCache`, and reloads the widgets showing them. Call it
-  /// when the user signs out or switches accounts: the `ImageCache` keys do
-  /// not include headers, so a decoded image of the previous user could
-  /// otherwise be shown. Returns how many entries were removed.
-  static Future<int> clearAuthorized({NetCache? cache}) async {
-    var removed = 0;
+  /// caches and from the other caches that images were loaded through
+  /// since the app started (with [cache]: from that cache only), together
+  /// with their decoded variants in Flutter's `ImageCache`, and loads the
+  /// widgets showing them again.
+  /// Call it when the user signs out or switches accounts, once the
+  /// credentials are cleared or replaced: the `ImageCache` keys do not
+  /// include headers, so a decoded image of the previous user could
+  /// otherwise be shown. Returns how many stored entries were removed.
+  ///
+  /// An image counts when its request was authorized, whether its response
+  /// was stored or not: by the `headers` it was given, or by those its
+  /// `headersBuilder` returned for the request. Credentials that a custom
+  /// `client` adds itself cannot be told: such images are not found. What
+  /// is stored under the URL of an image that counts, without the mark of
+  /// an authorized request (an image that [put] stored), is removed too.
+  /// The decoded images that count are evicted whatever [cache] is given,
+  /// which only says which caches are cleared. A cache of the app's own
+  /// that no image was loaded through yet since the app started is not
+  /// known to this: pass it as [cache] in a call of its own, after the
+  /// call without [cache] (a call with [cache] uses up the note of the
+  /// URLs that were loaded with credentials: a later call without it
+  /// leaves what [put] stored under them in the default caches). Such a
+  /// cache loses its other responses of authorized requests as well
+  /// (those of an API client that shares it, for example).
+  ///
+  /// The sign-out lasts from the call to its end. An image that may be
+  /// requested with credentials (one with a `headersBuilder`, whatever it
+  /// returns, or with `headers` of an authorized request) and starts to
+  /// load in between sends nothing, to the network or to its cache, and
+  /// its `headersBuilder` is not called: it counts as one from before the
+  /// sign-out. So no load that starts during the call sends the
+  /// credentials of the user who signs out (one that started just before
+  /// the call may still send its request: its response is not stored,
+  /// and is given to nobody), and a [NetImage] of such an image that is
+  /// made meanwhile stays on its placeholder until the call has ended
+  /// (however long the caches take; with calls that overlap, until all
+  /// of them have ended). Images without headers load as usual
+  /// meanwhile, except one with the same URL and size as an image that
+  /// waits: it shares that load, and waits with it. Flutter's
+  /// `ImageCache` is emptied, at the call and at its
+  /// end: every decoded image that it keeps, of other providers too, is
+  /// decoded again when it is needed next (a decoded image of the user
+  /// who signed out can be there under a key that this package does not
+  /// know, that of a `ResizeImage` around the provider for example). The
+  /// images that widgets show stay with them.
+  ///
+  /// The [NetImage] widgets that show or load such an image, or have one
+  /// as their thumbnail, show their placeholder from the call on. They
+  /// load again after the first frame that follows the end of this call
+  /// (and of every other call of it in progress), with the headers that
+  /// the widget has by then and with what its `headersBuilder` returns
+  /// then: an app clears its credentials before the call, or right after
+  /// awaiting it, before it awaits anything else. A widget with fixed
+  /// `headers` that stays on screen loads again with the same headers
+  /// (pass credentials that change with the user with `headersBuilder`);
+  /// one whose nearest route is leaving (replaced or popped) does not load
+  /// again.
+  ///
+  /// A load of such an image that started before this call gives its
+  /// image to nobody. Another listener of the provider (an `Image`,
+  /// `precacheImage`, a `DecorationImage`) gets an empty image in its
+  /// place, once, and no error: a transparent image of 1 × 1 pixel, which
+  /// is the size that code reading the image gets. [precache] returns
+  /// false for it. An image that such a listener already has stays with
+  /// it; to show the image of the next user there, make the widget anew
+  /// (a `key` that changes with the user), or give each user's images a
+  /// `cacheKey` of their own.
+  ///
+  /// It can be called while the tree builds (in the `initState` of a
+  /// sign-in page, for example). One case fails, in debug mode only: a
+  /// call during a build that is not part of a frame (the first build of
+  /// the app, which `runApp` does), after a [NetImage] with `headers` of
+  /// an authorized request was built in that same build, ends with the
+  /// framework's error for a state that is changed during a build. Make
+  /// that call after the first frame.
+  static Future<int> clearAuthorized({NetCache? cache}) => _signOut(cache);
+
+  /// What a sign-out does about the images of authorized requests: the
+  /// one way for [clearAuthorized] and [clearAll], whose [first] empties
+  /// [caches] (the default ones, or [cache]) before. Returns how many
+  /// stored entries of authorized requests this removed.
+  static Future<int> _signOut(
+    NetCache? cache, {
+    Future<void> Function(List<NetCache> caches)? first,
+  }) async {
+    NetImageRegistry.signOutStarted();
     final keys = NetImageRegistry.takeAuthorized();
-    for (final c in _caches(cache)) {
+    // Flutter's `ImageCache` is emptied: what it keeps, what is loading
+    // and what it tracks as shown, of every provider. A decoded image
+    // of an authorized request can be there under a key that this
+    // package does not know (that of a `ResizeImage` around a
+    // `NetImageProvider`, for example), and a load that goes on must
+    // not be joined by a listener that comes after the sign-out. The
+    // widgets keep the images they show. The parsed images of [keys]
+    // go, and the widgets that show or load an image of [keys], or have
+    // one as their thumbnail or as the image of the URL before, show
+    // it no more.
+    void forget() {
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      for (final key in keys) {
+        NetImageRegistry.evictVariants(key);
+      }
+      final clients = <NetImageClient>{
+        for (final key in keys) ...NetImageRegistry.clientsOf(key),
+        for (final client in NetImageRegistry.allClients)
+          if (client.otherKeys.any(keys.contains)) client,
+      };
+      for (final client in clients) {
+        client.signedOut();
+      }
+    }
+
+    try {
+      // Before the first wait: a widget that is made while the caches are
+      // cleared does not get a decoded image of the user who signed out.
+      forget();
+      final caches = _caches(cache);
+      // When this fails (a cache that cannot be cleared), the images of
+      // authorized requests are removed below all the same, from every
+      // cache, and its failure is thrown after that.
+      Object? failure;
+      StackTrace? failureStack;
       try {
-        final cleared = await c.clearAuthorizedKeys();
-        keys.addAll(cleared);
-        removed += cleared.length;
+        await first?.call(caches);
       } on Object catch (error, stack) {
-        NetImageGlobals.log(
-          LogLevel.warning,
-          'NetImage.clearAuthorized failed for a cache',
-          error: error,
-          stackTrace: stack,
-        );
+        failure = error;
+        failureStack = stack;
+      }
+      final authorized = [
+        ...caches,
+        // Without [cache]: also the caches of the app's own that images
+        // were loaded through, whose other responses stay. (The fake of a
+        // test stands for every cache.)
+        if (cache == null && NetImageGlobals.debugOverride == null)
+          ...NetImageGlobals.ownCaches,
+      ];
+      var removed = 0;
+      void failed(Object error, StackTrace stack) => NetImageGlobals.log(
+        LogLevel.warning,
+        'Removing the images of authorized requests failed for a cache',
+        error: error,
+        stackTrace: stack,
+      );
+      for (final c in authorized) {
+        try {
+          final cleared = await c.clearAuthorizedKeys();
+          keys.addAll(cleared);
+          removed += cleared.length;
+        } on Object catch (error, stack) {
+          failed(error, stack);
+        }
+      }
+      // What is stored under the key of an authorized request without the
+      // mark of one: an image that [put] stored for the user who signed
+      // out.
+      for (final c in keys.isEmpty ? const <NetCache>[] : authorized) {
+        try {
+          removed += await c.removeWhere((entry) => keys.contains(entry.key));
+        } on Object catch (error, stack) {
+          failed(error, stack);
+        }
+      }
+      if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
+      return removed;
+    } finally {
+      try {
+        // Again, for what happened while the caches were cleared: the
+        // sign-out lasts until here, also when it fails (a cache that
+        // throws). A load that started meanwhile counts as one from
+        // before the sign-out (the count of sign-outs is advanced once
+        // more; one that may send credentials has sent nothing, and ends
+        // now: see SignOutWatch), and the images that were loaded
+        // meanwhile, and the keys that only the caches knew, go as well.
+        // The keys noted meanwhile are added for a cache that could not
+        // tell them (one that failed or was closed meanwhile, or was not
+        // among those cleared): the others return them. (When this pass
+        // throws after the call failed, the caller gets its error, and
+        // not the first one.)
+        keys.addAll(NetImageRegistry.takeAuthorized());
+        forget();
+      } finally {
+        // The widgets load again after the next frame (see
+        // NetImageRegistry.reloadAfterSignOut).
+        NetImageRegistry.signOutEnded();
       }
     }
-    for (final key in keys) {
-      NetImageRegistry.evictVariants(key);
-      for (final client in NetImageRegistry.clientsOf(key)) {
-        client.reload(keepShown: false);
-      }
-    }
-    return removed;
   }
 
   /// Stores [bytes] as the image at [target] (a URL or a cache key), for
@@ -689,6 +929,12 @@ class NetImage extends StatefulWidget {
   /// each use. [etag] and [lastModified] (from the upload response, for
   /// example) let that request be a cheap revalidation; [contentType] and
   /// [headers] are stored as response headers.
+  ///
+  /// The image is not stored as one of an authorized request. An image
+  /// of one user is removed by [clearAuthorized] when its URL was loaded
+  /// with credentials since the app started and that image is still shown
+  /// or in memory; otherwise remove it when the user signs out ([evict]),
+  /// or give each user's images a `cacheKey` of their own.
   static Future<CacheInfo> put(
     String target,
     List<int> bytes, {

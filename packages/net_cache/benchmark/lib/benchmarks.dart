@@ -295,6 +295,8 @@ final class DiskStoreBenchmark {
     await _diskHits(500 * 1024, encrypted: true);
     await _writes(quick ? 50 : 200);
     await _writes(quick ? 50 : 200, encrypted: true);
+    await _removals(1000);
+    await _removals(1000, encrypted: true);
     await _evictionAndCompaction(quick ? 2000 : 10000);
     return List.unmodifiable(_results);
   }
@@ -663,6 +665,57 @@ final class DiskStoreBenchmark {
       'ms',
     );
     await cache.close();
+  }
+
+  /// Removes [count] entries that were stored again since the index was
+  /// written: each has the files of two versions, which are deleted with
+  /// it.
+  Future<void> _removals(int count, {bool encrypted = false}) async {
+    onProgress?.call(
+      'Removal of $count entries${encrypted ? ', encrypted' : ''}',
+    );
+    final times = <double>[];
+    for (var run = 0; run < 3; run++) {
+      final cache = NetCache(
+        store: DiskStore(
+          _dir('remove_${encrypted}_$run'),
+          maxBytes: 1 << 40,
+          flushDelay: const Duration(hours: 1),
+          cipher: encrypted ? InsecureTestCipher() : null,
+        ),
+        client: FakeNetwork(),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      final urls = [
+        for (var i = 0; i < count; i++) 'https://example.com/again_$i.jpg',
+      ];
+      for (final version in [1, 2]) {
+        for (final url in urls) {
+          await cache.put(
+            url,
+            Uint8List(256)..fillRange(0, 256, version),
+            freshFor: const Duration(days: 1),
+          );
+        }
+        if (version == 1) await cache.flush();
+      }
+      final watch = Stopwatch()..start();
+      for (final url in urls) {
+        await cache.remove(url);
+      }
+      // With their files deleted.
+      await cache.flush();
+      watch.stop();
+      times.add(_ms(watch.elapsed));
+      await cache.close();
+    }
+    _report(
+      'Removal of $count entries stored again since the index was written'
+          '${encrypted ? ', encrypted with the test cipher' : ''}',
+      median(times),
+      'ms',
+    );
   }
 
   Future<void> _evictionAndCompaction(int entries) async {

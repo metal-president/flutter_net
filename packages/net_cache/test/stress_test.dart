@@ -161,6 +161,16 @@ void main() {
         memoryOnly: true,
       ),
       StressVariant('memory', MemoryStressPlatform.new),
+      StressVariant(
+        'disk, work without timers',
+        _Disk.new,
+        withoutTimers: true,
+      ),
+      StressVariant(
+        'memory, work without timers',
+        MemoryStressPlatform.new,
+        withoutTimers: true,
+      ),
     ],
     seeds: replay != null
         ? [int.parse(replay)]

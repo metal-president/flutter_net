@@ -188,9 +188,13 @@ abstract final class NetImageGlobals {
             maxBytes: diskCacheBytes,
             memoryBytes: memoryCacheBytes,
             directory: cacheDirectory,
-            onError: (error, stack) => log(
+            // Not every error makes the store leave the disk: a flush or
+            // a delete that failed is reported here too.
+            onError: (error, stack, {required usingMemory}) => log(
               LogLevel.warning,
-              'The image disk cache is not available; using memory.',
+              usingMemory
+                  ? 'The image disk cache is not available; using memory.'
+                  : 'The image disk cache reported an error.',
               error: error,
               stackTrace: stack,
             ),
@@ -216,6 +220,29 @@ abstract final class NetImageGlobals {
 
   static bool _warnedAboutCacheAndMode = false;
 
+  /// The caches of the app's own that images were loaded through (see
+  /// [cacheFor]), held weakly: a cache that the app let go of leaves this
+  /// list too.
+  static final _ownCaches = <WeakReference<NetCache>>[];
+  static final _ownCacheNoted = Expando<bool>();
+
+  static void _noteOwnCache(NetCache cache) {
+    if (_ownCacheNoted[cache] ?? false) return;
+    _ownCacheNoted[cache] = true;
+    _ownCaches
+      ..removeWhere((ref) => ref.target == null)
+      ..add(WeakReference(cache));
+  }
+
+  /// The caches of the app's own that images were loaded through since
+  /// the app started, and that are still open: `NetImage.clearAuthorized`
+  /// and `NetImage.clearAll`, called without a cache, remove the
+  /// responses of authorized requests from them too.
+  static List<NetCache> get ownCaches => [
+    for (final ref in _ownCaches)
+      if (ref.target case final cache? when !cache.isClosed) cache,
+  ];
+
   /// The cache for an image with [cache] and [mode] set (or null). A
   /// [cache] wins over [mode].
   static NetCache cacheFor(NetCache? cache, NetImageMode? mode) {
@@ -233,6 +260,7 @@ abstract final class NetImageGlobals {
         }
         return true;
       }());
+      _noteOwnCache(cache);
       return cache;
     }
     final memoryOnly = kIsWeb && !webPersistentCache;

@@ -43,7 +43,9 @@ abstract class StoreCipher {
   /// decrypted or fails authentication.
   Uint8List decrypt(Uint8List data);
 
-  /// Encrypts a body. The chunks of the result may have any sizes.
+  /// Encrypts a body. The chunks of the result may have any sizes. The
+  /// chunks of [body] are those that the readers of the response have: do
+  /// not change them in place.
   Stream<List<int>> encryptStream(Stream<List<int>> body);
 
   /// Decrypts what [encryptStream] returned, whatever the sizes of its

@@ -11,9 +11,12 @@ import 'package:net_cache/testing.dart';
 /// each test; it holds nothing that needs closing.
 ///
 /// Images are answered from memory: no file, timer or real request is
-/// left behind, so `pumpAndSettle` finishes. Decoding an image needs real
-/// time, which widget tests do not give by default: let it run with
-/// `tester.runAsync` (see the README).
+/// left behind, so `pumpAndSettle` finishes. An image arrives as from a
+/// network, in parts of 64 KB at most, which the cache stores with no
+/// timer, whatever its size ([chunkedImage] sends the parts you ask for:
+/// keep each under 512 KB, or see Testing in the README). Decoding an
+/// image needs real time, which widget tests do not give by default: let
+/// it run with `tester.runAsync` (see the README).
 class FakeNetImage {
   /// Creates a fake. URLs without a response get 404.
   FakeNetImage() {
@@ -88,6 +91,8 @@ class FakeNetImage {
   }
 
   /// Answers [url] with [bytes] split into [chunks] parts, for progress.
+  /// A part of 512 KB or more is stored on timers, which the test then has
+  /// to run or turn off (see Testing in the README).
   void chunkedImage(String url, List<int> bytes, {int chunks = 4}) {
     network.on(url, (_) {
       final size = (bytes.length / chunks).ceil();

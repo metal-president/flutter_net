@@ -10,16 +10,19 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(NetImageRegistry.reset);
 
-  test('keys of images no longer in the ImageCache are forgotten', () {
+  test('keys of images no longer in the ImageCache are forgotten', () async {
     for (var i = 0; i < 2000; i++) {
       final key = 'https://example.com/$i.png';
       NetImageRegistry.addVariant(NetImageKey(key));
       NetImageRegistry.markAuthorized(key);
+      // The keys are forgotten after the code that recorded one returned
+      // (see NetImageRegistry): each load is a run of its own.
+      await null;
     }
     expect(NetImageRegistry.trackedKeys, lessThan(1000));
   });
 
-  test('keys of images still shown are kept', () {
+  test('keys of images still shown are kept', () async {
     final imageCache = PaintingBinding.instance.imageCache;
     final key = NetImageKey('https://example.com/live.png');
     final completer = OneFrameImageStreamCompleter(
@@ -35,7 +38,11 @@ void main() {
     NetImageRegistry.addVariant(key);
     for (var i = 0; i < 2000; i++) {
       NetImageRegistry.addVariant(NetImageKey('https://example.com/$i.png'));
+      // The keys are forgotten after the code that recorded one returned.
+      await null;
     }
+    // Keys were forgotten meanwhile, and not this one.
+    expect(NetImageRegistry.trackedKeys, lessThan(1000));
     NetImageRegistry.evictVariants(key.cacheKey);
     expect(imageCache.statusForKey(key).live, isFalse);
   });
@@ -47,6 +54,22 @@ void main() {
     await NetImage.clearAll();
     await NetImage.clearAuthorized();
     expect(NetImageGlobals.memoryCacheOrNull, isNull);
+  });
+
+  test('a cache of the app\'s own is noted once, and passed over once it '
+      'is closed', () async {
+    final own = NetCache(logLevel: LogLevel.none);
+    NetImageGlobals.cacheFor(own, null);
+    NetImageGlobals.cacheFor(own, null);
+    expect(
+      NetImageGlobals.ownCaches.where((cache) => identical(cache, own)),
+      hasLength(1),
+    );
+    await own.close();
+    expect(
+      NetImageGlobals.ownCaches.where((cache) => identical(cache, own)),
+      isEmpty,
+    );
   });
 
   test('providers with other caches have other keys', () {

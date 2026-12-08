@@ -93,7 +93,9 @@ enum NotStoredReason {
   /// The request was authorized (by default, it had an `Authorization` or
   /// `Cookie` header) and `storeAuthorizedResponses` is
   /// `AuthorizedStorage.none`, or, in a shared cache, the response has
-  /// none of `public`, `s-maxage` and `must-revalidate`.
+  /// none of `public`, `s-maxage` and `must-revalidate`. Also when the
+  /// user signed out (`NetCache.clearAuthorized`, or `NetCache.clear`)
+  /// after the request was sent and before its response arrived.
   authorized,
 
   /// The response has `Cache-Control: private`, and the cache is shared.

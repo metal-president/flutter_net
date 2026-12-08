@@ -153,6 +153,57 @@ void main() {
       expect(h.requests, 4);
     });
 
+    test('a response stored after a remembered 404 takes its place', () async {
+      h.respond(404, body: 'missing');
+      await h.get();
+      // The resource appears: a reload stores it.
+      h.respond(200, body: 'here', headers: {'cache-control': 'max-age=60'});
+      expect((await h.get(policy: CachePolicy.reload)).body, 'here');
+      await h.cache.flush();
+      final next = await h.get();
+      expect(next.statusCode, 200);
+      expect(next.body, 'here');
+      expect(next.cacheInfo.source, CacheSource.cache);
+      expect(h.requests, 2);
+    });
+
+    test('a response that is not stored also takes the place of a '
+        'remembered 404', () async {
+      h.respond(404, body: 'missing');
+      await h.get();
+      h.respond(200, body: 'here', headers: {'cache-control': 'no-store'});
+      expect((await h.get(policy: CachePolicy.reload)).body, 'here');
+      // Not the remembered 404: the origin is asked.
+      final next = await h.get();
+      expect(next.statusCode, 200);
+      expect(next.cacheInfo.source, CacheSource.network);
+      expect(h.requests, 3);
+    });
+
+    test('a server error or a request that may not write keeps a '
+        'remembered 404', () async {
+      h.respond(404, body: 'missing');
+      await h.get();
+      h.respond(503);
+      expect((await h.get(policy: CachePolicy.reload)).statusCode, 503);
+      h.respond(200, body: 'here');
+      expect((await h.get(policy: CachePolicy.networkOnly)).statusCode, 200);
+      final next = await h.get();
+      expect(next.statusCode, 404);
+      expect(next.cacheInfo.source, CacheSource.cache);
+      expect(h.requests, 3);
+    });
+
+    test('a HEAD that finds the resource forgets a remembered 404', () async {
+      h.respond(404, body: 'missing');
+      await h.get();
+      h.respond(200, body: 'here');
+      await h.cache.client.head(uri);
+      final next = await h.get();
+      expect(next.statusCode, 200);
+      expect(h.requests, 3);
+    });
+
     for (final status in [405, 414, 501]) {
       test('$status is stored only with explicit freshness', () async {
         h.respond(status);
@@ -644,6 +695,7 @@ void main() {
         headers: {'cache-control': 'max-age=0', 'etag': '"1"'},
       );
       await h.get();
+      await h.cache.flush();
       final changes = <CacheChange>[];
       final sub = h.cache.updates.listen(changes.add);
       addTearDown(sub.cancel);

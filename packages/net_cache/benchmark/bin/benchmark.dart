@@ -1,8 +1,10 @@
-// Runs the disk store benchmarks from the command line.
+// Runs the benchmarks from the command line: the disk store, then first
+// fetches through the cache and the proxy, against an origin server in a
+// process of its own (`--network-only` runs only these).
 //
 //     mkdir -p build
 //     dart compile exe bin/benchmark.dart -o build/benchmark
-//     build/benchmark [--quick] [--json out.json]
+//     build/benchmark [--quick] [--network-only] [--json out.json]
 //
 // Use a compiled executable (AOT, as in a release app) for numbers to
 // publish; `dart run` (JIT) is slower and only good for a quick check.
@@ -12,8 +14,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:net_cache_benchmark/benchmarks.dart';
+import 'package:net_cache_benchmark/network_benchmarks.dart';
 
 Future<void> main(List<String> args) async {
+  if (args.isNotEmpty && args[0] == '--serve') return serveOrigin();
+  if (args.isNotEmpty && args[0] == '--first-bytes') {
+    return measureFirstBytes(args.sublist(1));
+  }
   if (args.length >= 3 && args[0] == '--load') {
     // The child process of a load measurement.
     final timing = await measureLoad(
@@ -38,15 +45,41 @@ Future<void> main(List<String> args) async {
       ? args[jsonIndex + 1]
       : null;
   final root = await Directory.systemTemp.createTemp('net_cache_benchmark');
-  final List<BenchmarkResult> results;
+  final results = <BenchmarkResult>[];
+  final origin = await Process.start(Platform.resolvedExecutable, [
+    ..._self,
+    '--serve',
+  ]);
+  // Shown, so that its errors do not fill the pipe and stop the server.
+  origin.stderr.listen(stderr.add);
   try {
-    results = await DiskStoreBenchmark(
-      root: root,
-      quick: quick,
-      load: _loadInNewProcess,
-      onResult: stdout.writeln,
-    ).run();
+    if (!args.contains('--network-only')) {
+      results.addAll(
+        await DiskStoreBenchmark(
+          root: root,
+          quick: quick,
+          load: _loadInNewProcess,
+          onResult: stdout.writeln,
+        ).run(),
+      );
+    }
+    final port = int.parse(
+      await origin.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first,
+    );
+    results.addAll(
+      await runNetworkBenchmarks(
+        root: root,
+        origin: Uri.parse('http://127.0.0.1:$port/'),
+        firstBytes: _firstBytesInNewProcess,
+        quick: quick,
+        onResult: stdout.writeln,
+      ),
+    );
   } finally {
+    origin.kill();
     await root.delete(recursive: true);
   }
   if (jsonPath != null) {
@@ -66,17 +99,38 @@ Future<void> main(List<String> args) async {
 
 const _aot = bool.fromEnvironment('dart.vm.product');
 
+/// The arguments that run this program again: under `dart run`, the
+/// executable is the VM and needs the script.
+List<String> get _self => [
+  if (!_aot) ...[...Platform.executableArguments, Platform.script.toFilePath()],
+];
+
+Future<List<double>> _firstBytesInNewProcess(List<String> urls) async {
+  final result = await Process.run(Platform.resolvedExecutable, [
+    ..._self,
+    '--first-bytes',
+    ...urls,
+  ]);
+  if (result.exitCode != 0) {
+    throw ProcessException(
+      Platform.resolvedExecutable,
+      const [],
+      '${result.stderr}',
+      result.exitCode,
+    );
+  }
+  final json =
+      jsonDecode((result.stdout as String).trim().split('\n').last) as List;
+  return [for (final ms in json) (ms as num).toDouble()];
+}
+
 Future<LoadTiming> _loadInNewProcess(
   Directory directory,
   int count, {
   bool encrypted = false,
 }) async {
   final result = await Process.run(Platform.resolvedExecutable, [
-    // Under `dart run`, the executable is the VM and needs the script.
-    if (!_aot) ...[
-      ...Platform.executableArguments,
-      Platform.script.toFilePath(),
-    ],
+    ..._self,
     '--load',
     directory.path,
     '$count',

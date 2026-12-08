@@ -2,7 +2,7 @@ name: net_cache
 description: >-
   An HTTP cache for package:http clients that follows RFC 9111, with memory
   and disk stores, offline fallback, request coalescing and cache metadata.
-version: 0.1.0
+version: 0.2.0
 homepage: https://github.com/metal-president/flutter_net
 repository: https://github.com/metal-president/flutter_net/tree/main/packages/net_cache
 issue_tracker: https://github.com/metal-president/flutter_net/issues

@@ -1,3 +1,11 @@
+## 0.2.0
+
+- `net_cache` 0.2.0 and `net_image` 0.2.0 fix cases in which a response
+  or an image of a user who had signed out was returned or shown again
+  (in 0.1.0 too; see their changelogs): move from 0.1.0 to this version.
+- Requires `net_image` 0.2.0, whose types `SvgFormat` and `SvgOptions`
+  extend, and `net_cache` 0.2.0. No change in the code.
+
 ## 0.1.0
 
 - First release: `svgFormat` for `NetImage.configure(formats: [...])`.

@@ -23,6 +23,7 @@ void main() {
     final c = cache(records, LogLevel.debug);
     addTearDown(c.close);
     await c.get(Uri.parse(url));
+    await c.flush();
     final stored = records.singleWhere((r) => r.message.startsWith('Stored'));
     expect(stored.level, LogLevel.debug);
     expect(stored.package, 'net_cache');

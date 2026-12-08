@@ -254,7 +254,9 @@ abstract class CacheStore {
 
 /// Writes one body into a [CacheStore].
 abstract interface class CacheWriter {
-  /// Appends [chunk] to the body.
+  /// Appends [chunk] to the body. The readers of the response have the same
+  /// bytes: do not change them, and copy them to keep them after the body
+  /// ended.
   void add(List<int> chunk);
 
   /// Finishes the body and stores [entry] (with its final size and digest)

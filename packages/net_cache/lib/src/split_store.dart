@@ -202,15 +202,19 @@ final class SplitStore extends CacheStore {
   Future<Uint8List?> readToMove(CacheEntry stored) {
     // One read at a time (each body is at most [memoryBytes]); the bodies
     // read are held until they are moved.
-    final previous = _reading;
+    final previous = _reading ?? Future<void>.value();
     final done = Completer<void>();
-    _reading = done.future;
-    return previous
-        .then((_) => _readToMove(stored))
-        .whenComplete(done.complete);
+    final end = _reading = done.future;
+    return previous.then((_) => _readToMove(stored)).whenComplete(() {
+      if (identical(_reading, end)) _reading = null;
+      done.complete();
+    });
   }
 
-  Future<void> _reading = Future.value();
+  /// The end of the last read that runs or waits; null when there is none,
+  /// so that no future is kept from one use to the next (see `_Lock` of
+  /// the cache).
+  Future<void>? _reading;
 
   Future<Uint8List?> _readToMove(CacheEntry stored) async {
     if (await _memory.get(stored.id) != null) return null;
@@ -323,6 +327,10 @@ final class _SplitWriter implements StagedCacheWriter {
 
   @override
   Future<void> finishWriting() => staged.finishWriting(_writer);
+
+  @override
+  Future<void> prepareCommit(CacheEntry entry) =>
+      staged.prepareCommit(_writer, entry);
 
   @override
   Future<void> abort() => _writer.abort();

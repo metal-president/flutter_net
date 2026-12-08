@@ -99,6 +99,7 @@ void main() {
     final h = harness(s);
     h.respond(200, headers: cacheable);
     await h.get();
+    await h.cache.flush();
     final later = DateTime.utc(2030);
     final entry = (await s.entries()).single;
     await s.touch(entry.id, later);
@@ -114,12 +115,14 @@ void main() {
     final h = harness(s);
     h.respond(200, body: 'first', headers: cacheable);
     await h.get();
+    await h.cache.flush();
     final id = (await s.entries()).single.id;
     await _write(name, 'bodies', (o) => o.delete(id.toJS));
     h.respond(200, body: 'second', headers: cacheable);
     final r = await h.get();
     expect(r.body, 'second');
     expect(r.cacheInfo.source, CacheSource.network);
+    await h.cache.flush();
     expect(await s.entryCount(), 1);
   });
 
@@ -139,6 +142,8 @@ void main() {
           headers: {...cacheable, 'etag': '"$body"'},
         );
         await other.get(policy: CachePolicy.reload);
+        // Stored after the response of the other tab ended.
+        await other.cache.flush();
         final r = await first.get();
         expect(r.headers['etag'], '"$body"');
         expect(r.body, body);
@@ -309,6 +314,7 @@ void main() {
     IndexedDbStore.debugQuotaFailures = 1;
     h.respond(200, body: 'new', headers: cacheable, path: '${url}new');
     await h.get(path: '${url}new');
+    await h.cache.flush();
     expect(await s.get((await s.entries()).last.id), isNotNull);
     final keys = [for (final e in await s.entries()) e.key];
     expect(keys, contains('${url}new'));

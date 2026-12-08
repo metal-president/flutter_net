@@ -171,6 +171,54 @@ void main() {
     }
   }
 
+  test('passes the first chunk on before it is written and digested', () async {
+    // A first chunk of 32 MB, as when bytes piled up in the socket, to a
+    // store that takes 1 ms for each write (512 ms for the chunk, written
+    // 64 KB at a time). The player behind the proxy gets its first byte
+    // long before the chunk is written: by then, less than three quarters
+    // of it is (the player and the store share the event loop, so a busy
+    // machine lets a few slices of writes run first). A chunk written
+    // before it is passed on would be written whole.
+    final first = Uint8List(32 << 20);
+    final store = _SlowStore();
+    final local = NetCache(
+      store: store,
+      client: MockClient.streaming(
+        (request, _) async => http.StreamedResponse(
+          () async* {
+            yield first;
+            yield Uint8List(1024);
+          }(),
+          200,
+          contentLength: first.length + 1024,
+          headers: {'cache-control': 'max-age=60'},
+        ),
+      ),
+      memoryMaxBytes: 0,
+      logLevel: LogLevel.none,
+    );
+    addTearDown(local.close);
+    final localProxy = await NetCacheProxy.start(cache: local);
+    addTearDown(localProxy.close);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    final request = await client.getUrl(
+      localProxy.urlFor(Uri.parse('https://example.com/big')),
+    );
+    final response = await request.close();
+    final writtenAtFirstByte = Completer<int>();
+    final subscription = response.listen((_) {
+      if (!writtenAtFirstByte.isCompleted) {
+        writtenAtFirstByte.complete(store.written);
+      }
+    });
+    final written = await writtenAtFirstByte.future.timeout(
+      const Duration(seconds: 30),
+    );
+    await subscription.cancel();
+    expect(written, lessThan(first.length * 3 ~/ 4));
+  });
+
   group('security', () {
     test('listens on 127.0.0.1 with a token in the URL', () {
       final url = movie();
@@ -661,6 +709,348 @@ void main() {
     });
   });
 
+  group('a sign-out', () {
+    const a = {'authorization': 'Bearer a'};
+    late Uri mine;
+
+    setUp(() {
+      // What the user who asks may see.
+      origin.routes['/mine'] = (request) async {
+        request.response.headers
+          ..set('content-type', 'video/mp4')
+          ..set('cache-control', 'max-age=600');
+        request.response.add(
+          utf8.encode('of ${request.headers.value('authorization')}'),
+        );
+      };
+      mine = origin.base.resolve('/mine');
+    });
+
+    for (final call in ['clearAuthorized', 'clear']) {
+      Future<void> signOut() =>
+          call == 'clear' ? cache.clear() : cache.clearAuthorized();
+
+      test('refuses the URLs made with headers once it has returned '
+          '($call): nothing is sent with the headers of the user who '
+          'signed out, and nothing of that user is stored again', () async {
+        final play = proxy.urlFor(mine, headers: a);
+        final (first, body) = await fetch(play);
+        expect(first.statusCode, 200);
+        expect(utf8.decode(body), 'of Bearer a');
+        await stored('/mine');
+
+        await signOut();
+
+        final (after, _) = await fetch(play);
+        expect(after.statusCode, 403);
+        expect((await fetch(play, method: 'HEAD')).$1.statusCode, 403);
+        expect((await fetch(play, range: 'bytes=0-')).$1.statusCode, 403);
+        expect((await fetch(play, range: 'bytes=3-5')).$1.statusCode, 403);
+        expect(origin.count('/mine'), 1);
+        await cache.flush();
+        expect(await cache.contains(mine), isFalse);
+        // Another path of the same origin, which was never asked for.
+        final (other, _) = await fetch(play.resolve('/movie.mp4'));
+        expect(other.statusCode, 403);
+        expect(origin.count('/movie.mp4'), 0);
+      });
+
+      test('leaves the URLs made without headers ($call)', () async {
+        final play = movie();
+        await signOut();
+        final (response, body) = await fetch(play);
+        expect(response.statusCode, 200);
+        expect(body, media);
+      });
+
+      test('ends the requests in progress for the URLs made with headers '
+          '($call), and not the others: nothing of what was cut is '
+          'kept', () async {
+        // A body whose second half the server does not send before the
+        // test has seen the cut: the sign-out comes while the download is
+        // in progress, whatever the speed of the machine.
+        final rest = Completer<void>();
+        final half = media.length ~/ 2;
+        origin.routes['/held.mp4'] = (request) async {
+          // Closed by the server's handler.
+          // ignore: close_sinks
+          final response = request.response;
+          response.headers
+            ..set('content-type', 'video/mp4')
+            ..set('cache-control', 'max-age=600')
+            ..set('etag', '"h1"')
+            ..set('accept-ranges', 'bytes');
+          response.contentLength = media.length;
+          response.add(Uint8List.sublistView(media, 0, half));
+          await response.flush();
+          await rest.future;
+          response.add(Uint8List.sublistView(media, half));
+        };
+        final url = origin.base.resolve('/held.mp4');
+        final withHeaders = await player.getUrl(proxy.urlFor(url, headers: a));
+        final cut = await withHeaders.close();
+        // Half of the body: more than a download needs to have for its
+        // part to be kept when it is interrupted.
+        var received = 0;
+        final gotHalf = Completer<void>();
+        final end = cut
+            .forEach((chunk) {
+              received += chunk.length;
+              if (received >= half && !gotHalf.isCompleted) gotHalf.complete();
+            })
+            .then<Object?>((_) => 'the whole body', onError: (Object e) => e);
+        // One with other bytes in its URL, so that it is a download of its
+        // own.
+        final whole = fetch(
+          proxy.urlFor(origin.base.resolve('/movie.mp4?plain')),
+        );
+        await gotHalf.future;
+
+        await signOut();
+
+        // Cut: an error, with half of the body. (Not cut, the body would
+        // not end: the server still holds its second half.)
+        final ended = await Future.any([
+          end,
+          Future<Object?>.delayed(const Duration(seconds: 5), () => 'not cut'),
+        ]);
+        expect(ended, isA<HttpException>());
+        expect(received, half);
+        rest.complete();
+        final (response, body) = await whole;
+        expect(response.statusCode, 200);
+        expect(body, media);
+        // The request was sent before the sign-out: the cache keeps no part
+        // of its body, and the next request downloads the whole body.
+        await cache.flush();
+        expect(await cache.store.partialBodies(), isEmpty);
+        expect(await cache.contains(url), isFalse);
+        final next = await cache.get(url);
+        expect(next.bodyBytes, media);
+        final last = origin.requests.lastWhere(
+          (r) => '${r.uri}' == '/held.mp4',
+        );
+        expect(last.headers.value('range'), isNull);
+        expect(last.headers.value('authorization'), isNull);
+      });
+    }
+
+    test('is not a removal: remove and removeWhere leave the URLs made '
+        'with headers', () async {
+      final play = proxy.urlFor(mine, headers: a);
+      await fetch(play);
+      await stored('/mine');
+      expect(await cache.remove(mine), 1);
+      await cache.removeWhere((entry) => true);
+      final (response, body) = await fetch(play);
+      expect(response.statusCode, 200);
+      expect(utf8.decode(body), 'of Bearer a');
+      expect(origin.count('/mine'), 2);
+    });
+
+    test('headers given again afterwards make a new URL, which works: the '
+        'one made before stays refused', () async {
+      final before = proxy.urlFor(mine, headers: a);
+      await cache.clearAuthorized();
+      final again = proxy.urlFor(mine, headers: a);
+      expect(again, isNot(before));
+      // Another URL, since the cache would answer with what it stored for
+      // the first one.
+      const b = {'authorization': 'Bearer b'};
+      final next = proxy.urlFor(mine.replace(query: 'next'), headers: b);
+      expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
+      expect(utf8.decode((await fetch(next)).$2), 'of Bearer b');
+      expect((await fetch(before)).$1.statusCode, 403);
+    });
+
+    test('the origins of the user who signed out no longer count', () async {
+      final plain = movie();
+      for (var i = 0; i < 5; i++) {
+        proxy.urlFor(mine, headers: {'authorization': 'token $i'});
+      }
+      expect(proxy.originCount, 6);
+      await cache.clearAuthorized();
+      expect(proxy.originCount, 1);
+      // As many as the limit can be made again, and the one without
+      // headers, used meanwhile, is still there.
+      for (var i = 0; i < 1023; i++) {
+        proxy.urlFor(mine, headers: {'authorization': 'next $i'});
+        if (i % 100 == 0) expect(movie(), plain);
+      }
+      expect(proxy.originCount, 1024);
+      expect((await fetch(plain)).$1.statusCode, 200);
+
+      await cache.clear();
+      // The change of a clear comes after the call returned.
+      await Future<void>.delayed(Duration.zero);
+      expect(proxy.originCount, 1);
+    });
+
+    test('a closed proxy no longer listens to its cache', () async {
+      final other = await NetCacheProxy.start(cache: cache);
+      other.urlFor(mine, headers: a);
+      await other.close();
+      await cache.clearAuthorized();
+      expect(other.originCount, 1);
+    });
+
+    test('the URLs of a playlist for another host: one made without the '
+        'headers goes on working, one made with them is refused', () async {
+      final other = Origin(host: 'localhost');
+      await other.start();
+      addTearDown(other.close);
+      other.text('/b.ts', 'b', contentType: 'video/mp2t');
+      origin.text('/main.m3u8', '#EXTM3U\n${other.base}/b.ts\n');
+      final playlist = origin.base.resolve('/main.m3u8');
+      // The headers of the playlist do not go to the other host.
+      final (_, body) = await fetch(proxy.urlFor(playlist, headers: a));
+      final plain = Uri.parse(utf8.decode(body).split('\n')[1]);
+      // A proxy that sends them there.
+      final sending = await NetCacheProxy.start(
+        cache: cache,
+        headersForOtherHosts: true,
+      );
+      addTearDown(sending.close);
+      final (_, sent) = await fetch(sending.urlFor(playlist, headers: a));
+      final withHeaders = Uri.parse(utf8.decode(sent).split('\n')[1]);
+
+      await cache.clearAuthorized();
+
+      final (response, segment) = await fetch(plain);
+      expect(response.statusCode, 200);
+      expect(utf8.decode(segment), 'b');
+      expect(other.requests.single.headers.value('authorization'), isNull);
+      expect((await fetch(withHeaders)).$1.statusCode, 403);
+      expect(other.requests, hasLength(1));
+    });
+
+    test('the cache takes a request that it is given right before a '
+        'sign-out, with no wait between, for one of the user who signs '
+        'out: nothing of it is stored', () async {
+      // What the proxy counts on when it looks at the number of sign-outs
+      // right before it sends.
+      final request = http.Request('GET', mine)..headers.addAll(a);
+      final sent = cache.send(request);
+      final signOut = cache.clearAuthorized();
+      final response = await sent;
+      expect(await response.stream.bytesToString(), 'of Bearer a');
+      await signOut;
+      await cache.flush();
+      expect(await cache.contains(mine), isFalse);
+    });
+
+    group('that is at work', () {
+      late _GatedStore store;
+      late NetCache local;
+      late NetCacheProxy localProxy;
+
+      setUp(() async {
+        store = _GatedStore();
+        local = NetCache(
+          store: store,
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+        );
+        localProxy = await NetCacheProxy.start(cache: local);
+      });
+
+      tearDown(() async {
+        final gate = store.gate;
+        if (gate != null && !gate.isCompleted) gate.complete();
+        await localProxy.close();
+        await local.close();
+      });
+
+      /// Starts a sign-out, which waits in the store until the gate of
+      /// the store is completed.
+      Future<Future<Object?>> signOutHeld(String call) async {
+        store.gate = Completer<void>();
+        final Future<Object?> done = call == 'clear'
+            ? local.clear()
+            : local.clearAuthorized();
+        await store.reached.future;
+        return done;
+      }
+
+      for (final call in ['clearAuthorized', 'clear']) {
+        test('refuses a request for a URL made with headers ($call): '
+            'nothing is sent with the headers of the user who signs '
+            'out', () async {
+          final play = localProxy.urlFor(mine, headers: a);
+          await fetch(play);
+          // One that was never requested: nothing is stored for it, so a
+          // request for it would reach the server.
+          final unused = localProxy.urlFor(
+            mine.replace(query: 'unused'),
+            headers: a,
+          );
+          int sent(String uri) =>
+              origin.requests.where((r) => '${r.uri}' == uri).length;
+          expect(sent('/mine'), 1);
+
+          final signOut = await signOutHeld(call);
+          expect((await fetch(play)).$1.statusCode, 403);
+          expect((await fetch(unused)).$1.statusCode, 403);
+          // Whatever the request: the stored response would answer these.
+          expect((await fetch(play, method: 'HEAD')).$1.statusCode, 403);
+          expect((await fetch(play, range: 'bytes=0-')).$1.statusCode, 403);
+          expect((await fetch(play, range: 'bytes=3-5')).$1.statusCode, 403);
+          expect((await fetch(unused, method: 'HEAD')).$1.statusCode, 403);
+          // The next user already has URLs that work, also with the same
+          // headers: they name another origin of the proxy.
+          final again = localProxy.urlFor(
+            mine.replace(query: 'again'),
+            headers: a,
+          );
+          expect(again.pathSegments[1], isNot(play.pathSegments[1]));
+          expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
+
+          store.gate!.complete();
+          await signOut;
+          expect((await fetch(play)).$1.statusCode, 403);
+          expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
+          // Nothing was sent for the refused requests (those that were
+          // sent above came after them).
+          expect(sent('/mine'), 1);
+          expect(sent('/mine?unused'), 0);
+        });
+
+        test('a playlist that was requested before it, and arrives '
+            'meanwhile, makes no URL that sends the headers ($call)', () async {
+          final release = Completer<void>();
+          origin.routes['/hls/live.m3u8'] = (request) async {
+            await release.future;
+            request.response.headers
+              ..set('content-type', 'application/vnd.apple.mpegurl')
+              ..set('cache-control', 'max-age=600');
+            request.response.add(utf8.encode('#EXTM3U\n#EXTINF:4,\nnext.ts\n'));
+          };
+          origin.text('/hls/next.ts', 'next', contentType: 'video/mp2t');
+          final play = localProxy.urlFor(
+            origin.base.resolve('/hls/live.m3u8'),
+            headers: a,
+          );
+          final playlist = fetch(play);
+          while (origin.count('/hls/live.m3u8') == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+
+          final signOut = await signOutHeld(call);
+          release.complete();
+          final (response, body) = await playlist;
+          expect(response.statusCode, 200);
+          final segment = Uri.parse(utf8.decode(body).split('\n')[2]);
+          expect(segment.path, endsWith('/hls/next.ts'));
+          store.gate!.complete();
+          await signOut;
+
+          expect((await fetch(segment)).$1.statusCode, 403);
+          expect(origin.count('/hls/next.ts'), 0);
+        });
+      }
+    });
+  });
+
   group('ensureRunning', () {
     test('does nothing while the proxy listens', () async {
       final port = proxy.port;
@@ -704,4 +1094,156 @@ void main() {
 
 extension on String {
   String withTag(String tag) => '$tag$this';
+}
+
+/// A [MemoryStore] whose writers take 1 ms for each chunk.
+final class _SlowStore extends CacheStore {
+  final inner = MemoryStore(maxBytes: 256 << 20);
+
+  /// The bytes written so far, by every writer.
+  var written = 0;
+
+  @override
+  int get maxBytes => inner.maxBytes;
+
+  @override
+  int? get maxEntries => inner.maxEntries;
+
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) async =>
+      _SlowWriter(this, await inner.openWrite(entry));
+
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  @override
+  Future<void> remove(String id) => inner.remove(id);
+
+  @override
+  Future<void> clear() => inner.clear();
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+
+  @override
+  Future<void> flush() => inner.flush();
+
+  @override
+  Future<void> close() => inner.close();
+}
+
+final class _SlowWriter implements CacheWriter {
+  _SlowWriter(this.store, this.inner);
+
+  final _SlowStore store;
+  final CacheWriter inner;
+
+  @override
+  void add(List<int> chunk) {
+    final watch = Stopwatch()..start();
+    while (watch.elapsedMicroseconds < 1000) {}
+    inner.add(chunk);
+    store.written += chunk.length;
+  }
+
+  @override
+  Future<CacheEntry> commit(CacheEntry entry) => inner.commit(entry);
+
+  @override
+  Future<void> abort() => inner.abort();
+}
+
+/// A [MemoryStore] whose listing of entries and whose clear wait for
+/// [gate], when one is set: a sign-out lists the entries or clears the
+/// store, so it lasts until then.
+final class _GatedStore extends CacheStore {
+  final inner = MemoryStore(maxBytes: 64 << 20);
+
+  /// When set, a listing or a clear waits for it.
+  Completer<void>? gate;
+
+  /// Completed when a listing or a clear waits for [gate].
+  final reached = Completer<void>();
+
+  Future<void> _held() async {
+    final gate = this.gate;
+    if (gate == null || gate.isCompleted) return;
+    if (!reached.isCompleted) reached.complete();
+    await gate.future;
+  }
+
+  @override
+  int get maxBytes => inner.maxBytes;
+
+  @override
+  int? get maxEntries => inner.maxEntries;
+
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+
+  @override
+  Future<List<CacheEntry>> entries() async {
+    await _held();
+    return inner.entries();
+  }
+
+  @override
+  Future<List<String>> findIds(bool Function(EntrySummary entry) test) async {
+    await _held();
+    return inner.findIds(test);
+  }
+
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  @override
+  Future<void> remove(String id) => inner.remove(id);
+
+  @override
+  Future<void> clear() async {
+    await _held();
+    return inner.clear();
+  }
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+
+  @override
+  Future<void> flush() => inner.flush();
+
+  @override
+  Future<void> close() => inner.close();
 }

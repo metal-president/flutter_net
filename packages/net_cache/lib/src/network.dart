@@ -265,17 +265,23 @@ final class NetworkResponse {
   Map<String, String> get headers => response.headers;
 
   /// This response with [response] and [body] in place of its own, with
-  /// the same times and the same [cancel].
+  /// the same times. Its [NetworkResponse.cancel] is the one of this
+  /// response, unless [cancel] is given. A [body] that holds more than the
+  /// body of this response (a read of the store, which the store keeps a
+  /// file for until it ends) needs one: the given [cancel] is called in
+  /// place of the one of this response, so it has to call that one itself,
+  /// besides ending what else the body holds.
   NetworkResponse replace({
     required http.StreamedResponse response,
     required Stream<List<int>> body,
+    void Function()? cancel,
   }) => NetworkResponse._(
     response: response,
     body: body,
     requestTime: requestTime,
     responseTime: responseTime,
     attempts: attempts,
-    cancel: _cancel,
+    cancel: cancel ?? _cancel,
   );
 }
 

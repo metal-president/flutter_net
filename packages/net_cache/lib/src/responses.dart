@@ -73,17 +73,28 @@ class CachedResponse extends http.Response implements http.BaseResponseWithUrl {
   final Uri url;
 }
 
-/// Collects [stream] into one list. Faster than `ByteStream.toBytes` for
-/// large bodies: chunks are joined once instead of byte by byte.
+/// Collects [stream] into one list, which the caller owns. Faster than
+/// `ByteStream.toBytes` for large bodies: chunks are joined once instead of
+/// byte by byte.
 Future<Uint8List> readAllBytes(Stream<List<int>> stream) {
   // Not `await for`: on the web, its end can be scheduled in the root
   // zone, which a test's fake time does not run.
   final completer = Completer<Uint8List>();
   final builder = BytesBuilder(copy: false);
+  var chunks = 0;
   stream.listen(
-    builder.add,
+    (chunk) {
+      chunks++;
+      builder.add(chunk);
+    },
     onError: completer.completeError,
-    onDone: () => completer.complete(builder.takeBytes()),
+    onDone: () {
+      final bytes = builder.takeBytes();
+      // A single chunk would be returned as it is: it is copied, since a
+      // store may still write it, and a response served from memory is the
+      // list that the store or the memory layer holds.
+      completer.complete(chunks == 1 ? Uint8List.fromList(bytes) : bytes);
+    },
     cancelOnError: true,
   );
   return completer.future;

@@ -196,6 +196,11 @@ void main() {
     test('a response read from the cache can be cancelled', () async {
       h.respond(200, headers: {'cache-control': 'max-age=60'});
       await h.get();
+      // Stored after the response ended: before that, the request would
+      // wait for it, and be cancelled as a request that has no response
+      // yet is (see "a request that waits for the body to be stored can be
+      // cancelled" in commit_after_body_test.dart).
+      await h.cache.flush();
       final abort = Completer<void>()..complete();
       final response = await h.cache.send(
         http.Request('GET', uri),

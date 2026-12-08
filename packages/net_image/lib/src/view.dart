@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:net_cache/net_cache.dart';
 
@@ -201,6 +202,10 @@ class _NetImageViewState extends State<NetImageView>
   NetImageKey? _key;
   ImageInfo? _info;
   ImageInfo? _previous;
+
+  /// The key of [_previous] in its cache, when it is the image of the
+  /// provider that the widget had before.
+  String? _previousKey;
   ImageStream? _thumbStream;
   NetImageKey? _thumbKey;
   ImageInfo? _thumb;
@@ -231,6 +236,12 @@ class _NetImageViewState extends State<NetImageView>
   String? get imageKey => widget.provider.imageKey;
 
   @override
+  Iterable<String> get otherKeys => [
+    ?widget.thumbnail?.imageKey,
+    ?_previousKey,
+  ];
+
+  @override
   NetCache get imageCache =>
       NetImageGlobals.cacheFor(widget.provider.cache, widget.provider.mode);
 
@@ -244,9 +255,66 @@ class _NetImageViewState extends State<NetImageView>
   @override
   bool get hasError => _error != null;
 
+  /// Whether the user signed out and the image waits to be loaded again.
+  bool _signedOut = false;
+
+  @override
+  void signedOut() {
+    if (!mounted || _signedOut) return;
+    _signedOut = true;
+    // First: whatever comes below, the image is loaded again.
+    NetImageRegistry.reloadAfterSignOut(this);
+    _stopListening(_stream, _listener, _key);
+    _stream = null;
+    _stopListening(_thumbStream, _thumbListener, _thumbKey);
+    _thumbStream = null;
+    _thumbKey = null;
+    // Nothing of the user who signed out stays on screen: the
+    // placeholder shows until the image is loaded again.
+    void forget() {
+      _disposeInfo(_previous);
+      _previous = null;
+      _previousKey = null;
+      _disposeInfo(_thumb);
+      _thumb = null;
+      _disposeInfo(_info);
+      _forgetLoad();
+      _startPlaceholderTimer();
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      // The sign-out was called while the tree builds (in the initState
+      // of another widget, for example): this widget cannot be marked
+      // for a rebuild now. It is, once the frame is over.
+      forget();
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _update(forget);
+    }
+  }
+
+  @override
+  void reloadAfterSignOut() {
+    // Not a widget whose nearest route is leaving (it was replaced or
+    // popped, and is on screen only while the transition runs): with
+    // fixed headers of the user who signed out, it would ask for that
+    // user's image once more. It stays as it is, on its placeholder, until
+    // it goes. (The routes around a nested navigator are not looked at.)
+    // The route is looked up here only, for a widget that waits after a
+    // sign-out; from then on the widget is built again when the state of
+    // its route changes, which loads nothing.
+    if (mounted && ModalRoute.of(context)?.isActive == false) return;
+    _signedOut = false;
+    reload(keepShown: false);
+  }
+
   @override
   void reload({bool revalidate = false, bool keepShown = true}) {
-    if (!mounted) return;
+    // After a sign-out the image is loaded once, by reloadAfterSignOut.
+    if (!mounted || _signedOut) return;
     PaintingBinding.instance.imageCache.evict(
       _key ?? widget.provider.keyFor(_configuration),
     );
@@ -267,12 +335,17 @@ class _NetImageViewState extends State<NetImageView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_stream == null && _error == null) _resolve(keepShown: false);
+    if (_stream == null && _error == null && !_signedOut) {
+      _resolve(keepShown: false);
+    }
   }
 
   @override
   void didUpdateWidget(NetImageView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // After a sign-out the image is loaded by reloadAfterSignOut, with
+    // the widget of that moment.
+    if (_signedOut) return;
     if (widget.provider != oldWidget.provider) {
       _keepOnError = false;
       _resolve(keepShown: widget.keepOldImageOnUrlChange);
@@ -285,7 +358,7 @@ class _NetImageViewState extends State<NetImageView>
   @override
   void reassemble() {
     super.reassemble();
-    _resolve(keepShown: true);
+    if (!_signedOut) _resolve(keepShown: true);
   }
 
   @override
@@ -325,7 +398,9 @@ class _NetImageViewState extends State<NetImageView>
         completer.error == null &&
         completer.listenerCount <= 1) {
       final status = PaintingBinding.instance.imageCache.statusForKey(key);
-      if (status.pending) PaintingBinding.instance.imageCache.evict(key);
+      // Its own load only: once a sign-out has emptied the `ImageCache`,
+      // the load that is tracked under the key may be a newer one.
+      if (status.pending) evictOwnLoad(key, completer);
     }
   }
 
@@ -355,6 +430,16 @@ class _NetImageViewState extends State<NetImageView>
         : null,
   );
 
+  /// Forgets what the load that ended or was stopped gave.
+  void _forgetLoad() {
+    _info = null;
+    _firstFrame = false;
+    _source = null;
+    _error = null;
+    _progress = null;
+    _htmlFallback = false;
+  }
+
   void _resolve({required bool keepShown}) {
     _attach();
     final policy = _policy;
@@ -369,17 +454,15 @@ class _NetImageViewState extends State<NetImageView>
     if (keepShown && _info != null) {
       _disposeInfo(_previous);
       _previous = _info;
+      // The image of the provider that the widget had so far.
+      _previousKey = _key?.cacheKey;
     } else if (!keepShown) {
       _disposeInfo(_previous);
       _previous = null;
+      _previousKey = null;
       _disposeInfo(_info);
     }
-    _info = null;
-    _firstFrame = false;
-    _source = null;
-    _error = null;
-    _progress = null;
-    _htmlFallback = false;
+    _forgetLoad();
 
     if (widget.provider.imageKey == null &&
         (widget.provider.resolveUrl == null ||
@@ -508,6 +591,14 @@ class _NetImageViewState extends State<NetImageView>
   }
 
   void _handleImage(ImageInfo info, bool synchronousCall) {
+    if (endedBySignOut(_completerOf(_stream))) {
+      // The user signed out while the image loaded, and the sign-out did
+      // not know of this load: what came is the empty image of a load
+      // that ended. The image loads again, as those it knew of.
+      info.dispose();
+      signedOut();
+      return;
+    }
     final first = !_firstFrame;
     _firstFrame = true;
     if (first) _tagVector(info, _completerOf(_stream));
@@ -604,6 +695,8 @@ class _NetImageViewState extends State<NetImageView>
     _update(() {
       _disposeInfo(_previous);
       _previous = null;
+      // With its key: a sign-out is about what the widget still shows.
+      _previousKey = null;
       _disposeInfo(_thumb);
       _thumb = null;
     });
@@ -660,6 +753,12 @@ class _NetImageViewState extends State<NetImageView>
   }
 
   void _handleThumbnail(ImageInfo info, bool synchronousCall) {
+    if (endedBySignOut(_completerOf(_thumbStream))) {
+      // As in _handleImage, for the thumbnail.
+      info.dispose();
+      signedOut();
+      return;
+    }
     if (_info != null) {
       info.dispose();
       return;
