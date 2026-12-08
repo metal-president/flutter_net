@@ -244,6 +244,12 @@ void main() {
 
     test('whose files went with the cache directory is downloaded again, '
         'without an error for the reader', () async {
+      // Not on Windows, which does not delete the files that a store has
+      // open.
+      if (Platform.isWindows) {
+        markTestSkipped('Not run on Windows.');
+        return;
+      }
       await interruptOnce();
       await h.cache.flush();
       // As the system may do with a cache directory, while the app runs.

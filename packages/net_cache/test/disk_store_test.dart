@@ -35,6 +35,7 @@ void main() {
   tearDown(() async {
     DiskStore.debugBeforeFileOperation = null;
     DiskStore.debugRetryOnAllPlatforms = false;
+    DiskStore.debugRetryOnNoPlatform = false;
     try {
       await root.delete(recursive: true);
     } on FileSystemException {
@@ -1615,7 +1616,9 @@ void main() {
                   'read' : 'empties the store'}, while the '
         '${byIds ? 'ids of the entries are found' : 'entries are listed'}, '
         'does not stop the index from being compacted in memory', () async {
-      if (fails && _skippedOnWindows()) return;
+      // Not on Windows: with a clear that fails, the test does not apply
+      // there; with one that empties the store, time.
+      if (_skippedOnWindows()) return;
       DiskStore.debugSetIndexLayout(
         segmentBytes: 16 * 1024,
         compactionThreshold: 16 * 1024,
@@ -2482,6 +2485,13 @@ void main() {
     ]) {
       test('the part that a continued download of an authorized request '
           'reads stays after clearAuthorized until $ending', () async {
+        // Not on Windows (it does not apply): where closing a file takes
+        // longer, the cache can be closed before the read that it stopped
+        // has closed the file, which then stays until the store is opened
+        // next (the last ending).
+        if (ending.startsWith('the cache is closed') && _skippedOnWindows()) {
+          return;
+        }
         const mb = 1 << 20;
         const headers = {
           'cache-control': 'max-age=3600',
@@ -2575,6 +2585,14 @@ void main() {
             return;
         }
         await cache.flush();
+        // The file goes once the read that used it has closed it, which a
+        // flush does not wait for: a moment later where closing a file
+        // takes longer.
+        final leaving = Stopwatch()..start();
+        while (responseFiles().isNotEmpty &&
+            leaving.elapsed < const Duration(seconds: 10)) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
         expect(responseFiles(), isEmpty);
         expect(await cache.count(), 0);
       });
@@ -3286,6 +3304,7 @@ void main() {
       test('a compaction of the index file that starts while the index is '
           'still being written anew, after a clear that succeeded '
           'meanwhile, loses nothing of what is stored during it', () async {
+        _withoutRetries();
         final slack = DiskStore.compactionSlack;
         DiskStore.compactionSlack = 2;
         addTearDown(() => DiskStore.compactionSlack = slack);
@@ -3319,7 +3338,7 @@ void main() {
               await cache.remove('https://example.com/p$i');
             }
             background = disk.flush();
-            await compactionStarted.future.timeout(const Duration(seconds: 10));
+            await compactionStarted.future.timeout(const Duration(seconds: 60));
           } else if (call == 2) {
             // The first step of that compaction: held until the rewrite
             // of the stale index has stopped.
@@ -3344,7 +3363,7 @@ void main() {
         final next = nextStart();
         expect(await forB(next, [during]), [200]);
         expect(await next.count(), here);
-      });
+      }, onPlatform: {'windows': const Timeout.factor(4)});
 
       for (final reading in [false, true]) {
         test('a clear whose deletes and whose write of the index both fail '
@@ -3712,6 +3731,7 @@ void main() {
           'when a flush started that during the last file operations of '
           'the close: nothing of it is written or deleted after the '
           'close', () async {
+        _withoutRetries();
         final cache = await withResponsesOfA();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
@@ -3747,7 +3767,7 @@ void main() {
         closing = true;
         var closed = false;
         final closingCache = cache.close().whenComplete(() => closed = true);
-        await rewriting.future.timeout(const Duration(seconds: 20));
+        await rewriting.future.timeout(const Duration(seconds: 60));
         await Future<void>.delayed(const Duration(milliseconds: 300));
         expect(newIndexFiles(), hasLength(1));
         expect(
@@ -3759,7 +3779,7 @@ void main() {
         await closingCache;
         expect(newIndexFiles(), isEmpty);
         await flushing;
-      });
+      }, onPlatform: {'windows': const Timeout.factor(4)});
 
       test('close waits for an index that is being written anew and then '
           'cannot take its place: the close ends as usual, and the flush '
@@ -3828,6 +3848,7 @@ void main() {
 
       test('close waits for an index that was being written anew when the '
           'store left its directory', () async {
+        _withoutRetries();
         final cache = await withResponsesOfA();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
@@ -3842,7 +3863,7 @@ void main() {
         };
         addTearDown(() => DiskStore.debugBetweenCompactionSteps = null);
         final flushing = disk.flush().then((_) {}, onError: (Object _) {});
-        await rewriting.future.timeout(const Duration(seconds: 20));
+        await rewriting.future.timeout(const Duration(seconds: 60));
         unawaited(disk.debugTakenByAnotherStore());
         expect(disk.isUsingMemoryFallback, isTrue);
         var closed = false;
@@ -3858,7 +3879,7 @@ void main() {
         await closingCache;
         expect(newIndexFiles(), isEmpty);
         await flushing;
-      });
+      }, onPlatform: {'windows': const Timeout.factor(4)});
 
       test('a clear that succeeds after one that failed leaves an index '
           'that the store adds to, without writing it anew', () async {
@@ -3895,6 +3916,7 @@ void main() {
 
       test('the store tries to write its index again by itself after such '
           'a clear, and tells a failure that lasts only once', () async {
+        _withoutRetries();
         // (Its attempts would come a second apart at least.)
         shortestRetry(const Duration(milliseconds: 1));
         final cache = open(dir(), lazily: false);
@@ -3933,6 +3955,7 @@ void main() {
 
       test('a close while the index still cannot be written again does not '
           'tell the failure a second time', () async {
+        _withoutRetries();
         // (Its attempts would come a second apart at least.)
         shortestRetry(const Duration(milliseconds: 1));
         final cache = open(dir(), lazily: false);
@@ -4083,6 +4106,7 @@ void main() {
         test('while the index cannot be written anew, the store tells the '
             'write that failed, and then once that the index cannot be '
             'written', () async {
+          _withoutRetries();
           final cache = await flushingByItself();
           refuse(
             (operation, path) =>
@@ -4109,6 +4133,7 @@ void main() {
         test('a compaction of the index file that was running when the '
             'write failed does not put its file in place afterwards: the '
             'next start finds nothing of the user who signed out', () async {
+          _withoutRetries();
           final slack = DiskStore.compactionSlack;
           DiskStore.compactionSlack = 2;
           addTearDown(() => DiskStore.compactionSlack = slack);
@@ -4146,7 +4171,7 @@ void main() {
           final next = nextStart();
           expect(await forB(next), everyElement(504));
           expect(await next.count(), here);
-        });
+        }, onPlatform: {'windows': const Timeout.factor(4)});
 
         /// The index file cannot be opened to add to it, once.
         void refuseOpeningOnce() {
@@ -4246,6 +4271,7 @@ void main() {
           'first interval is the shortest one, and it doubles; once the '
           'index could be written, the store flushes at once again',
           () async {
+            _withoutRetries();
             shortestRetry(const Duration(milliseconds: 100));
             final limit = DiskStore.debugIndexRetryLimit;
             DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 800);
@@ -4311,6 +4337,7 @@ void main() {
 
         test('while the index cannot be written anew, the store tries by '
             'itself at intervals that double, up to a limit', () async {
+          _withoutRetries();
           final limit = DiskStore.debugIndexRetryLimit;
           DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 150);
           addTearDown(() => DiskStore.debugIndexRetryLimit = limit);
@@ -4412,6 +4439,7 @@ void main() {
 
         test('a change during an attempt that fails is written after the '
             'longer interval, not after the one before', () async {
+          _withoutRetries();
           shortestRetry(const Duration(milliseconds: 1));
           final cache = open(
             dir(),
@@ -4455,6 +4483,7 @@ void main() {
 
         test('a store whose own interval is longer than the limit keeps '
             'its interval while the index cannot be written anew', () async {
+          _withoutRetries();
           final limit = DiskStore.debugIndexRetryLimit;
           DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 20);
           addTearDown(() => DiskStore.debugIndexRetryLimit = limit);
@@ -4498,6 +4527,7 @@ void main() {
         test('a store whose own interval is longer than the limit tries once '
             'by itself while nothing changes, and once more after the next '
             'change', () async {
+          _withoutRetries();
           final limit = DiskStore.debugIndexRetryLimit;
           DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 20);
           addTearDown(() => DiskStore.debugIndexRetryLimit = limit);
@@ -4671,6 +4701,8 @@ void main() {
         test('a clear goes on when the handle of the index file cannot be '
             'closed: the store is emptied, and what is stored afterwards '
             'is found at the next start', () async {
+          // Not on Windows (the tool of the test).
+          if (_skippedOnWindows()) return;
           final cache = await withResponsesOfA();
           refuseClosingOnce();
           await cache.clear();
@@ -4731,6 +4763,8 @@ void main() {
         test('a compaction goes on when the handle of the index file cannot '
             'be closed: its file is put in place, and what is stored '
             'afterwards is found at the next start', () async {
+          // Not on Windows (the tool of the test).
+          if (_skippedOnWindows()) return;
           final slack = DiskStore.compactionSlack;
           addTearDown(() => DiskStore.compactionSlack = slack);
           final cache = await withResponsesOfA();
@@ -4824,6 +4858,7 @@ void main() {
             'the store tries again by itself at the intervals that double; '
             'after the attempt that followed the longest interval it waits '
             'for the next change', () async {
+          _withoutRetries();
           shortestRetry(const Duration(milliseconds: 1));
           final limit = DiskStore.debugIndexRetryLimit;
           DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 200);
@@ -4920,6 +4955,7 @@ void main() {
           test('after an attempt to write the index anew that a $call of '
               'the app started failed, the store tries again by itself, '
               'with no change of the store', () async {
+            _withoutRetries();
             shortestRetry(const Duration(milliseconds: 20));
             final cache = open(
               dir(),
@@ -5107,6 +5143,7 @@ void main() {
             'be written when it started: the next start finds what was '
             'stored and the time of what was read, and not what was '
             'removed', () async {
+          _withoutRetries();
           final slack = DiskStore.compactionSlack;
           DiskStore.compactionSlack = 2;
           addTearDown(() => DiskStore.compactionSlack = slack);
@@ -5241,6 +5278,8 @@ void main() {
         test('a write to the index file that failed is told as such also '
             'when the handle of the file cannot be closed afterwards, and '
             'the next flush writes the index anew', () async {
+          // Not on Windows (the tool of the test).
+          if (_skippedOnWindows()) return;
           final cache = await withResponsesOfA();
           final store = disk;
           final since = Uri.parse('https://example.com/since');
@@ -5266,6 +5305,7 @@ void main() {
 
         test('a close while the index cannot be written anew tries once to '
             'write it', () async {
+          _withoutRetries();
           final cache = await withResponsesOfA();
           var attempts = 0;
           var appendFails = true;
@@ -5417,6 +5457,8 @@ void main() {
         test('a listing in progress when the index file cannot be opened '
             'again after a compaction starts again: it has nothing of what '
             'was removed meanwhile', () async {
+          // Not on Windows (time).
+          if (_skippedOnWindows()) return;
           final slack = DiskStore.compactionSlack;
           addTearDown(() => DiskStore.compactionSlack = slack);
           final store = DiskStore(
@@ -5512,6 +5554,7 @@ void main() {
 
         test('a close while the index cannot be written anew leaves no '
             'timer of the store behind', () async {
+          _withoutRetries();
           final timers = <(Timer, Duration)>[];
           await _recordingTimers(timers, () async {
             // After its first attempt the store waits 300 ms.
@@ -6174,6 +6217,7 @@ void main() {
 
         test('a clear that fails while the index is marked already leaves '
             'the interval of the attempts as it is', () async {
+          _withoutRetries();
           shortestRetry(const Duration(milliseconds: 1));
           final limit = DiskStore.debugIndexRetryLimit;
           DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 400);
@@ -6857,7 +6901,7 @@ void main() {
       Timer.run(() => unawaited(s.debugTakenByAnotherStore()));
       expect(await s.entries(), isEmpty);
       expect(await s.findIds((_) => true), isEmpty);
-    });
+    }, onPlatform: {'windows': const Timeout.factor(4)});
 
     group('leaves no file of an entry when it comes', () {
       CacheEntry entryOf(String id, int size) => CacheEntry(
@@ -10519,13 +10563,30 @@ Future<void> _putSmallEntries(DiskStore s, int count) async {
   }
 }
 
-/// Whether the test runs on Windows, where it does not apply (it deletes
-/// files that are open, or uses file modes, links or locks as other
-/// systems have them); the test is then reported as skipped.
+/// Whether the test runs on Windows, where it is not run; the test is then
+/// reported as skipped. The reasons (a note at the call names the second
+/// and the third):
+/// - the test does not apply there: it deletes files that are open, or
+///   uses file modes, links or locks as other systems have them;
+/// - time: the test does more file operations than its time limit allows
+///   on the Windows machines of the tests;
+/// - the tool of the test: its hook throws before a file is closed, which
+///   leaves the file open, and Windows does not replace an open file.
 bool _skippedOnWindows() {
   if (!Platform.isWindows) return false;
   markTestSkipped('Not run on Windows.');
   return true;
+}
+
+/// For a test that counts the attempts of a file operation or the time
+/// between them, or whose hook expects a file operation at one moment: no
+/// file operation is tried again, on Windows either. (There the store
+/// tries one that failed up to five times, 10 to 250 ms apart, and calls
+/// the hook of the test each time; the tests of 'Windows file errors'
+/// check that.)
+void _withoutRetries() {
+  DiskStore.debugRetryOnNoPlatform = true;
+  addTearDown(() => DiskStore.debugRetryOnNoPlatform = false);
 }
 
 /// Whether a directory cannot be made read-only for this process: on

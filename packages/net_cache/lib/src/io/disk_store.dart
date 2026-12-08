@@ -200,6 +200,13 @@ final class DiskStore extends CacheStore {
   @visibleForTesting
   static bool debugRetryOnAllPlatforms = false;
 
+  /// Whether renames and deletes are retried on no platform, not on
+  /// Windows either, whatever [debugRetryOnAllPlatforms] says. For tests
+  /// that count the attempts of a file operation, or the time between
+  /// them.
+  @visibleForTesting
+  static bool debugRetryOnNoPlatform = false;
+
   /// The directory of the store.
   final Directory directory;
 
@@ -3926,7 +3933,9 @@ Future<T> _retry<T>(
     } on PathNotFoundException {
       rethrow;
     } on FileSystemException {
-      final retries = Platform.isWindows || DiskStore.debugRetryOnAllPlatforms;
+      final retries =
+          !DiskStore.debugRetryOnNoPlatform &&
+          (Platform.isWindows || DiskStore.debugRetryOnAllPlatforms);
       if (attempt >= delays.length || !retries) rethrow;
       await Future<void>.delayed(Duration(milliseconds: delays[attempt]));
     }
