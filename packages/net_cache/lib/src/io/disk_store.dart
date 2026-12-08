@@ -3417,6 +3417,10 @@ final class DiskStore extends CacheStore {
     if (_closed) return;
     _closing = true;
     final ready = _ready;
+    // A store that never opened is closed at once: an operation that came
+    // while this waits below would open it, and leave its directory
+    // locked by a store that is closed.
+    if (ready == null) _closed = true;
     if (ready != null) {
       try {
         await ready;

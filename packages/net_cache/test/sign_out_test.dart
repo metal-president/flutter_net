@@ -1460,4 +1460,63 @@ void main() {
       });
     });
   });
+
+  group('a 404 or 410 of an authorized request that arrives after a sign-out '
+      'is not remembered:', () {
+    for (final call in ['clearAuthorized', 'clear']) {
+      for (final status in [404, 410]) {
+        test('a $status, $call', () async {
+          final gate = Completer<void>();
+          var requests = 0;
+          cache = NetCache(
+            client: MockClient((request) async {
+              requests++;
+              final who = request.headers['authorization'];
+              if (who == 'Bearer A') await gate.future;
+              return http.Response('nothing for $who', status);
+            }),
+            logLevel: LogLevel.none,
+          );
+          final target = Uri.parse('https://example.com/gone');
+          final old = cache.get(target, headers: {'authorization': 'Bearer A'});
+          await pumpEventQueue();
+          expect(requests, 1);
+          if (call == 'clear') {
+            await cache.clear();
+          } else {
+            await cache.clearAuthorized();
+          }
+          gate.complete();
+          expect((await old).body, 'nothing for Bearer A');
+          await cache.flush();
+          // The next user asks the server: the answer of the user who
+          // signed out is not kept for `errorCacheDuration`.
+          final next = await cache.get(
+            target,
+            headers: {'authorization': 'Bearer B'},
+          );
+          expect(next.body, 'nothing for Bearer B');
+          expect(requests, 2);
+        });
+      }
+    }
+  });
+
+  test('a list given to put can be changed afterwards, with a MemoryStore '
+      'alone as with the memory layer', () async {
+    cache = NetCache(
+      store: MemoryStore(maxBytes: 64 << 20),
+      client: MockClient((_) async => http.Response('', 500)),
+      logLevel: LogLevel.none,
+    );
+    for (final size in [10, 70000, 5 << 20]) {
+      final url = Uri.parse('https://example.com/put$size');
+      final list = Uint8List(size)..fillRange(0, size, 7);
+      await cache.put(url, list, freshFor: const Duration(hours: 1));
+      list.fillRange(0, size, 9);
+      final stored = await cache.getBytes(url);
+      expect(stored, hasLength(size));
+      expect(stored.every((byte) => byte == 7), isTrue, reason: '$size bytes');
+    }
+  });
 }

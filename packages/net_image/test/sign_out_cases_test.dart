@@ -234,7 +234,9 @@ void main() {
     });
 
     testWidgets('$method: an image that put stored, shown by a widget '
-        'with a headersBuilder: no request with the old token', (tester) async {
+        'with a headersBuilder: no request with the old token, and the '
+        'image ${method == 'clearAll' ? 'goes' : 'stays, since its URL '
+                  'was not loaded with credentials'}', (tester) async {
       serve();
       await completed(
         tester,
@@ -257,6 +259,23 @@ void main() {
       await load(tester);
       await tester.pumpAndSettle();
       expect(sent.where((user) => user == 'Bearer a'), isEmpty);
+      if (method == 'clearAll') {
+        // Removed with every other image: the widget loads again.
+        expect(sent, ['Bearer b']);
+        expect(widths(tester), [16]);
+      } else {
+        // Not marked, and its URL was never requested with credentials:
+        // the app removes it itself (Signing out in the README).
+        expect(sent, isEmpty);
+        expect(widths(tester), [12]);
+        // Still stored as well: the call removed nothing that it had no
+        // reason to remove.
+        final stored = await completed(
+          tester,
+          images.cache.get(Uri.parse(url), policy: CachePolicy.cacheOnly),
+        );
+        expect(stored.statusCode, 200);
+      }
     });
   }
 

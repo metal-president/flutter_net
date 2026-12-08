@@ -17,6 +17,14 @@
   `tearDown` (new in `package:net_image/testing.dart`), or adds
   `await tester.pump(Duration.zero);` once the image is loaded (see
   Testing in the README).
+- A widget test that awaits `NetImage.clearAuthorized()` can now need a
+  pump before the call ends, when an image of a request with credentials
+  was loaded or is stored, and a few dozen or more other images are
+  stored: the call then goes through the stored entries once more, in
+  slices on timers. The test
+  starts the call, pumps (`await tester.pump(Duration.zero);`) and then
+  awaits it, or it calls `runCacheWorkWithoutTimers`. With 0.1.0 the
+  call ended with no pump (see Testing in the README).
 - Fixes of `NetImage.clearAuthorized`: after a sign-out, an image of the
   previous user that was loaded with credentials could be shown to the
   next user for the same URL. In 0.1.0 too. The cases:
@@ -36,8 +44,13 @@
   - A thumbnail (`thumbnailUrl`) of the previous user stayed shown while
     the image of the next user loaded, or when it failed.
   - An image that `NetImage.put` stored under a URL that was loaded with
-    credentials stayed stored. It is removed now; see Signing out in the
-    README for the images that `put` stores otherwise.
+    credentials stayed stored. It is removed now when, since the
+    previous sign-out (or since the app started), a widget or a provider
+    loaded that URL with `headers` that hold credentials, sent
+    credentials that its `headersBuilder` returned, or was answered with
+    the response of a request with credentials, and the image is still
+    shown or in memory. An app removes what it stored with `put` for a
+    user itself when that user signs out: see Signing out in the README.
   - A decoded image could stay in the `ImageCache` when its key was
     forgotten while many images loaded (a long list that is flung).
   - A widget that was made while `clearAuthorized` cleared the caches

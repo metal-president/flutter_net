@@ -1,8 +1,10 @@
 // What `NetImage.clearAll` and `NetImage.clearAuthorized` do when a cache
 // cannot be cleared: the other caches are still handled, and no response
 // of an authorized request is left for the next user.
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -10,6 +12,7 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_image/net_image.dart';
 import 'package:net_image/src/global.dart';
+import 'package:net_image/testing.dart';
 
 /// A store whose clear throws, and clears nothing.
 final class _FailingClear extends CacheStore {
@@ -208,6 +211,114 @@ void main() {
       await closed.close();
       await NetImage.clearAuthorized();
       expect([await servesA(memory), await servesA(own)], [false, false]);
+    });
+  });
+
+  testWidgets('a cache that the app closes in the turn of the call loses '
+      'its responses of authorized requests all the same: the next start '
+      'finds none', (tester) async {
+    await tester.runAsync(() async {
+      final root = Directory.systemTemp.createTempSync('clear_then_close');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final dir = Directory('${root.path}${Platform.pathSeparator}cache');
+      NetCache open() =>
+          cacheOver(DiskStore(dir, maxBytes: 1 << 20, logLevel: LogLevel.none));
+      final own = open();
+      await storeA(own);
+      // As an app that signs out and lets go of its cache at once.
+      final call = NetImage.clearAuthorized(cache: own);
+      final closing = own.close();
+      expect(await call, 1);
+      await closing;
+      final next = open();
+      addTearDown(next.close);
+      expect(await servesA(next), isFalse);
+    });
+  });
+
+  testWidgets('the removal of an image that NetImage.put stored is written '
+      'before clearAuthorized returns: an app that ends right then does not '
+      'find it at its next start, also when its files cannot be deleted', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('net_image_put');
+      addTearDown(() => root.delete(recursive: true));
+      final separator = Platform.pathSeparator;
+      final dir = Directory('${root.path}${separator}cache');
+      const url = 'https://example.com/me/avatar.png';
+      final own = NetCache(
+        store: DiskStore(dir, maxBytes: 64 << 20),
+        client: MockClient(
+          (request) async => http.Response.bytes(
+            FakeNetImage.solidPng(8, 8),
+            200,
+            headers: {
+              'cache-control': 'max-age=3600',
+              'content-type': 'image/png',
+            },
+          ),
+        ),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(own.close);
+      // The URL is loaded with credentials, then the app stores an upload
+      // under it.
+      final loaded = Completer<void>();
+      final stream = NetImageProvider(
+        url,
+        headers: const {'authorization': 'Bearer A'},
+        cache: own,
+      ).resolve(ImageConfiguration.empty);
+      final listener = ImageStreamListener(
+        (_, _) {
+          if (!loaded.isCompleted) loaded.complete();
+        },
+        onError: (error, _) {
+          if (!loaded.isCompleted) loaded.completeError(error);
+        },
+      );
+      stream.addListener(listener);
+      addTearDown(() => stream.removeListener(listener));
+      await loaded.future;
+      await NetImage.put(
+        url,
+        FakeNetImage.solidPng(12, 12),
+        freshFor: const Duration(days: 30),
+        contentType: 'image/png',
+        cache: own,
+      );
+      await own.flush();
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && !path.endsWith('index')) {
+          throw FileSystemException('Operation not permitted', path);
+        }
+      };
+      addTearDown(() => DiskStore.debugBeforeFileOperation = null);
+      expect(await NetImage.clearAuthorized(cache: own), 1);
+      // For an app that ends now: a copy of the directory, opened anew.
+      final copy = Directory('${root.path}${separator}copy');
+      for (final item in dir.listSync(recursive: true).whereType<File>()) {
+        if (item.uri.pathSegments.last == 'lock') continue;
+        final target = File(
+          '${copy.path}${item.path.substring(dir.path.length)}',
+        );
+        target.parent.createSync(recursive: true);
+        item.copySync(target.path);
+      }
+      DiskStore.debugBeforeFileOperation = null;
+      final next = NetCache(
+        store: DiskStore(copy, maxBytes: 64 << 20),
+        client: MockClient((_) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(next.close);
+      final response = await next.get(
+        Uri.parse(url),
+        headers: {'authorization': 'Bearer B'},
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.statusCode, 504);
     });
   });
 }

@@ -683,6 +683,9 @@ class NetImage extends StatefulWidget {
   /// of the call), so that it can be called when the user signs out as
   /// well. The widgets that show other images load again at once, unless
   /// they have a `headersBuilder`: those load again after the call too.
+  /// Close a cache that was passed as [cache] only once this call has
+  /// returned: one that is closed while the call runs is emptied all the
+  /// same, and warnings are logged.
   ///
   /// When a cache cannot be cleared (its store fails), this throws that
   /// failure, once the other caches are cleared and the images of
@@ -744,7 +747,16 @@ class NetImage extends StatefulWidget {
   /// `headersBuilder` returned for the request. Credentials that a custom
   /// `client` adds itself cannot be told: such images are not found. What
   /// is stored under the URL of an image that counts, without the mark of
-  /// an authorized request (an image that [put] stored), is removed too.
+  /// an authorized request (an image that [put] stored), is removed too,
+  /// and that removal is written before this returns, unless the store
+  /// can neither write its index nor delete the files (see
+  /// `NetCache.clearAuthorized`). An image is certain to count for that
+  /// only from such a load by a widget or a provider to the next call of
+  /// this method or of [clearAll], while it is still shown or in memory.
+  /// A [prefetch] does not count, nor does a load whose `headersBuilder`
+  /// was not asked because the cache answered with what [put] stored: see
+  /// [put] for what an app does about the images that it stores for a
+  /// user.
   /// The decoded images that count are evicted whatever [cache] is given,
   /// which only says which caches are cleared. A cache of the app's own
   /// that no image was loaded through yet since the app started is not
@@ -753,7 +765,11 @@ class NetImage extends StatefulWidget {
   /// URLs that were loaded with credentials: a later call without it
   /// leaves what [put] stored under them in the default caches). Such a
   /// cache loses its other responses of authorized requests as well
-  /// (those of an API client that shares it, for example).
+  /// (those of an API client that shares it, for example). Close a cache
+  /// that was passed as [cache] only once this call has returned: one
+  /// that is closed while the call runs still loses its responses of
+  /// authorized requests, but what [put] stored under their URLs can
+  /// stay, and a warning is logged.
   ///
   /// The sign-out lasts from the call to its end. An image that may be
   /// requested with credentials (one with a `headersBuilder`, whatever it
@@ -855,7 +871,10 @@ class NetImage extends StatefulWidget {
       Object? failure;
       StackTrace? failureStack;
       try {
-        await first?.call(caches);
+        // With nothing to do first there is no wait here: the first cache
+        // is asked in the turn of the call, also when the app closes that
+        // cache right after the call.
+        if (first != null) await first(caches);
       } on Object catch (error, stack) {
         failure = error;
         failureStack = stack;
@@ -889,7 +908,14 @@ class NetImage extends StatefulWidget {
       // out.
       for (final c in keys.isEmpty ? const <NetCache>[] : authorized) {
         try {
-          removed += await c.removeWhere((entry) => keys.contains(entry.key));
+          final count = await c.removeWhere(
+            (entry) => keys.contains(entry.key),
+          );
+          removed += count;
+          // Written before the call returns, like the removal of the
+          // responses of authorized requests: an app that ends right
+          // afterwards does not find the image at its next start.
+          if (count > 0) await c.flush();
         } on Object catch (error, stack) {
           failed(error, stack);
         }
@@ -930,11 +956,18 @@ class NetImage extends StatefulWidget {
   /// example) let that request be a cheap revalidation; [contentType] and
   /// [headers] are stored as response headers.
   ///
-  /// The image is not stored as one of an authorized request. An image
-  /// of one user is removed by [clearAuthorized] when its URL was loaded
-  /// with credentials since the app started and that image is still shown
-  /// or in memory; otherwise remove it when the user signs out ([evict]),
-  /// or give each user's images a `cacheKey` of their own.
+  /// The image is not stored as one of an authorized request. Remove an
+  /// image that the app stored for a user when that user signs out
+  /// ([evict], with `cache` for a cache of the app's own), or give each
+  /// user's images a `cacheKey` of their own. [clearAuthorized] is
+  /// certain to remove it by itself only in one case: since the last call
+  /// of [clearAuthorized] or [clearAll] (since the app started, before
+  /// the first such call), a widget or a provider loaded its URL with
+  /// `headers` that hold credentials, sent credentials that its
+  /// `headersBuilder` returned, or was answered with the response of a
+  /// request with credentials, and that image is still shown or in
+  /// memory. A widget with a `headersBuilder` that is answered with what
+  /// this stored sends nothing, and does not count; nor does [prefetch].
   static Future<CacheInfo> put(
     String target,
     List<int> bytes, {

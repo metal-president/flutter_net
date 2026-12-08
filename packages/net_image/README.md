@@ -316,6 +316,8 @@ Future<void> signOut() async {
   token = null;
   // 2. The stored and decoded images of the user who signed out.
   await NetImage.clearAuthorized();
+  //    An app that stored images for that user with NetImage.put removes
+  //    them too: await NetImage.evict('https://example.com/me/avatar.png');
   // 3. The screen of the next user.
 }
 ```
@@ -378,14 +380,28 @@ Future<void> signOut() async {
   the widget anew (a `key` that changes with the user) or use a
   `cacheKey` for each user. `NetImage.precache` returns false for it.
 - An image stored with `NetImage.put` is not marked as one of an
-  authorized request. `clearAuthorized()` removes it when its URL was
-  loaded with credentials since the app started and that image is still
-  shown or in memory; otherwise remove it with `NetImage.evict` when the
-  user signs out (with `cache:` for an image in a cache of your own),
-  once the credentials are replaced and no widget shows it any more, or
-  give each user's images a `cacheKey` of their own. `evict` leaves the
-  write of the removal to the store (within a second with the default
-  disk cache); `flush()` on the cache writes it at once.
+  authorized request. Remove what the app stored that way for a user
+  when that user signs out: with `NetImage.evict` (with `cache:` for an
+  image in a cache of your own), right after `clearAuthorized()`, once
+  the credentials are replaced. A widget that still shows the image
+  loads it again then, with what its `headersBuilder` returns at that
+  time, and goes on showing it until the new image or an error arrives,
+  or until its placeholder shows (after `placeholderDelay`). Or give
+  each user's images a `cacheKey` of their own. `evict` leaves the write
+  of the removal to the store (within a second with the default disk
+  cache); `flush()` on the cache writes it at once. `clearAuthorized()`
+  is certain to remove such an image by itself only in one case: since
+  the last call of `clearAuthorized` or `clearAll` (since the app
+  started, before the first such call), a widget or a provider
+  (`NetImage`, `NetImageProvider`, `NetImage.precache`; not
+  `NetImage.prefetch`) loaded its URL with `headers` that hold
+  credentials, sent credentials that its `headersBuilder` returned, or
+  was answered with the response of a request with credentials, and that
+  image is still shown or in memory. A widget with a `headersBuilder`
+  that is answered with the image that `put` stored sends nothing, and
+  does not count. What `clearAuthorized()` removes that way is written
+  before the call returns, unless the store can neither write its index
+  nor delete the files (see `clearAuthorized` of `NetCache`).
 
 Decoded images are kept by URL (or `cacheKey`), not by headers: widgets
 that show the same URL at the same time share one image. An app that

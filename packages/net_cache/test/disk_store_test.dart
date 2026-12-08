@@ -2097,6 +2097,17 @@ void main() {
     expect(dir().existsSync(), isFalse);
   });
 
+  test('an operation that comes right after close() of a store that never '
+      'opened fails as closed, and leaves the directory free', () async {
+    final s = store();
+    final closing = s.close();
+    await expectLater(s.get('x'), throwsStateError);
+    await closing;
+    final next = store();
+    expect(await next.totalBytes(), 0);
+    await next.close();
+  });
+
   test('a clear called as the store closes ends before the close', () async {
     final s = store();
     await _storeTestEntry(s, 'one', DateTime.utc(2026));
