@@ -7051,7 +7051,11 @@ void main() {
           await flushing;
           await s.close();
           expect(entryFiles(directory), isEmpty, reason: 'after $turns turns');
-          await directory.delete(recursive: true);
+          // Not on Windows, where the folder is left to the tear-down: the
+          // call of debugTakenByAnotherStore above is not waited for, and
+          // may still be closing the lock file, with which Windows does not
+          // delete the folder (seen there once).
+          if (!Platform.isWindows) await directory.delete(recursive: true);
         }
       });
 
