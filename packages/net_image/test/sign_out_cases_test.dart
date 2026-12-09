@@ -552,6 +552,62 @@ void main() {
     expect(widths(tester), [8]);
   });
 
+  testWidgets('clearAuthorized called during a build that is not part of a '
+      'frame, after a NetImage with headers of an authorized request was '
+      'built: the call fails as the dartdoc says, once the images of '
+      'authorized requests are removed from the cache', (tester) async {
+    serve();
+    // Another image of the user, stored and not shown.
+    await completed(
+      tester,
+      images.cache.get(
+        Uri.parse(other),
+        headers: {'authorization': 'Bearer a'},
+      ),
+    );
+    final errors = <Object>[];
+    var signIn = false;
+    late StateSetter rebuild;
+    await tester.pumpWidget(
+      app(
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const NetImage(url, headers: {'authorization': 'Bearer a'}),
+            StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return signIn ? CallsInInitState(errors.add) : const SizedBox();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [8]);
+    Future<int> stored() async => (await completed(
+      tester,
+      images.cache.get(Uri.parse(other), policy: CachePolicy.cacheOnly),
+    )).statusCode;
+    expect(await stored(), 200);
+    rebuild(() => signIn = true);
+    // A build outside a frame, as the first build of an app is: the
+    // widget of the image cannot be told (a state changed during a build).
+    tester.binding.buildOwner!.buildScope(tester.binding.rootElement!);
+    await load(tester);
+    expect(errors, [isA<FlutterError>()]);
+    expect(await stored(), 504);
+    // No sign-out is left in progress, and the next one works.
+    expect(NetImageRegistry.signingOut, isFalse);
+    await completed(tester, NetImage.clearAuthorized());
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(widths(tester), [8]);
+  });
+
   testWidgets('clearAll, with a cache of the app\'s own in use: headers '
       'not built yet, the app awaits the call and then changes its token: '
       'no request with the old token', (tester) async {

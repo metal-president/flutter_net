@@ -7,8 +7,9 @@ see Fixes. They are in 0.1.0 too: move from 0.1.0 to this version.
 ### Moving from 0.1.x
 
 No API was removed or changed. New, for tests: `runCacheWorkWithoutTimers`
-and `runCacheWorkWithTimers` (`package:net_cache/testing.dart`), and
-`DiskStore.debugTakenByAnotherStore`. What to look at in an app and its
+and `runCacheWorkWithTimers` (`package:net_cache/testing.dart`),
+`DiskStore.debugTakenByAnotherStore` and
+`DiskStore.debugRetryOnNoPlatform`. What to look at in an app and its
 tests:
 
 - Code that reads `cache.store`, `cache.updates` or the log right after a
@@ -36,6 +37,20 @@ tests:
   response, and its stream failed.
 - Code that counts on the time that `close` takes: it now waits for the
   bodies that arrived whole to be stored, 5 seconds at most.
+- Code that calls `close` right after a method of the cache that it did
+  not wait for: wait for that call first (`await`). Followed by `close`
+  in the same turn, `removeWhere` now fails with a `StateError` and
+  removes nothing, and `peek`, `contains`, `entries`, `count`,
+  `totalBytes` and `trim` fail with a `StateError`. In 0.1.0 these calls
+  returned, and `removeWhere` was not certain to remove either: of the
+  300 entries of a `DiskStore` it removed none, and returned 0. A
+  `remove` that `close` follows that way fails with a `StateError` and
+  removes nothing while the body of a response that was read is not
+  stored yet (right after any response was read; in 0.1.0 it removed
+  then). At other times it is not certain to remove every response of
+  its URL, in this version as in 0.1.0: when the URL had several
+  (variants, or entries under other keys), some stayed, also when the
+  call returned the number of all.
 - Code that signs the user out with `clearAuthorized`: nothing to change
   in the call. Check the order around it: the credentials cleared or
   replaced before the call, the requests of the next user started when

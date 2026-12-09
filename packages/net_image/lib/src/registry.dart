@@ -240,10 +240,30 @@ abstract final class NetImageRegistry {
     ParsedImageCache.remove(cacheKey);
     final keys = _variants.remove(cacheKey);
     if (keys == null) return;
-    final imageCache = PaintingBinding.instance.imageCache;
+    // (Recorded without a binding, by a provider that made its key: no
+    // `ImageCache` holds them.)
+    final imageCache = imageCacheOrNull;
+    if (imageCache == null) return;
     for (final key in keys) {
       imageCache.evict(key);
     }
+  }
+
+  /// Flutter's `ImageCache`, or null where no binding exists (before
+  /// `runApp` or `WidgetsFlutterBinding.ensureInitialized`, in another
+  /// isolate, in a test without a binding): nothing is decoded or shown
+  /// there, and there is no cache to empty.
+  static ImageCache? get imageCacheOrNull {
+    final PaintingBinding binding;
+    try {
+      // Without a binding this throws (a `FlutterError` in debug mode, a
+      // `TypeError` otherwise), and the framework has no other way to
+      // ask. Nothing else stands in this `try`.
+      binding = PaintingBinding.instance;
+    } on Object {
+      return null;
+    }
+    return binding.imageCache;
   }
 
   /// Removes every recorded variant from the `ImageCache`, and every

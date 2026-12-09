@@ -398,8 +398,10 @@ Future<void> signOut() async {
   credentials, sent credentials that its `headersBuilder` returned, or
   was answered with the response of a request with credentials, and that
   image is still shown or in memory. A widget with a `headersBuilder`
-  that is answered with the image that `put` stored sends nothing, and
-  does not count. What `clearAuthorized()` removes that way is written
+  does not count while the cache answers it, without asking the server,
+  with the image that `put` stored (it sends nothing); nor does a widget
+  that finds the image already decoded (it loads nothing). What
+  `clearAuthorized()` removes that way is written
   before the call returns, unless the store can neither write its index
   nor delete the files (see `clearAuthorized` of `NetCache`).
 
@@ -482,6 +484,8 @@ for an image that should still show offline, send `max-age=0` with the
   shown images change if the content did.
 - `NetImage.evict(url)` removes the image from the disk and memory caches
   and every decoded size from the `ImageCache`, and reloads shown images.
+  Wait for it before you set another `NetImage.defaultCache`: the setter
+  closes the cache that it replaces.
 - `NetImage.clearAll()` removes everything (and treats the images of
   authorized requests as `NetImage.clearAuthorized()` does: see
   [Signing out](#signing-out)).
@@ -684,7 +688,12 @@ stays stored, since another download would give the same result.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized()` and `NetImage.clearAll()` remove the images
   of this run: those that earlier runs stored on the disk stay, and a
-  start that can use the disk finds them. `NetImage.isDiskAvailable()`
+  start that can use the disk finds them. A default disk cache that is
+  first used before a binding of Flutter exists, without a
+  `cacheDirectory` from `NetImage.configure`, can be such a cache: where
+  the lookup of its directory needs the binding (in a test, for example),
+  it does not find it, and works in memory for the rest of the run.
+  `NetImage.isDiskAvailable()`
   tells. When it is false at a sign-out, the app has to note that in
   storage of its own that outlasts a restart, and to call
   `NetImage.clearAuthorized()` at the next start where it is true, before

@@ -3050,10 +3050,16 @@ class NetCache {
   /// it first, or call this again then.
   Future<int> remove(Object target) async {
     _checkOpen();
-    // All of them: a URL removes the entries stored under other keys too.
-    await _afterCommits('remove');
-    // The cache may have closed meanwhile.
-    _checkOpen();
+    // Only when a body waits to be stored: an await here returns to the
+    // event loop even with nothing to wait for, and a close called right
+    // after this method would then come before the check below (the call
+    // would fail as closed, and remove nothing).
+    if (_commitsWait) {
+      // All of them: a URL removes the entries stored under other keys too.
+      await _afterCommits('remove');
+      // The cache may have closed meanwhile.
+      _checkOpen();
+    }
     final key = keyFor(target);
     final url = switch (target) {
       Uri() => target,
@@ -3469,6 +3475,10 @@ class NetCache {
     }
     return settled;
   }
+
+  /// Whether a body that arrived is not stored yet.
+  bool get _commitsWait =>
+      _pendingCommits.values.any((pending) => pending.commits.isNotEmpty);
 
   /// Waits for the bodies that arrived to be stored, so that a method that
   /// reads or changes the store after a response was read sees its body

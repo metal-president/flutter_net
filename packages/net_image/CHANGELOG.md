@@ -25,6 +25,11 @@
   starts the call, pumps (`await tester.pump(Duration.zero);`) and then
   awaits it, or it calls `runCacheWorkWithoutTimers`. With 0.1.0 the
   call ended with no pump (see Testing in the README).
+- Code that calls `NetImage.evict` and does not wait for it before it
+  sets another `NetImage.defaultCache`: wait for the `evict` first
+  (`await`). While the body of an image that was read is not stored yet
+  (right after any image was read), such an `evict` fails with a
+  `StateError` and removes nothing; in 0.1.0 it removed then.
 - Fixes of `NetImage.clearAuthorized`: after a sign-out, an image of the
   previous user that was loaded with credentials could be shown to the
   next user for the same URL. In 0.1.0 too. The cases:
@@ -100,6 +105,11 @@
   stopped at the first cache that failed: the images of the user who
   signed out stayed in that cache and in those after it, and were shown
   to the next user. In 0.1.0 too.
+- `NetImage.clearAuthorized` and `NetImage.clearAll` can be called where
+  no binding of Flutter exists (in a test without one, for example): in
+  0.1.0 `clearAll` threw there after it had cleared the caches, and so
+  did `clearAuthorized` once a provider had made a key for an image that
+  it removed.
 - An error that the store of the default disk cache reports while it
   goes on using the disk (a flush that failed, files that a clear could
   not delete) is logged as "The image disk cache reported an error."

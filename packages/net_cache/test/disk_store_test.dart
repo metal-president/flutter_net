@@ -6005,6 +6005,9 @@ void main() {
                         'be written anew' : 'the owner file cannot be read'}), '
               'leaves the store its flush: the store tries once more, '
               'and no flush of the app starts one after that', () async {
+            // Not on Windows: the second form makes the owner file
+            // unreadable with a file mode. The first form, which shares
+            // this body, was not run there.
             if (_skippedOnWindows()) return;
             shortestRetry(const Duration(milliseconds: 1));
             final limit = DiskStore.debugIndexRetryLimit;

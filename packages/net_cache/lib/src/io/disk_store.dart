@@ -1415,7 +1415,9 @@ final class DiskStore extends CacheStore {
 
   /// Sets the interval of the store's own flushes (null: [flushDelay]). A
   /// flush that waits (after a change during the attempt that just ended)
-  /// waits the new interval.
+  /// waits the new interval. A flush whose timer had already run out, and
+  /// that still waits for [_ownsDirectory] when an attempt fails, is not
+  /// held back: it makes one more attempt at once, without the interval.
   void _setStaleIndexRetry(Duration? delay) {
     _staleIndexRetryDelay = delay;
     if (_flushTimer == null) return;
@@ -3420,6 +3422,11 @@ final class DiskStore extends CacheStore {
   /// could not be deleted either, can be found again when the store is
   /// opened next. So wait for the calls in progress, a `remove` for
   /// example, before you close the store.
+  ///
+  /// On platforms other than Windows, when a `clear` that was not waited
+  /// for cannot lock the directory again, it moves the store to memory;
+  /// if `close` is called during that, the lock file can still be open
+  /// for a moment after `close` returned.
   @override
   Future<void> close() async {
     if (_closed) return;

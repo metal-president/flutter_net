@@ -236,6 +236,27 @@ void main() {
     });
   });
 
+  testWidgets('a cache of the app that an image is first loaded through in '
+      'the turn of the call, right after it, loses its responses of '
+      'authorized requests too', (tester) async {
+    await tester.runAsync(() async {
+      final disk = cacheOver(MemoryStore(maxBytes: 1 << 20));
+      final memory = cacheOver(MemoryStore(maxBytes: 1 << 20));
+      final own = cacheOver(MemoryStore(maxBytes: 1 << 20));
+      addTearDown(own.close);
+      NetImageGlobals.diskCache = disk;
+      NetImageGlobals.memoryCache = memory;
+      // From an earlier run of the app.
+      await storeA(own);
+      // As a page that signs out in its initState and builds a NetImage
+      // with that cache in the same build.
+      final call = NetImage.clearAuthorized();
+      NetImageGlobals.cacheFor(own, null);
+      expect(await call, 1);
+      expect(await servesA(own), isFalse);
+    });
+  });
+
   testWidgets('the removal of an image that NetImage.put stored is written '
       'before clearAuthorized returns: an app that ends right then does not '
       'find it at its next start, also when its files cannot be deleted', (
