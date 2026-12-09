@@ -2,3 +2,11 @@ tags:
   # The randomized concurrency test (test/stress_test.dart): a few seeds in
   # every run; see docs/development.md for longer runs and replays.
   stress:
+
+# The tests of the disk store take much longer on the Windows machines of
+# CI than elsewhere, and some ran out of their time limit there: the default
+# time limit and the limits given as a factor are four times as long there
+# (a limit given as a duration stays).
+on_os:
+  windows:
+    timeout: 4x

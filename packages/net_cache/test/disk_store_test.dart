@@ -2585,13 +2585,15 @@ void main() {
             return;
         }
         await cache.flush();
-        // The file goes once the read that used it has closed it, which a
-        // flush does not wait for: a moment later where closing a file
-        // takes longer.
-        final leaving = Stopwatch()..start();
-        while (responseFiles().isNotEmpty &&
-            leaving.elapsed < const Duration(seconds: 10)) {
-          await Future<void>.delayed(const Duration(milliseconds: 5));
+        if (ending == 'its reader left') {
+          // The file goes once the read that used it has closed it, which
+          // a flush does not wait for: a moment later where closing a
+          // file takes longer.
+          final leaving = Stopwatch()..start();
+          while (responseFiles().isNotEmpty &&
+              leaving.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
         }
         expect(responseFiles(), isEmpty);
         expect(await cache.count(), 0);
@@ -2994,6 +2996,10 @@ void main() {
         Duration? flushDelay,
         LogLevel storeLogs = LogLevel.warning,
       }) {
+        // (What a test of [_watched] keeps: see there. The record of the
+        // test that opens the cache, also for what the cache tells later.)
+        final seen = _watching;
+        seen?.uses(directory);
         final cache = NetCache(
           store: disk = DiskStore(
             directory,
@@ -3002,8 +3008,14 @@ void main() {
                 flushDelay ??
                 (lazily ? const Duration(hours: 1) : Duration.zero),
             logLevel: storeLogs,
-            onLog: logs.add,
-            onError: (error, _) => errors.add(error),
+            onLog: (record) {
+              logs.add(record);
+              seen?.saw(record.error, 'a log record of the store');
+            },
+            onError: (error, _) {
+              errors.add(error);
+              seen?.saw(error, 'onError of the store');
+            },
           ),
           client: MockClient(
             (request) async => http.Response(
@@ -3014,7 +3026,10 @@ void main() {
           ),
           memoryMaxBytes: 0,
           logLevel: LogLevel.none,
-          onError: (error, _) => errors.add(error),
+          onError: (error, _) {
+            errors.add(error);
+            seen?.saw(error, 'onError of the cache');
+          },
         );
         addTearDown(cache.close);
         return cache;
@@ -3046,7 +3061,8 @@ void main() {
           )).statusCode,
       ];
 
-      /// What the next start of an app that ends now finds.
+      /// What the next start of an app that ends now finds. (Not for a
+      /// test of [_watched]: its hook would keep each operation twice.)
       NetCache nextStart() {
         final hook = DiskStore.debugBeforeFileOperation;
         _fileOperationHook = null;
@@ -3338,7 +3354,9 @@ void main() {
               await cache.remove('https://example.com/p$i');
             }
             background = disk.flush();
-            await compactionStarted.future.timeout(const Duration(seconds: 60));
+            await compactionStarted.future.timeout(
+              Duration(seconds: Platform.isWindows ? 60 : 10),
+            );
           } else if (call == 2) {
             // The first step of that compaction: held until the rewrite
             // of the stale index has stopped.
@@ -3363,7 +3381,7 @@ void main() {
         final next = nextStart();
         expect(await forB(next, [during]), [200]);
         expect(await next.count(), here);
-      }, onPlatform: {'windows': const Timeout.factor(4)});
+      });
 
       for (final reading in [false, true]) {
         test('a clear whose deletes and whose write of the index both fail '
@@ -3713,12 +3731,15 @@ void main() {
         for (var i = 0; i < 600; i++) {
           await cache.getBytes(Uri.parse('https://example.com/n$i'));
         }
-        // Stored (a response ends before its body is stored).
+        // Stored (a response ends before its body is stored). All of them:
+        // with fewer entries the rewrite of the index may take no step at
+        // all. (The limit is long for machines with slow file operations.)
         final watch = Stopwatch()..start();
         while (await disk.entryCount() < before + 600 &&
-            watch.elapsed < const Duration(seconds: 10)) {
+            watch.elapsed < const Duration(seconds: 60)) {
           await Future<void>.delayed(const Duration(milliseconds: 1));
         }
+        expect(await disk.entryCount(), before + 600);
       }
 
       /// The files of indexes that are being written.
@@ -3767,7 +3788,9 @@ void main() {
         closing = true;
         var closed = false;
         final closingCache = cache.close().whenComplete(() => closed = true);
-        await rewriting.future.timeout(const Duration(seconds: 60));
+        await rewriting.future.timeout(
+          Duration(seconds: Platform.isWindows ? 60 : 20),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 300));
         expect(newIndexFiles(), hasLength(1));
         expect(
@@ -3779,7 +3802,7 @@ void main() {
         await closingCache;
         expect(newIndexFiles(), isEmpty);
         await flushing;
-      }, onPlatform: {'windows': const Timeout.factor(4)});
+      });
 
       test('close waits for an index that is being written anew and then '
           'cannot take its place: the close ends as usual, and the flush '
@@ -3863,7 +3886,9 @@ void main() {
         };
         addTearDown(() => DiskStore.debugBetweenCompactionSteps = null);
         final flushing = disk.flush().then((_) {}, onError: (Object _) {});
-        await rewriting.future.timeout(const Duration(seconds: 60));
+        await rewriting.future.timeout(
+          Duration(seconds: Platform.isWindows ? 60 : 20),
+        );
         unawaited(disk.debugTakenByAnotherStore());
         expect(disk.isUsingMemoryFallback, isTrue);
         var closed = false;
@@ -3879,7 +3904,7 @@ void main() {
         await closingCache;
         expect(newIndexFiles(), isEmpty);
         await flushing;
-      }, onPlatform: {'windows': const Timeout.factor(4)});
+      });
 
       test('a clear that succeeds after one that failed leaves an index '
           'that the store adds to, without writing it anew', () async {
@@ -4171,7 +4196,7 @@ void main() {
           final next = nextStart();
           expect(await forB(next), everyElement(504));
           expect(await next.count(), here);
-        }, onPlatform: {'windows': const Timeout.factor(4)});
+        });
 
         /// The index file cannot be opened to add to it, once.
         void refuseOpeningOnce() {
@@ -4265,7 +4290,7 @@ void main() {
           expect(await forB(next, [since]), [200]);
         });
 
-        test(
+        _watched(
           'a store that flushes at once after each change does not try '
           'at each change while the index cannot be written anew: the '
           'first interval is the shortest one, and it doubles; once the '
@@ -4285,6 +4310,9 @@ void main() {
             var appendFails = true;
             var writable = false;
             var changedDuringSuccess = false;
+            Future<void>? during;
+            // What the store is like when the test fails or times out.
+            addTearDown(() => printOnFailure(_told(store, errors)));
             _fileOperationHook = (operation, path) async {
               if (operation == 'append' && appendFails) {
                 appendFails = false;
@@ -4299,9 +4327,12 @@ void main() {
                 // The attempt that works: the store changes during it, and
                 // the flush of that change must not wait the long interval.
                 changedDuringSuccess = true;
-                await cache.put('https://example.com/during', [
-                  1,
-                ], freshFor: const Duration(hours: 1));
+                final change = during = cache.put(
+                  'https://example.com/during',
+                  [1],
+                  freshFor: const Duration(hours: 1),
+                );
+                await _withinHook(change, store, errors);
               }
             };
             addTearDown(() => _fileOperationHook = null);
@@ -4323,6 +4354,7 @@ void main() {
             writable = true;
             await changesUntil(() => store.debugIndexOpenForAppend);
             expect(changedDuringSuccess, isTrue);
+            await _ended(during);
             // Again: the write that fails, and the first attempt right
             // after it, with no interval.
             attempts = [];
@@ -4410,8 +4442,21 @@ void main() {
             }
             await cache.flush();
             // A clear that fails, and whose attempt to write the removal
-            // fails: one failure so far.
-            refuse(deletesAndIndex);
+            // fails: one failure so far. The interval of the store begins
+            // right after the last rename of the index that is refused
+            // (before the clear returns: how long before depends on the
+            // machine).
+            final sinceRefused = Stopwatch();
+            _fileOperationHook = (operation, path) async {
+              if (!deletesAndIndex(operation, path)) return;
+              if (operation == 'rename' && isIndex(path)) {
+                sinceRefused
+                  ..reset()
+                  ..start();
+              }
+              throw FileSystemException('Operation not permitted', path);
+            };
+            addTearDown(() => _fileOperationHook = null);
             await expectLater(
               cache.clear(),
               throwsA(isA<FileSystemException>()),
@@ -4425,19 +4470,22 @@ void main() {
               // (The interval would end after 1000 ms.)
               expect(watch.elapsedMilliseconds, lessThan(700));
             } else {
-              // Twice the usual 500 ms after the change.
+              // Twice the usual 500 ms after the attempt that failed.
               while (!store.debugIndexOpenForAppend &&
                   watch.elapsed < const Duration(seconds: 5)) {
                 await Future<void>.delayed(const Duration(milliseconds: 10));
               }
               expect(store.debugIndexOpenForAppend, isTrue);
-              expect(watch.elapsedMilliseconds, greaterThanOrEqualTo(950));
+              expect(
+                sinceRefused.elapsedMilliseconds,
+                greaterThanOrEqualTo(950),
+              );
             }
             await cache.close();
           }
         });
 
-        test('a change during an attempt that fails is written after the '
+        _watched('a change during an attempt that fails is written after the '
             'longer interval, not after the one before', () async {
           _withoutRetries();
           shortestRetry(const Duration(milliseconds: 1));
@@ -4450,6 +4498,10 @@ void main() {
           final clock = Stopwatch()..start();
           final attempts = <int>[];
           var appendFails = true;
+          Future<void>? during;
+          final store = disk;
+          // What the store is like when the test fails or times out.
+          addTearDown(() => printOnFailure(_told(store, errors)));
           _fileOperationHook = (operation, path) async {
             if (operation == 'append' && appendFails) {
               appendFails = false;
@@ -4459,9 +4511,12 @@ void main() {
               attempts.add(clock.elapsedMilliseconds);
               if (attempts.length == 1) {
                 // The attempt is about to fail: the store changes now.
-                await cache.put('https://example.com/during', [
-                  1,
-                ], freshFor: const Duration(hours: 1));
+                final change = during = cache.put(
+                  'https://example.com/during',
+                  [1],
+                  freshFor: const Duration(hours: 1),
+                );
+                await _withinHook(change, store, errors);
               }
               throw FileSystemException('No space left on device', path);
             }
@@ -4479,6 +4534,7 @@ void main() {
           expect(attempts, hasLength(2));
           // Twice the 100 ms, after the attempt that failed.
           expect(attempts[1] - attempts[0], greaterThanOrEqualTo(190));
+          await _ended(during);
         });
 
         test('a store whose own interval is longer than the limit keeps '
@@ -5457,7 +5513,8 @@ void main() {
         test('a listing in progress when the index file cannot be opened '
             'again after a compaction starts again: it has nothing of what '
             'was removed meanwhile', () async {
-          // Not on Windows (time).
+          // Not on Windows (time: after its 3,000 entries come 1,500
+          // removals and a compaction).
           if (_skippedOnWindows()) return;
           final slack = DiskStore.compactionSlack;
           addTearDown(() => DiskStore.compactionSlack = slack);
@@ -6901,7 +6958,7 @@ void main() {
       Timer.run(() => unawaited(s.debugTakenByAnotherStore()));
       expect(await s.entries(), isEmpty);
       expect(await s.findIds((_) => true), isEmpty);
-    }, onPlatform: {'windows': const Timeout.factor(4)});
+    });
 
     group('leaves no file of an entry when it comes', () {
       CacheEntry entryOf(String id, int size) => CacheEntry(
@@ -10522,14 +10579,17 @@ bool _isLockFile(File file) => file.uri.pathSegments.last == 'lock';
 
 /// Sets `DiskStore.debugBeforeFileOperation` to [hook], and has [hook]
 /// called before each append to the index file as well, as the operation
-/// `append` (through the store's internal entry for tests).
+/// `append` (through the store's internal entry for tests). In a test of
+/// [_watched], the operations are kept before [hook] is called.
 set _fileOperationHook(
   Future<void> Function(String operation, String path)? hook,
 ) {
-  DiskStore.debugBeforeFileOperation = hook;
-  DiskStore.debugBeforeIndexAppend = hook == null
+  final seen = _watching;
+  final called = hook == null || seen == null ? hook : seen.hook(hook);
+  DiskStore.debugBeforeFileOperation = called;
+  DiskStore.debugBeforeIndexAppend = called == null
       ? null
-      : (path) => hook('append', path);
+      : (path) => called('append', path);
 }
 
 /// Stores [count] entries with a body of one byte in [s], 32 at a time:
@@ -10576,6 +10636,369 @@ bool _skippedOnWindows() {
   if (!Platform.isWindows) return false;
   markTestSkipped('Not run on Windows.');
   return true;
+}
+
+/// Waits for [change], an operation of the cache that a test of
+/// [_watched] starts from its hook on a file operation of the store, for
+/// two seconds at most. Such a hook runs inside the operation, which the
+/// store may do under the lock of its index, and an operation of the
+/// cache can wait for that lock (when the store makes its directories
+/// again, for example): waited for without a limit, the two could wait
+/// for each other. A failure of [change] within the limit is thrown, as
+/// if it were waited for. When the limit is reached, the hook goes on;
+/// what [store] is like, what it has [told] so far and what the test kept
+/// about missing paths is printed (it shows what the store is like then),
+/// and the test waits for the end of [change] afterwards (see [_ended]).
+/// A run in which [change] fails or the limit is reached does not pass
+/// (see [_watched]).
+Future<void> _withinHook(
+  Future<Object?> change,
+  DiskStore store,
+  List<Object> told,
+) async {
+  // (Only a test of [_watched] acts on a change that failed or did not
+  // end.)
+  final seen = _watching!;
+  seen.store = () => _told(store, told);
+  var ended = false;
+  final watched = change.whenComplete(() => ended = true);
+  // Not an unhandled error when it fails after the limit.
+  watched.ignore();
+  final limit = Completer<void>();
+  final timer = Timer(const Duration(seconds: 2), limit.complete);
+  await Future.any<void>([
+    watched.then<void>((_) {}, onError: (Object _) {}),
+    limit.future,
+  ]);
+  timer.cancel();
+  if (ended) {
+    try {
+      await watched;
+    } on Object catch (error) {
+      seen.saw(error, 'the change that a hook waited for');
+      seen.changeFailed(error);
+      rethrow;
+    }
+    return;
+  }
+  seen.reachedLimit(change);
+  // ignore: avoid_print
+  print(
+    'A change that a hook waited for did not end within 2 s. '
+    '${_told(store, told)}\n${seen.report()}',
+  );
+}
+
+/// Waits for the end of [change], which a hook waited for with a limit
+/// (see [_withinHook]). A failure of it is not thrown here, as when the
+/// hook waited for it without a limit (it then failed that file
+/// operation of the store only): it is printed, and the run does not
+/// pass (see [_watched]).
+Future<void> _ended(Future<Object?>? change) async {
+  // (The record of the test that runs now: the test that waits, unless
+  // that one has ended.)
+  final seen = _watching;
+  try {
+    await change;
+  } on Object catch (error) {
+    seen?.saw(error, 'the change that a hook waited for');
+    seen?.changeFailed(error);
+    // ignore: avoid_print
+    print('The change that a hook waited for failed: $error');
+  }
+}
+
+/// What the test that runs keeps about missing paths, when it is one of
+/// [_watched].
+_MissingPaths? _watching;
+
+/// Like [test], for a test whose hook on a file operation starts a change
+/// of the cache and waits for it with a limit (see [_withinHook]). One of
+/// them did not end on the Windows machines of the tests, when its hook
+/// waited without a limit. The same can be made to happen elsewhere,
+/// without the limit, by telling the store that a path does not exist (a
+/// hook that throws so, or a folder removed by the test); whether it
+/// happened so there, and to which operation, is not known.
+///
+/// A run in which the hook reaches its limit, or in which the change
+/// fails, did not check what the test is for (the store was not changed
+/// during the file operation), whatever the checks of the test say
+/// afterwards: it fails, with what the test kept as the text, once the
+/// body of the test has returned or failed and the change has ended.
+///
+/// The test keeps every failure about a missing path that reaches it
+/// (see [_MissingPaths]). What it kept is printed at the end: when there
+/// was such a failure, also when the test passes; otherwise when the test
+/// fails.
+void _watched(String name, Future<void> Function() body) =>
+    test(name, () async {
+      final seen = _watching = _MissingPaths();
+      var told = false;
+      // (The first one: it runs after the others, which close the caches.)
+      addTearDown(() {
+        _watching = null;
+        // (In the text of the failure, for a run that did not check.)
+        if (told) return;
+        if (seen.found) {
+          // ignore: avoid_print
+          print(seen.report());
+        } else {
+          printOnFailure(seen.report());
+        }
+      });
+      Object? failure;
+      try {
+        await body();
+      } on Object catch (error) {
+        seen.saw(error, 'a call that the test waited for');
+        if (seen.late != null) {
+          // (Told at once: the wait below can last until the time limit of
+          // the test.)
+          // ignore: avoid_print
+          print('After its hook reached the limit, the test failed: $error');
+        }
+        // (A change that reached the limit may fail only now.)
+        await _ended(seen.late);
+        if (seen.unchecked == null) rethrow;
+        // What such a run checked says nothing: told below.
+        failure = error;
+      }
+      final unchecked = seen.unchecked;
+      if (unchecked == null) return;
+      told = true;
+      final text =
+          'The change that a hook waited for $unchecked: this run did not '
+          'check what the test is for.'
+          '${failure == null ? '' : ' After that, the test failed: $failure'}'
+          '\n${seen.store?.call() ?? ''}\n${seen.report()}';
+      fail(text);
+    });
+
+/// What a test of [_watched] keeps: each failure that says a path does
+/// not exist, however it reaches the test (the `onError` of the store or
+/// of the cache, a log record of the store, the failure of a call that
+/// the test waits for), also as the cause of a [NetCacheStoreException],
+/// with what was on the disk at that moment; and the last file operations
+/// of the store that the hook of the test was called for. Nothing here
+/// fails a test: what cannot be looked at is left out.
+final class _MissingPaths {
+  final _clock = Stopwatch()..start();
+  final _roots = <String>[];
+  final _operations = <String>[];
+
+  /// The count and the first one of each kind that was found, in the
+  /// order of the first ones.
+  final _kinds = <String, (int, String)>{};
+  var _count = 0;
+
+  /// Whether a failure about a missing path reached the test, or the
+  /// store was about to work on a path that was not there.
+  bool get found => _count > 0;
+
+  /// The change that a hook waited for until its limit (see
+  /// [_withinHook]), if one reached it.
+  Future<Object?>? get late => _late;
+  Future<Object?>? _late;
+
+  /// Why this run did not check what the test is for, if it did not: the
+  /// change that a hook waited for did not end within the limit, or
+  /// failed (the first of the two).
+  String? get unchecked => _unchecked;
+  String? _unchecked;
+
+  /// A hook reached its limit while it waited for [change].
+  void reachedLimit(Future<Object?> change) {
+    _late ??= change;
+    _unchecked ??= 'did not end within 2 s';
+  }
+
+  /// The change that a hook waited for failed with [error].
+  void changeFailed(Object error) =>
+      _unchecked ??= 'failed (${'$error'.split('\n').first})';
+
+  /// What the store is like and what it has told (see [_told]), once a
+  /// hook waited for a change.
+  String Function()? store;
+
+  /// A store of the test uses [directory]: the paths in it are told
+  /// without it.
+  void uses(Directory directory) => _roots.add(directory.path);
+
+  /// [hook] with each operation kept before it is called for it (see
+  /// `_fileOperationHook`): the last twenty, each with whether its path
+  /// and the folder of the path were there. One whose folder is missing,
+  /// or whose file is (other than a file to write or to delete), counts
+  /// as found: the store may tell nobody of a failure (it tells of an
+  /// index that cannot be written anew once while that lasts).
+  Future<void> Function(String operation, String path) hook(
+    Future<void> Function(String operation, String path) hook,
+  ) => (operation, path) {
+    try {
+      final (there, folder) = _look(path);
+      final line =
+          '+${_clock.elapsedMilliseconds} ms $operation ${_name(path)}'
+          '${there ? '' : ' (not there)'}'
+          '${folder ? '' : ' (its folder is not there)'}';
+      _operations.add(line);
+      if (_operations.length > 20) _operations.removeAt(0);
+      final expected = operation == 'write' || operation == 'delete';
+      if (!folder || !(there || expected)) {
+        _found(
+          'before $operation, ${there ? '' : 'not there, '}'
+              '${folder ? '' : 'folder not there'}',
+          'Before the store did it: $line. ${_store()}',
+        );
+      }
+    } on Object {
+      // Not looked at.
+    }
+    return hook(operation, path);
+  };
+
+  /// Keeps [error] if it says that a path does not exist, or was caused
+  /// by an error that says so: the way it came, its message (which names
+  /// the operation), the error of the system, and whether each path that
+  /// it names (for a rename also the target, which the message carries)
+  /// and the folder of that path are there now.
+  void saw(Object? error, String way) {
+    try {
+      // (The cache wraps the failure of the store, which wraps that of
+      // the file.)
+      final outer = <String>[];
+      var missing = error;
+      while (missing is NetCacheStoreException && outer.length < 4) {
+        outer.add('NetCacheStoreException "${_name(missing.message)}"');
+        missing = missing.cause;
+      }
+      if (missing is! PathNotFoundException) return;
+      final paths = {
+        ?missing.path,
+        for (final match in RegExp("'([^']+)'").allMatches(missing.message))
+          match[1]!,
+      };
+      final looks = [
+        for (final path in paths)
+          switch (_look(path)) {
+            (final there, final folder) =>
+              '${_name(path)}: ${there ? 'there' : 'not there'}, its '
+                  'folder: ${folder ? 'there' : 'not there'}',
+          },
+      ];
+      final code = missing.osError?.errorCode;
+      _found(
+        '$way, ${outer.length} around, $code '
+            '${missing.message.replaceAll(RegExp("'[^']*'"), "'...'")}',
+        '+${_clock.elapsedMilliseconds} ms, by $way: '
+            '${[for (final one in outer) '$one, caused by '].join()}'
+            '${missing.runtimeType} "${_name(missing.message)}", error '
+            '$code of the system "${missing.osError?.message}". '
+            '${looks.join('; ')}. ${_store()}',
+      );
+    } on Object {
+      // Not looked at.
+    }
+  }
+
+  /// What was kept, and what is there of the stores now: for the output
+  /// of the test.
+  String report() {
+    try {
+      return [
+        'Failures that say a path does not exist, and operations on a '
+            'path that was not there: $_count, ${_kinds.length} kinds'
+            '${_count == 0 ? '.' : ' (each with its count and its first):'}',
+        for (final (count, first) in _kinds.values) '$count x $first',
+        'The last file operations of the store: ${_operations.join(', ')}.',
+        _store(),
+      ].join('\n');
+    } on Object catch (error) {
+      return 'What the test kept about missing paths could not be told: '
+          '$error';
+    }
+  }
+
+  /// Counts one of [kind]: its first one is kept as [line], the first of
+  /// all with the file operations before it. Twenty kinds at most.
+  void _found(String kind, String line) {
+    _count++;
+    final (count, first) =
+        _kinds[kind] ??
+        (
+          0,
+          _kinds.isEmpty
+              ? '$line The file operations before it: '
+                    '${_operations.join(', ')}.'
+              : line,
+        );
+    if (count > 0 || _kinds.length < 20) _kinds[kind] = (count + 1, first);
+  }
+
+  /// Whether [path] is there, and whether its folder is.
+  (bool, bool) _look(String path) => (
+    FileSystemEntity.typeSync(path, followLinks: false) !=
+        FileSystemEntityType.notFound,
+    File(path).parent.existsSync(),
+  );
+
+  /// Which of the folders and the index file of each store are not there
+  /// now.
+  String _store() {
+    final gone = [
+      for (final root in _roots)
+        for (final name in ['', 'data', 'headers', 'tmp', 'partial', 'index'])
+          if (!_look('$root${Platform.pathSeparator}$name').$1)
+            name.isEmpty ? 'the directory' : name,
+    ];
+    return gone.isEmpty
+        ? 'Of the store now, its folders and its index are there.'
+        : 'Of the store now, not there: ${gone.join(', ')}.';
+  }
+
+  /// [text] with the paths in the directories of the stores told from
+  /// those directories, and with the long names of files cut.
+  String _name(String text) {
+    for (final root in _roots) {
+      text = text.replaceAll('$root${Platform.pathSeparator}', '');
+    }
+    return text.replaceAllMapped(
+      RegExp('[0-9a-f]{16,}'),
+      (match) => '${match[0]!.substring(0, 8)}...',
+    );
+  }
+}
+
+/// What [store] is like and what it has [told]: for the output of a test
+/// that fails, and of a hook whose wait reached its limit. What it told
+/// is grouped by kind (the type, the type of the cause, the number of the
+/// error of the system, and the message without the names of files), in
+/// the order of the first of each kind, each with its count and the
+/// first line of that first one: twenty kinds at most.
+String _told(DiskStore store, List<Object> told) {
+  final kinds = <String, (int, Object)>{};
+  for (final error in told) {
+    final cause = error is NetCacheStoreException ? error.cause : null;
+    final file = error is FileSystemException
+        ? error
+        : cause is FileSystemException
+        ? cause
+        : null;
+    final message = file == null
+        ? ''
+        : ' ${file.osError?.errorCode} '
+              '${file.message.replaceAll(RegExp("'[^']*'"), "'...'")}';
+    final kind =
+        '${error.runtimeType}'
+        '${cause == null ? '' : ' (${cause.runtimeType})'}$message';
+    final (count, first) = kinds[kind] ?? (0, error);
+    kinds[kind] = (count + 1, first);
+  }
+  final lines = [
+    for (final (count, first) in kinds.values.take(20))
+      '$count x ${'$first'.split('\n').first}',
+  ];
+  return 'The index is open to add to: ${store.debugIndexOpenForAppend}; '
+      'the store works in memory: ${store.isUsingMemoryFallback}; told '
+      '${told.length} times, ${kinds.length} kinds: ${lines.join(' | ')}';
 }
 
 /// For a test that counts the attempts of a file operation or the time

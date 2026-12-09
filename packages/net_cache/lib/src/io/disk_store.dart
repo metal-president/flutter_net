@@ -195,15 +195,16 @@ final class DiskStore extends CacheStore {
   @visibleForTesting
   static Future<void> Function()? debugBeforeOpeningBody;
 
-  /// Whether renames and deletes are retried on every platform, as they
-  /// are on Windows. For tests.
+  /// Whether a file operation that failed is retried on every platform,
+  /// as it is on Windows (a rename, a delete, a copy or a write of a file
+  /// that the store puts in place). For tests.
   @visibleForTesting
   static bool debugRetryOnAllPlatforms = false;
 
-  /// Whether renames and deletes are retried on no platform, not on
-  /// Windows either, whatever [debugRetryOnAllPlatforms] says. For tests
-  /// that count the attempts of a file operation, or the time between
-  /// them.
+  /// Whether a file operation that failed is retried on no platform, not
+  /// on Windows either, whatever [debugRetryOnAllPlatforms] says. For
+  /// tests that count the attempts of a file operation, or the time
+  /// between them.
   @visibleForTesting
   static bool debugRetryOnNoPlatform = false;
 
