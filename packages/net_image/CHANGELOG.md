@@ -28,8 +28,9 @@
 - Code that calls `NetImage.evict` and does not wait for it before it
   sets another `NetImage.defaultCache`: wait for the `evict` first
   (`await`). While the body of an image that was read is not stored yet
-  (right after any image was read), such an `evict` fails with a
-  `StateError` and removes nothing; in 0.1.0 it removed then.
+  (right after an image came from the network and while it is being
+  stored), such an `evict` fails with a `StateError` and removes
+  nothing; in 0.1.0 it removed then.
 - Fixes of `NetImage.clearAuthorized`: after a sign-out, an image of the
   previous user that was loaded with credentials could be shown to the
   next user for the same URL. In 0.1.0 too. The cases:
@@ -101,10 +102,12 @@
 - `NetImage.clearAll` with a cache that cannot be cleared (its store
   fails) still clears the other caches and removes the images of
   authorized requests from every cache, the one that failed included,
-  and then throws that failure (a second one is logged). Before, it
-  stopped at the first cache that failed: the images of the user who
-  signed out stayed in that cache and in those after it, and were shown
-  to the next user. In 0.1.0 too.
+  and then throws that failure (a second one is logged; when the widgets
+  could not be told first, for example in the case that the dartdoc of
+  `NetImage.clearAuthorized` describes, that failure is thrown and this
+  one is logged). Before, it stopped at the first cache that failed: the
+  images of the user who signed out stayed in that cache and in those
+  after it, and were shown to the next user. In 0.1.0 too.
 - `NetImage.clearAuthorized` and `NetImage.clearAll` can be called where
   no binding of Flutter exists (in a test without one, for example): in
   0.1.0 `clearAll` threw there after it had cleared the caches, and so

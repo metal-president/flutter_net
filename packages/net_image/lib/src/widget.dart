@@ -694,6 +694,10 @@ class NetImage extends StatefulWidget {
   /// authorized requests are removed from every cache, the one that
   /// failed included (see `NetCache.clear`): no image of the user who
   /// signed out is left for the next one. A second failure is logged.
+  /// When the widgets could not be told first (for example, in debug mode,
+  /// the call during a build that [clearAuthorized] describes), that failure
+  /// is thrown instead, and the one of the cache is logged; the images of
+  /// authorized requests are removed from every cache all the same.
   ///
   /// Where no binding of Flutter exists (in a test without one, for
   /// example), the call empties the caches in the same way, and there is

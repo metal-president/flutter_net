@@ -602,6 +602,9 @@ final class DiskStore extends CacheStore {
 
   /// Works in memory from now on: a store of another process took the
   /// directory, or this one cannot record that the directory is its own.
+  /// A write to the index file that is in progress (it holds the index
+  /// lock) still ends, into the file that this store had open; nothing
+  /// new is written after it.
   Future<void> _takenByAnotherStore(Object error, StackTrace stack) async {
     _fallBackToMemory(error, stack);
     await _journalLock.run(() async {
@@ -3277,7 +3280,10 @@ final class DiskStore extends CacheStore {
   /// that failed, at longer and longer intervals: see [_flushDelayNow];
   /// after the attempt that followed the longest interval, the next
   /// change of the store starts the next one), and those of [flush] and
-  /// [close].
+  /// [close] that start once this is set. One that was already waiting
+  /// for the index lock when a write failed returns without trying (it
+  /// checked this before it waited); the flush that the store starts when
+  /// this is set tries after [flushDelay].
   bool _indexStale = false;
 
   /// How many times the index file was marked (see [_markIndexStale]):
@@ -3385,7 +3391,8 @@ final class DiskStore extends CacheStore {
   /// Flushes, and when the directory turned out to be gone (see
   /// [_ownsDirectory]), restores it first and flushes again: the records
   /// are written, as [flush] and [close] promise, unless the store falls
-  /// back to memory.
+  /// back to memory, or a write of the index that this flush waited for
+  /// failed (see [_indexStale]).
   Future<void> _flushRestoring() async {
     await _flushPending();
     if (!_directoriesGone || _fallback != null) return;

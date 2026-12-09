@@ -42,15 +42,16 @@ tests:
   in the same turn, `removeWhere` now fails with a `StateError` and
   removes nothing, and `peek`, `contains`, `entries`, `count`,
   `totalBytes` and `trim` fail with a `StateError`. In 0.1.0 these calls
-  returned, and `removeWhere` was not certain to remove either: of the
-  300 entries of a `DiskStore` it removed none, and returned 0. A
-  `remove` that `close` follows that way fails with a `StateError` and
-  removes nothing while the body of a response that was read is not
-  stored yet (right after any response was read; in 0.1.0 it removed
-  then). At other times it is not certain to remove every response of
-  its URL, in this version as in 0.1.0: when the URL had several
-  (variants, or entries under other keys), some stayed, also when the
-  call returned the number of all.
+  returned, and `removeWhere` was not certain to remove either: on a
+  `DiskStore`, how much it removed, and the number it returned, depended
+  on timing. A `remove` that `close` follows that way fails with a
+  `StateError` and removes nothing while the body of a response that was
+  read is not stored yet (right after a response came from the network
+  and while it is being stored; in 0.1.0 it removed then). At other
+  times it is not certain to remove every response of its URL, in this
+  version as in 0.1.0: when the URL had several (variants, or entries
+  under other keys), some stayed, also when the call returned the number
+  of all.
 - Code that signs the user out with `clearAuthorized`: nothing to change
   in the call. Check the order around it: the credentials cleared or
   replaced before the call, the requests of the next user started when

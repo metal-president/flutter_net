@@ -441,7 +441,10 @@ of the default caches (whose widgets load again at once, unless they
 have a `headersBuilder`: those load again after the frame as well). When
 a cache cannot be cleared, it throws that failure once the other caches
 are done; the images of authorized requests are removed from every cache
-all the same.
+all the same. When the widgets could not be told first (for example, in
+debug mode, a call during a build that the dartdoc of
+`NetImage.clearAuthorized` describes), that failure is thrown instead,
+and the one of the cache is logged.
 `NetImage.evict`, `refresh` and `put` are for one image that changed, and
 are no sign-out by themselves: they load the widgets showing it again at
 once, with the headers they have.

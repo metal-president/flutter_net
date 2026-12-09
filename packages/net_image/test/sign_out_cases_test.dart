@@ -596,8 +596,13 @@ void main() {
     // A build outside a frame, as the first build of an app is: the
     // widget of the image cannot be told (a state changed during a build).
     tester.binding.buildOwner!.buildScope(tester.binding.rootElement!);
-    await load(tester);
-    expect(errors, [isA<FlutterError>()]);
+    for (var i = 0; errors.isEmpty && i < 200; i++) {
+      await tester.pump(Duration.zero);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+    expect(errors, [
+      isA<FlutterError>(),
+    ], reason: 'what the call reported within 200 turns: $errors');
     expect(await stored(), 504);
     // No sign-out is left in progress, and the next one works.
     expect(NetImageRegistry.signingOut, isFalse);

@@ -3050,10 +3050,11 @@ class NetCache {
   /// it first, or call this again then.
   Future<int> remove(Object target) async {
     _checkOpen();
-    // Only when a body waits to be stored: an await here returns to the
-    // event loop even with nothing to wait for, and a close called right
-    // after this method would then come before the check below (the call
-    // would fail as closed, and remove nothing).
+    // Only when a body waits to be stored: with nothing to wait for, an
+    // await here still gives the turn back to the caller and runs the rest
+    // of this method in a microtask, so the synchronous part of a close()
+    // called right after this method would come before the check below
+    // (the call would fail as closed, and remove nothing).
     if (_commitsWait) {
       // All of them: a URL removes the entries stored under other keys too.
       await _afterCommits('remove');
