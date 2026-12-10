@@ -2,11 +2,22 @@ name: net_http
 description: >-
   The native HTTP client of each platform (NSURLSession on iOS and macOS,
   Cronet on Android) with its own HTTP cache turned off, in one line.
-version: 0.1.0
+version: 0.1.1
 homepage: https://github.com/metal-president/flutter_net
 repository: https://github.com/metal-president/flutter_net/tree/main/packages/net_http
 issue_tracker: https://github.com/metal-president/flutter_net/issues
 topics: [http, network, cronet, nsurlsession]
+
+# pub.dev cannot tell the supported platforms from the imports of
+# cronet_http (Android) and cupertino_http (iOS and macOS), so the
+# platforms are declared here.
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
 
 environment:
   sdk: ^3.14.0
