@@ -216,6 +216,8 @@ CI (`.github/workflows/ci.yaml`) runs these jobs on the stable Flutter in
   decoding does not finish in browser widget tests.
 - `build-android`, `build-web` and `build-apple` (iOS simulator and macOS):
   the `net_http` and `net_image` examples.
+- `build-desktop` (Linux and Windows): the `net_http` example, with the
+  platform folders that `flutter create` adds during the job.
 
 `analyze-test` always runs. The other jobs wait for the `changes` job
 (`.github/workflows/changes.yaml`), which tells whether a pull request
