@@ -13,10 +13,13 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
 import 'src/keys.dart';
+import 'src/slices.dart' as slices;
 
 export 'src/fake_clock.dart' show FakeClock;
 export 'src/insecure_test_cipher.dart' show InsecureTestCipher;
@@ -28,6 +31,32 @@ export 'src/store_conformance.dart'
         StoreConformanceSkip,
         checkStoreConformance;
 
+/// Makes every cache of this isolate do its work without timers, for
+/// tests with a fake clock (widget tests, `package:fake_async`).
+///
+/// A cache does long work in slices, and returns to the event loop
+/// between them on timers of zero duration, so that an app goes on
+/// drawing: when it stores 512 KB or more of a body that came at once,
+/// removes or evicts many entries, lists them. A fake clock runs no timer
+/// until the test elapses time, so that work would wait, and a timer left
+/// at the end fails a widget test. After this call the same work is done
+/// in the same order with no timer (the microtasks still run between the
+/// slices), and the same is stored and reported.
+///
+/// Call it in `setUp`, and [runCacheWorkWithTimers] in `tearDown`:
+///
+/// ```dart
+/// setUp(runCacheWorkWithoutTimers);
+/// tearDown(runCacheWorkWithTimers);
+/// ```
+///
+/// For tests only: an app that called it would hold up its frames.
+void runCacheWorkWithoutTimers() => slices.debugWorkWithoutTimers = true;
+
+/// Undoes [runCacheWorkWithoutTimers]: the caches do their work in slices
+/// on timers again, as in an app.
+void runCacheWorkWithTimers() => slices.debugWorkWithoutTimers = false;
+
 /// Answers a request of a [FakeNetwork].
 typedef FakeHandler = FutureOr<FakeResponse> Function(http.BaseRequest request);
 
@@ -35,7 +64,12 @@ typedef FakeHandler = FutureOr<FakeResponse> Function(http.BaseRequest request);
 class FakeResponse {
   /// Creates a response. [body] is a [String] (encoded as UTF-8), a
   /// `List<int>`, or a `Stream<List<int>>` for a body that arrives in
-  /// parts.
+  /// parts of your choice. A string or a list arrives as from a network,
+  /// in parts of 64 KB at most; a list is copied for each response, so
+  /// that a test can change it or use it again afterwards. The lists of a
+  /// stream are passed on as they are: do not change them once they are
+  /// sent (a cache may still be writing them when the response ends), as
+  /// an `http.Client` must not.
   FakeResponse(
     this.statusCode, {
     Object? body,
@@ -166,8 +200,10 @@ class FakeNetwork extends http.BaseClient {
       response = await completer.future;
     }
     final Stream<List<int>> source = switch (response.body) {
-      final String text => Stream.value(utf8.encode(text)),
-      final List<int> bytes => Stream.value(bytes),
+      final String text => _inParts(utf8.encode(text)),
+      // A copy for this response: a test may use its list again, or change
+      // it, once the response ended, while the cache still writes the body.
+      final List<int> bytes => _inParts(Uint8List.fromList(bytes)),
       final Stream<List<int>> stream => stream,
       final other => throw ArgumentError.value(other, 'body'),
     };
@@ -193,6 +229,19 @@ class FakeNetwork extends http.BaseClient {
 
   @override
   void close() => _closed = true;
+}
+
+/// [data], which is the response's own, in parts of 64 KB at most, as a
+/// body comes from a network. A cache stores such a body as it arrives;
+/// one of 512 KB or more in a single part is stored in slices on timers,
+/// which a test with a fake clock would have to run (see the README).
+Stream<List<int>> _inParts(Uint8List data) {
+  const size = 64 * 1024;
+  if (data.length <= size) return Stream.value(data);
+  return Stream.fromIterable([
+    for (var start = 0; start < data.length; start += size)
+      Uint8List.sublistView(data, start, min(start + size, data.length)),
+  ]);
 }
 
 Stream<List<int>> _abortable(

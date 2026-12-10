@@ -256,6 +256,11 @@ final class _FrontWriter implements StagedCacheWriter {
 
   final MemoryFrontStore _front;
   final CacheWriter _inner;
+
+  /// The body, while it is small enough for the memory layer: a copy of
+  /// its chunks, as [CacheWriter.add] asks of a store that keeps them. The
+  /// chunks may be lists that an app goes on using (those given to
+  /// `NetCache.put` and `putStream`).
   BytesBuilder? _small;
   int _size = 0;
 
@@ -284,6 +289,10 @@ final class _FrontWriter implements StagedCacheWriter {
 
   @override
   Future<void> finishWriting() => staged.finishWriting(_inner);
+
+  @override
+  Future<void> prepareCommit(CacheEntry entry) =>
+      staged.prepareCommit(_inner, entry);
 
   @override
   Future<void> abort() => _inner.abort();

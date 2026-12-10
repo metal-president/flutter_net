@@ -1,3 +1,419 @@
+## 0.2.0
+
+This version fixes cases in which a response of a user who had signed out
+(`clearAuthorized`, `clear`) was found again at the next start of the app:
+see Fixes. They are in 0.1.0 too: move from 0.1.0 to this version.
+
+### Moving from 0.1.x
+
+No API was removed or changed. New, for tests: `runCacheWorkWithoutTimers`
+and `runCacheWorkWithTimers` (`package:net_cache/testing.dart`),
+`DiskStore.debugTakenByAnotherStore` and
+`DiskStore.debugRetryOnNoPlatform`. What to look at in an app and its
+tests:
+
+- Code that reads `cache.store`, `cache.updates` or the log right after a
+  response: call `await cache.flush()` first. A response now ends before
+  its body is stored.
+- Widget tests, and tests with `package:fake_async`, whose own fake client
+  sends a body of 512 KB or more in one chunk (a `MockClient` of
+  `package:http`, for example): call `runCacheWorkWithoutTimers` in
+  `setUp` and `runCacheWorkWithTimers` in `tearDown`, or add one
+  `await tester.pump(Duration.zero);` (`async.elapse(Duration.zero);`
+  with `fake_async`) once the response is read (see Testing in the
+  README). Tests with `FakeNetwork` need neither, unless
+  they give it a body as a stream with such a chunk.
+- Tests that expect `FakeNetwork` to send a body in one chunk: it sends
+  parts of 64 KB at most.
+- Code that changes the bytes of a chunk of a response stream in place, a
+  custom store or `StoreCipher` that changes the bytes it is given, an
+  `http.Client` that reuses the lists it yields: copy the bytes first.
+- Code that keeps values of `CacheEntry.digest` from 0.1.x to compare
+  with: the values change. The entries that 0.1.x stored are still read.
+- Code that cancels a request (`abortTrigger`, or an
+  `http.AbortableRequest`) and handles the error: a request cancelled
+  while it waits for a body that is being stored now fails from `send`,
+  with `NetCacheCancelledException`. Before, `send` returned the
+  response, and its stream failed.
+- Code that counts on the time that `close` takes: it now waits for the
+  bodies that arrived whole to be stored, 5 seconds at most.
+- Code that calls `close` right after a method of the cache that it did
+  not wait for: wait for that call first (`await`). Followed by `close`
+  in the same turn, `removeWhere` now fails with a `StateError` and
+  removes nothing, and `peek`, `contains`, `entries`, `count`,
+  `totalBytes` and `trim` fail with a `StateError`. In 0.1.0 these calls
+  returned, and `removeWhere` was not certain to remove either: on a
+  `DiskStore`, how much it removed, and the number it returned, depended
+  on timing. A `remove` that `close` follows that way fails with a
+  `StateError` and removes nothing while the body of a response that was
+  read is not stored yet (right after a response came from the network
+  and while it is being stored; in 0.1.0 it removed then). At other
+  times it is not certain to remove every response of its URL, in this
+  version as in 0.1.0: when the URL had several (variants, or entries
+  under other keys), some stayed, also when the call returned the number
+  of all.
+- Code that signs the user out with `clearAuthorized`: nothing to change
+  in the call. Check the order around it: the credentials cleared or
+  replaced before the call, the requests of the next user started when
+  it has returned (see Signing out in the README). The call now also
+  stops the downloads of that user from being written and has the store
+  write before it returns, so it takes the time of a `flush` more.
+- Code that calls `clear` with a `DiskStore`: the call now throws when
+  the store cannot read its owner file (it cannot tell whose the
+  directory is), after it removed the responses of authorized requests
+  (see Fixes).
+- Code that gives a player a URL of `NetCacheProxy.urlFor` made with
+  `headers`, and goes on using it after `clearAuthorized` or `clear`: make
+  the URL anew after the call. The one made before is refused with 403
+  (see Fixes).
+- Code or tests that expect an error for `onError` when the cache
+  directory was deleted while the app runs: a `DiskStore` that finds its
+  directory deleted when it writes its index now makes it again and
+  writes the index, with no error. Before, that write failed first.
+
+### Behaviour changes
+
+These change mostly what an app or its tests see right after a response.
+
+- A response ends as soon as its whole body arrived, and is stored right
+  after. The next requests for the same response, the methods of the
+  cache that read or change single entries (`peek`, `contains`,
+  `entries`, `count`, `totalBytes`, `remove`, `removeWhere`, `put`,
+  `putStream`, `trim`, `flush`), `prefetch`, `prefetchWithInfo` and
+  `close` wait for it (for a time of the order of `responseTimeout` +
+  `idleTimeout` at most, after which they go on without it; a request
+  for the same response, about twice that with a store that never ends
+  storing it; `close` 5 seconds). When the cache closes while they wait:
+  a request for the same response fails with `NetCacheCancelledException`
+  at once, like the requests in progress (`prefetch` returns false);
+  `peek`, `contains`, `entries`, `count`, `totalBytes`, `remove`,
+  `removeWhere`, `put`, `putStream` and `trim` fail as closed (a
+  `StateError`), and `flush` returns, once the body is stored or dropped;
+  a `prefetch` or `prefetchWithInfo` that waits for the body it read
+  itself returns as usual, also when that body is dropped. A request
+  that is cancelled while it waits fails with `NetCacheCancelledException`
+  from `send`, like one cancelled before its response starts (before, the
+  response was stored by then: `send` returned it, and its stream failed).
+  `clear` and `clearAuthorized` do not wait: a response that ended before
+  them and is not stored yet is not stored (for `clearAuthorized`, one of
+  an authorized request, as for the requests in progress). Code that
+  reads `cache.store` directly right after a response, or another cache
+  over the same store (another tab, isolate or process), sees it once it
+  is stored: the cache that fetched it calls `flush` first.
+- A method that went on without a response, after the time above, says so
+  in the log (info; a warning for `flush` and `close`), and that response
+  may then not be stored (the next request fetches it again): `remove`,
+  `removeWhere`, `put` and `putStream`, and a response that invalidates
+  stored ones (a 404 or 410, a successful unsafe request, a HEAD), keep
+  the responses that were read before them and are not stored yet from
+  being stored, so that nothing they removed comes back and nothing
+  replaces what was put. `remove`, `put`, `putStream` and a response that
+  invalidates stored ones do so as well for a response for the same URL
+  that was read while they waited, also when their wait ended in time. A
+  response that gave up waiting for an older
+  response for the same URL to be stored is not stored itself, so that
+  the older one never replaces it. One write has no limit: when such a
+  response is being written to the store at that moment, a method that
+  removes waits for it to end. As
+  in 0.1.0, a store whose commit never ends still holds everything that
+  takes the cache's write lock after it (`clear`, `clearAuthorized`,
+  `put`, `trim`, the commits of other responses and the end of `close`).
+- The `stored`, `updated`, `notModified` and `evicted` changes of
+  `updates` that storing a response causes, its log record, and the
+  `onError` report when storing it fails, come after the response ended:
+  a test that subscribes right after a request can receive the change of
+  that request (call `flush` before subscribing or checking).
+- `close` waits up to 5 seconds for the bodies that arrived whole and
+  stores them; before, it dropped them. Those not stored by then are
+  dropped. Within the same 5 seconds it waits for the store to discard
+  what the downloads that it cancelled wrote, and what a `clearAuthorized`
+  or `clear` in progress was discarding: with a store that does not end a
+  discard, `close` returns after those 5 seconds, with a warning in the
+  log. A `clearAuthorized` or `clear` in progress removes what is stored
+  before the store closes; when it has not come to that within the 5
+  seconds (one called under the fake clock of a test that no longer runs,
+  for example), `close` returns with a warning, and responses of
+  authorized requests may still be stored: call `clearAuthorized` again
+  when the cache is opened next.
+- `clearAuthorized` and `clear` stop the write of a body of an authorized
+  request that is being downloaded, or that was read and is not stored
+  yet, at the call: what was written of it (a temporary file of a
+  `DiskStore`) is deleted before the call returns (with a store that does
+  not end that within `responseTimeout` + `idleTimeout`: when it ends, or
+  when the store is opened next; when the cache is closed meanwhile:
+  before `close` returns, which waits 5 seconds at most). The readers
+  still get the rest of the
+  body, except a reader that had fallen behind the others and would have
+  read the rest from the store, which fails. A file that a reader is
+  still reading stays until the reader has read it, or let go of it (with
+  a response whose body is never read and that the app still holds: until
+  the store is opened next; closing the cache does not delete that file):
+  the body of a stored response, as in 0.1.0, and
+  the part of an earlier download that such a request continues. Before,
+  the body was written to the end and then dropped. A
+  response of such a request that starts to arrive after the call is not
+  written at all: its `CacheInfo.isStored` is false, with
+  `NotStoredReason.authorized`.
+- The chunks of a response stream reach the reader before the store
+  writes them: do not change them in place (nor in a custom store or
+  `StoreCipher`, which get views of the same bytes), and an `http.Client`
+  must not reuse the lists it yields. The bytes that `get`,
+  `getBytes` and `post` return are the caller's own (a body of one chunk
+  is copied; before, a change of the bytes of a response served from
+  memory changed the stored body).
+- `CacheEntry.digest` is a fast 64-bit hash instead of the first 64 bits
+  of a SHA-256 (see below), so its values change.
+- When 512 KB or more of a body wait to be written at once (a large body
+  sent in one chunk, as a fake client such as `MockClient` of
+  `package:http` does; a network sends parts of 64 KB at most as a rule),
+  they are written and digested in slices on timers of zero duration,
+  which a test with a fake clock has to run or turn off: see "Moving from
+  0.1.x" above, and Testing in the README.
+- `FakeNetwork` (`package:net_cache/testing.dart`) sends a body given as
+  a string or a list in parts of 64 KB at most, as a network does, instead
+  of one chunk: such a body needs no timer, and progress is reported for
+  each part. A body given as a stream arrives as it is.
+
+### Fixes
+
+- An entry of a `DiskStore` that was stored again and then removed, when
+  the app ended before the index was written (within `flushDelay`, 1
+  second by default), was found again at the next start as it was before
+  it was stored again; this could be the response of a user who had signed
+  out with `clearAuthorized`. In 0.1.0 too. The files of the version
+  before are now deleted with the entry, and `clearAuthorized` has the
+  store write its index (`CacheStore.flush`) before it returns: an app
+  that ends right after it finds nothing of those responses at its next
+  start, with the limits listed under Signing out in the README. A
+  failure of that write goes to `onError` (to the `onError` of the store
+  when a flush that the store had started by itself met it first), and
+  the files of the removed responses are deleted all the same (a full
+  disk). `remove` and
+  `removeWhere` delete the files in the background as before: call `flush`
+  to wait for them.
+- A `clear` that the store fails (a `DiskStore` that cannot tell whose its
+  directory is or cannot write its index, a store of your own that
+  throws) still removes the responses of authorized requests, as
+  `clearAuthorized` does, and `updates` gets the change of a
+  `clearAuthorized`; then it throws what the store threw (`onError` does
+  not get it as well; a failure of that removal is logged). A `close`
+  that is called meanwhile closes the store after that removal. Before, the
+  responses of the user who signed out stayed, and answered the next
+  user's requests: a `DiskStore` whose owner file cannot be read fails
+  its clear since this version, and a clear of a store of your own could
+  fail in 0.1.0 too.
+- After a clear that emptied a `DiskStore` in memory and could not write
+  its empty index (and could not delete the files either: a directory
+  that refuses writes for a while), the index file from before the clear
+  stayed as it was, also once the directory could be written again: at
+  the next start, every response from before the clear was back, and
+  what was stored since the clear was not found. In 0.1.0 too. Now each
+  flush first writes the index anew from what the store has in memory
+  (what was stored since the clear), and only then adds to it; nothing
+  is added to the file from before the clear. While that fails, the log
+  and the `onError` of the store tell it once, and each `flush` of the
+  cache that you call reports it to the `onError` of the cache. If the
+  app ends before the directory can be written again, the next start
+  still finds those responses: call `clear` again.
+- A clear of a `DiskStore` that cannot delete some of its files (in use,
+  or refused) still returns, and the log and the `onError` of the store
+  now get one report with their number. Before, nothing told of it. The
+  files of entries are not read any more, now or at the next start, and
+  are deleted when the store is opened next. The
+  part of an interrupted download that could not be deleted (by `clear`,
+  or by `clearAuthorized`) is not used any more while the app runs, and
+  the store tries again at each `flush` that you call, at a
+  `clearAuthorized` and when it closes (not at the flushes that it
+  starts by itself); if the app
+  ends while it is still there, the next start finds it, and a request
+  for its URL may continue the download from it when the server answers
+  that it still has the same version (as in 0.1.0). A clear that fails
+  as well (the index cannot be written either) tells the number of
+  those files in the log of the store only.
+- A write to the index file of a `DiskStore` that failed (a full disk,
+  for example) lost the records of that write, also once the store wrote
+  to its index again: a response that `clearAuthorized` had removed, and
+  whose files could not be deleted either, was found again at the next
+  start. And when a part of the records had been written, nothing that
+  the store added to the file later in that run could be read at the
+  next start: a removal among it left its response to be found again,
+  if its files had not been deleted. In 0.1.0 too. Now nothing is added
+  to the index file after a write to it failed: the next flush (one
+  that the store starts by itself, `flush`, `clearAuthorized`, `close`)
+  writes the index anew from the entries in memory, in the steps of a
+  compaction, and only then adds to it. Not to return a response that
+  was removed comes before keeping what is stored: until the index can
+  be written anew (which needs room for a new index file), what is
+  stored is known in memory only, and is downloaded again if the app
+  ends before. While that fails, the log and the `onError` of the store
+  tell it once, as after a clear that failed, and the store tries again
+  by itself: first after `flushDelay`, then at intervals that double, of
+  1 second at least and 60 seconds at most, and after that when it
+  changes next (an attempt writes the whole index). `flush`,
+  `clearAuthorized` and `close` try at once; an attempt of theirs that
+  fails widens the interval too, and the store goes on from there. A
+  program does not end while such an attempt waits (about two minutes in
+  all): command-line tools and tests call `close()` before they end. The
+  same now happens when the index file cannot be opened again to add to
+  it, after a compaction, after a clear or after the directories of the
+  store were made again: before, the store told it once and then wrote
+  nothing to its index for the rest of the run, also when `flush` was
+  called. An app that ends right after a `clearAuthorized` that could
+  neither delete the files nor write the index, before the store has
+  flushed again, still finds those responses at its next start.
+- A flush of a `DiskStore` that cannot tell whose the directory is (its
+  owner file cannot be read for a while: a volume that refuses
+  everything) writes nothing, and what waited to be written, the
+  removals of a `clearAuthorized` among it, then waited for the next
+  change of the store: an app that ended without one found the
+  responses of the user who had signed out at its next start, when their
+  files could not be deleted either. (0.1.0 did not check the owner, and
+  lost the records of such a write.) Now the store flushes again by
+  itself while something waits to be written, at the same intervals as
+  above; each such flush that fails is told (a warning in the log and a
+  call to the `onError` of the store).
+- What was removed from a `DiskStore` while its `close` was writing (a
+  `remove` still in progress, for example) was not written: a response
+  removed then, whose files could not be deleted either, was found again
+  at the next start. In 0.1.0 too. `close` now writes once more when
+  something waits after its write. What reaches the store once its last
+  write began (during the second write, or after the last one, while the
+  store waits for the files to be deleted) may still not be written:
+  wait for your calls in progress before you close the cache.
+- A `clear` of a `DiskStore` that an `update` of the indexed fields of an
+  entry reached at one moment (while the clear closed its index file)
+  wrote that update to its empty index: the next start listed an entry
+  that the clear had removed, and returned its response when the files
+  could not be deleted either. Only a store that is used without a
+  cache met this: a `NetCache` calls the two under one lock.
+- A 404 or 410 that the cache remembers (`errorCacheDuration`) was still
+  answered after a later request for the URL (a reload, for example) got
+  another response. In 0.1.0 too. A response other than a 404, a 410 or a
+  5xx to a GET that may write to the cache, and a 200 to a HEAD, now
+  forget the 404 or 410 that is remembered when they arrive.
+- `close` returned before the store had discarded what the downloads
+  that it cancelled had written: the temporary files of a `DiskStore` were
+  still there for a moment. With a store that never ended such a discard
+  (a custom store), it did not return at all when the part of the download
+  would have been kept. In 0.1.0 too. `close` now waits for every write
+  to end (stored, kept or discarded) before it closes the store, within
+  its 5 seconds, and does not hold the cache's write lock for a discard
+  meanwhile. A discard that started under that lock before the close (of
+  a response that was kept from being stored or whose commit failed, or of
+  a `put` that waited for the lock) still holds it: a store that never
+  ends it keeps the cache from closing.
+- `close` did not cancel a reader that had joined the download of another
+  request, once the garbage collector had run: the download went on in
+  the closed cache, `close` took its 5 seconds, and a temporary file of
+  a `DiskStore` stayed. In 0.1.0 too.
+- A response that arrived in the moment the cache closed, or its one
+  reader left, was never ended: `close` took its 5 seconds, and what was
+  written of the body stayed until the store was opened next. In 0.1.0
+  too.
+- A download that continued an interrupted one, and whose kept part could
+  no longer be read at that moment (its file had been deleted by
+  something else, for example), failed and kept its connection. After
+  `maxConnectionsPerHost` such failures for a host (6 by default), the
+  requests to that host got no answer any more, and after
+  `maxConnections` in all (12), no request did, until the cache was
+  closed. In 0.1.0 too.
+- A `NetCacheProxy` went on sending the `headers` given to `urlFor` after
+  the user signed out: a player that still used such a URL fetched with
+  the credentials of the user who had signed out, and the response was
+  stored again, and returned for that URL to the next user. In 0.1.0 too.
+  `clearAuthorized` and `clear` (of a shared cache, `clear` alone:
+  `clearAuthorized` does nothing there) now make those URLs unusable:
+  from the call on, the proxy answers the requests that come for them
+  with 403 and sends nothing for them. It closes the connections of the
+  requests that it had accepted before the call, once the call has
+  removed the responses from the store; a download that another request
+  of the app shares goes on for that request. Until they are ended, the
+  requests of the proxy can still reach the server with those headers
+  (such as one that waited to be sent, a retry or a revalidation), and a
+  request to the server for one of them can also start afterwards (such
+  as a revalidation in the background). Make the URLs anew for the next
+  user, and use them when the call has returned; a URL made without
+  `headers` goes on working.
+- A `DiskStore` that was closed while it compacted its index did not write
+  what was stored or removed during the compaction: at the next start,
+  the entries stored meanwhile were missing and those removed were back.
+  In 0.1.0 too.
+
+### Changes
+
+- A response no longer waits for its body to be stored: with many
+  requests at once, each one no longer waits for the bodies stored before
+  it. A `DiskStore` moves the files of a new entry in place before the
+  cache's write lock, which then only records them.
+- A downloaded chunk reaches the readers (and a player behind the proxy)
+  before it is written to the store and digested; large chunks are written
+  and digested in slices, so that a first chunk of several MB no longer
+  delays the first bytes nor holds up the event loop. A download pauses
+  while more than 16 MB wait to be written.
+- The digest of a stored body (`CacheEntry.digest`) is a fast 64-bit hash
+  instead of the first 64 bits of a SHA-256, which took most of the time of
+  a first fetch of a large body (on the VM and on the web, with the same
+  values). An entry stored by 0.1.0 and stored again with the same content
+  is reported once as `updated` instead of `notModified`.
+- A `DiskStore` that works in memory because a store of another process
+  took its directory, after the directory was deleted while it ran,
+  deletes the files of its own entries and of its writes in progress
+  there (those of authorized responses included), no file that the other
+  store wrote, and no longer writes to the index. Before, they stayed until a
+  store opened the directory again. A file that cannot be deleted is
+  logged (a warning, once for each file; debug when it was gone already,
+  and for the files that a clear reports together: see Fixes). The
+  metadata file of a partial body
+  still stays until then (its name is fixed; it holds the URL with its
+  query, the response headers and whether the request was authorized);
+  the body of the partial body is deleted.
+- A cache over a `MemoryStore` that was made outside the fake clock of a
+  widget test (in `setUp`, or once for several tests) works there with
+  the pumps of the test alone, for its requests. Before, its first
+  request did not end without real time (`tester.runAsync`). (The methods
+  that go through the entries, such as `clearAuthorized`, can wait for a
+  timer of zero duration there, as in 0.1.0: see Testing in the README.)
+- A body whose last reader leaves once every byte of its `Content-Length`
+  arrived, before the stream ends, is stored whole. Before, it was kept as
+  a partial body or dropped, and the next request used the network.
+- A partial body whose files went with the cache directory (deleted while
+  the app runs) is downloaded again. Before, the request that continued it
+  failed once with a `PathNotFoundException`.
+- A `DiskStore` that closes while a commit is prepared, or a partial body
+  is kept, waits for it and leaves no file of that entry. (The temporary
+  file of a writer that did not end goes when the writer ends, or when a
+  store opens the directory.)
+- A request that comes once a download failed (its reader got the error,
+  or left) continues it: it waits for the part received to be kept.
+  Before, it downloaded everything again and left that part beside the
+  entry. That still happens, as in 0.1.0, to a request that came while the
+  body was still arriving, or in the very moment it failed. A `clear`
+  right after a download failed no longer leaves that part in the store.
+- A `DiskStore` whose directory was deleted and then made again by a
+  store of another process checks before it writes its index (each
+  flush, within `flushDelay` after a change) or clears: it restores the
+  directory first, and works in memory if the other store holds it,
+  instead of emptying that store's directory or replacing its index
+  (unless the other store takes the directory between the check and the
+  end of that work, or while this store opens). When the store cannot
+  tell (its owner file cannot be read, for a reason other than being
+  gone), the flush or clear fails: the store writes to no index and does
+  not leave the directory, a clear deletes nothing, and a flush deletes
+  only files of its own, by their names (those of the versions of
+  entries that it replaced, so that a response removed by a sign-out is
+  not found at the next start). The removal of an entry deletes that
+  entry's own files by their names then too, as always (so a
+  `NetCache.clear` that fails this way still removes the responses of
+  authorized requests: see Fixes). The store checks
+  again at the next flush or clear; the next change of the store starts
+  a flush. It also works in memory
+  when it locks its directory again and cannot write its owner file there
+  (a full disk), and when a clear cannot lock the directory again: the
+  clear then deletes the store's own files and fails. `close` restores
+  nothing: a directory that was deleted stays deleted. A flush that finds
+  the directory deleted makes it again and writes the index, with no
+  error for `onError`; before, the write failed first.
+
 ## 0.1.0
 
 - First release: an HTTP cache for `package:http` clients that follows

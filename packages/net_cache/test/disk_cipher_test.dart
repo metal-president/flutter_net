@@ -222,6 +222,7 @@ void main() {
     final h = harness(s);
     h.respond(200, body: body, headers: cacheable);
     await h.get();
+    await h.cache.flush();
     final size = await (await onlyFile('data')).length();
     expect(size, greaterThan(body.length));
     expect(await s.totalBytes(), size);
@@ -262,6 +263,7 @@ void main() {
         final h = harness(s);
         h.respond(200, body: body, headers: cacheable);
         await h.get();
+        await h.cache.flush();
         await flip(await onlyFile('data'), 2000);
         if (whole) {
           // A miss: fetched again.
@@ -295,6 +297,7 @@ void main() {
     h.respond(200, body: 'B' * 3000, headers: cacheable, path: other);
     await h.get();
     await h.get(path: other);
+    await h.cache.flush();
     for (final name in ['data', 'headers']) {
       final pair = await files(name);
       expect(pair, hasLength(2));
@@ -321,6 +324,7 @@ void main() {
     h.respond(200, body: 'B' * 3000, headers: cacheable, path: other);
     await h.get();
     await h.get(path: other);
+    await h.cache.flush();
     final pair = await files('data');
     final first = await pair[0].readAsBytes();
     final second = await pair[1].readAsBytes();
@@ -374,6 +378,7 @@ void main() {
     final h = harness(store(logs: logs));
     h.respond(200, body: body, headers: cacheable);
     await h.get();
+    await h.cache.flush();
     await flip(await onlyFile('headers'), 20);
     final r = await h.get();
     expect(r.cacheInfo.source, CacheSource.network);

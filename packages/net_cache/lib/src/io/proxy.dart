@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../byte_range.dart';
+import '../cache_info.dart';
 import '../errors.dart';
 import '../net_cache.dart';
 import '../responses.dart';
@@ -35,6 +36,22 @@ import '../responses.dart';
 /// from origins registered with [urlFor] (or found in an HLS playlist), so
 /// it cannot be used to reach other hosts. Headers given to [urlFor] (such
 /// as an access token) stay in the proxy and are not part of the URL.
+///
+/// Signing out: when the user signs out (`clearAuthorized` or `clear` of
+/// [cache]; of a shared cache, `clear` alone: `clearAuthorized` does
+/// nothing there), the URLs that [urlFor] made with headers stop working:
+/// from the call on, the proxy answers the requests that come for them
+/// with 403 and sends nothing for them. It closes the connections of the
+/// requests that it had accepted before the call, once the call has
+/// removed the responses from the store; a download that another request
+/// of the app shares goes on for that request. Until they are ended, the
+/// requests of the proxy can still reach the server with those headers
+/// (such as one that waited to be sent, a retry or a revalidation), and a
+/// request to the server for one of them can also start afterwards (such
+/// as a revalidation in the background); see `NetCache.clearAuthorized`
+/// for what becomes of the responses of requests in progress. Make the
+/// URLs anew, with the headers of the next user, and use them when the
+/// call has returned. A URL made without headers goes on working.
 ///
 /// A proxy URL has the form
 /// `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, where
@@ -97,6 +114,7 @@ final class NetCacheProxy {
       onRestart: onRestart,
       onError: onError,
     );
+    proxy._changes = cache.updates.listen(proxy._forgetSignedOut);
     await proxy._listen(0);
     return proxy;
   }
@@ -141,6 +159,48 @@ final class NetCacheProxy {
 
   /// The requests in progress.
   final _exchanges = <_Exchange>{};
+
+  /// The changes of [cache], for the sign-outs (see [_forgetSignedOut]).
+  StreamSubscription<CacheChange>? _changes;
+
+  /// Whether the user signed out since [origin] was given its headers: the
+  /// headers are then those of a user who is gone, and are sent no more.
+  ///
+  /// Asked of the cache each time, and not learnt from its `cleared`
+  /// change: that change comes when the sign-out has removed what was
+  /// stored, and a request sent with those headers while the sign-out is
+  /// at work would be one of the next user for the cache (stored, and its
+  /// partial body kept). The number changes in the call of the sign-out
+  /// itself, and a request takes its own in `NetCache.send` before it
+  /// waits for anything: so a request that the proxy passed to the cache
+  /// before the sign-out is one from before it for the cache (which
+  /// stores nothing of an authorized one, and may still retry or
+  /// revalidate it), and none is passed to the cache after it.
+  bool _signedOut(_Origin origin) =>
+      origin.signOuts != null && origin.signOuts != cache.signOutCount;
+
+  /// At the `cleared` change of [cache] (`clearAuthorized`, `clear`):
+  /// forgets the origins with headers of a user who signed out, so that
+  /// they no longer count, and ends their requests in progress.
+  void _forgetSignedOut(CacheChange change) {
+    // A shortcut, and no guard: only a sign-out makes an origin one of a
+    // user who signed out, and a sign-out that removed what was stored
+    // ends with this change. Without this line the origins would be
+    // looked at at every change, with the same result, except after a
+    // sign-out that did not come to this change (a `clear` of a shared
+    // cache that its store failed): there the next change of any kind
+    // would do what this one does.
+    if (change.type != CacheChangeType.cleared) return;
+    _origins.removeWhere((_, origin) {
+      if (!_signedOut(origin)) return false;
+      _originIds.remove(origin.signature);
+      return true;
+    });
+    assert(_originIds.length == _origins.length, 'an id names no origin');
+    for (final exchange in _exchanges.toList()) {
+      if (_signedOut(exchange.origin)) exchange.destroy();
+    }
+  }
 
   /// The lengths of bodies, by original URL, from earlier responses.
   final _lengths = <String, int>{};
@@ -188,7 +248,11 @@ final class NetCacheProxy {
     return _proxyUrl(_register(url, headers ?? const {}), url);
   }
 
-  int _register(Uri url, Map<String, String> headers) {
+  /// The id of the origin of [url] with [headers]. [signOuts] is given for
+  /// the URLs of a playlist: the number of the origin that the playlist
+  /// came from, whose headers these are (a playlist that was requested
+  /// before a sign-out and arrives after it makes no usable URL).
+  int _register(Uri url, Map<String, String> headers, {int? signOuts}) {
     final normalized = {
       for (final MapEntry(:key, :value) in headers.entries)
         key.toLowerCase(): value,
@@ -199,8 +263,13 @@ final class NetCacheProxy {
       host: url.host.toLowerCase(),
       port: url.port,
     ).toString();
+    // Without headers, nothing of a user is sent: no number.
+    final since = normalized.isEmpty ? null : signOuts ?? cache.signOutCount;
+    // The number is part of the signature: headers given again after a
+    // sign-out make a new origin, and the URLs made before stay refused.
     final signature = jsonEncode([
       base,
+      since,
       for (final name in names) [name, normalized[name]],
     ]);
     final known = _originIds[signature];
@@ -215,6 +284,7 @@ final class NetCacheProxy {
       url.host.toLowerCase(),
       Map.unmodifiable(normalized),
       signature,
+      since,
     );
     if (_origins.length > _maxOrigins) {
       final oldest = _origins.keys.first;
@@ -311,6 +381,7 @@ final class NetCacheProxy {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    unawaited(_changes?.cancel());
     for (final exchange in _exchanges.toList()) {
       exchange.destroy();
     }
@@ -359,7 +430,7 @@ final class NetCacheProxy {
     } on Object {
       return;
     }
-    final exchange = _Exchange(socket);
+    final exchange = _Exchange(socket, target.$1);
     _exchanges.add(exchange);
     var complete = false;
     try {
@@ -443,6 +514,22 @@ final class NetCacheProxy {
         (parsed != null &&
             parsed.first == 0 &&
             (last == null || (known != null && last >= known - 1)));
+    // Checked here, and nowhere else: this is the one place where the
+    // proxy sends a request (the URLs of a playlist are only registered,
+    // and are requested through here). No wait may come between this
+    // check and the call of `cache.send` below: the user may sign out
+    // during a wait (as while the proxy took the connection over, before
+    // this), and the request would then be sent with the headers of that
+    // user, as a request of the next one.
+    if (_signedOut(origin)) {
+      exchange.writeHead(
+        HttpStatus.forbidden,
+        _reasons[HttpStatus.forbidden]!,
+        const {},
+        length: 0,
+      );
+      return;
+    }
     final outgoing = http.Request(head ? 'HEAD' : 'GET', url)
       ..headers.addAll(origin.headers);
     if (!whole) outgoing.headers[HttpHeaders.rangeHeader] = range;
@@ -603,7 +690,10 @@ final class NetCacheProxy {
       final headers = !downgrade && (sameOrigin || headersForOtherHosts)
           ? origin.headers
           : const <String, String>{};
-      return _proxyUrl(_register(resolved, headers), resolved).toString();
+      return _proxyUrl(
+        _register(resolved, headers, signOuts: origin.signOuts),
+        resolved,
+      ).toString();
     }
 
     final lines = text.split('\n');
@@ -706,7 +796,7 @@ bool _startsLikePlaylist(List<List<int>> chunks) {
 
 /// A scheme, host and port with the headers sent to it.
 final class _Origin {
-  _Origin(this.base, this.host, this.headers, this.signature);
+  _Origin(this.base, this.host, this.headers, this.signature, this.signOuts);
 
   /// The scheme, host and port, as a URL without a path.
   final String base;
@@ -718,6 +808,10 @@ final class _Origin {
 
   /// The key of this origin in the ids by signature.
   final String signature;
+
+  /// `NetCache.signOutCount` when [headers] were given, or null without
+  /// headers.
+  final int? signOuts;
 }
 
 const _reasons = {
@@ -740,7 +834,7 @@ final class _PlayerGone implements Exception {
 
 /// A request in progress, on the connection taken over from the server.
 final class _Exchange {
-  _Exchange(this.socket) {
+  _Exchange(this.socket, this.origin) {
     socket.listen(
       (_) {},
       onDone: _leave,
@@ -750,6 +844,9 @@ final class _Exchange {
   }
 
   final Socket socket;
+
+  /// The origin that the request is for.
+  final _Origin origin;
   final _abort = Completer<void>();
   final _gone = Completer<void>();
   bool headersSent = false;

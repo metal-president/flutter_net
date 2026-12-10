@@ -22,8 +22,8 @@ and macOS 12 or later, Windows, Linux and the web. SVG is drawn with
 [`flutter_svg`](https://pub.dev/packages/flutter_svg). Platform setup
 (network permission and entitlements) is the same as for `net_image`.
 
-> **Status:** 0.1.x. Breaking changes come with a new minor version
-> (0.2.0).
+> **Status:** 0.2.x. Breaking changes come with a new minor version
+> (0.3.0).
 
 ## Contents
 
@@ -88,8 +88,8 @@ GIF, WebP or BMP image is never SVG, so a wrong `Content-Type` (such as
   after navigation, in a `Hero`) appears in the first frame without a
   placeholder or fade. A parsed image is used only while its stored
   response is fresh, and is dropped when the image is evicted, cleared,
-  updated on the server or removed by `clearAuthorized()`. -
-  `NetImage.precache` parses an SVG, so that it shows in the first
+  updated on the server or removed by `clearAuthorized()`.
+- `NetImage.precache` parses an SVG, so that it shows in the first
   frame.
 
 `SvgFormat` sets the options for every SVG, and `formatOptions` those of

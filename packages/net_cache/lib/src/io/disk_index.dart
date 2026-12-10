@@ -161,8 +161,8 @@ final class _Meta {
   final int storedSize;
   final int? freshUntil;
 
-  /// The first 64 bits of the SHA-256 of the body, enough to tell whether a
-  /// new body is the same.
+  /// The digest of the body (see `CacheEntry.digest`), enough to tell
+  /// whether a new body is the same.
   final String? digest;
   final String? ext;
   final bool authorized;
@@ -477,6 +477,10 @@ final class _Entries {
   /// or dropped (an index compaction is reading them).
   int pins = 0;
 
+  /// How many times the index was emptied ([clear], which drops every
+  /// pin): who pinned it gives its pin back only while this is unchanged.
+  int clears = 0;
+
   /// Whether the order of use and the entries to evict first are kept up
   /// to date. Off while another isolate reads an index file: [packLive]
   /// then sorts the entries once.
@@ -507,6 +511,7 @@ final class _Entries {
     _compacting = -1;
     _compactedTo = 0;
     pins = 0;
+    clears++;
     _head = 0;
     _tail = 0;
     _due = _DueHeap();

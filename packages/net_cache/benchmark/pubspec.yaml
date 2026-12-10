@@ -1,5 +1,5 @@
 name: net_cache_benchmark
-description: Benchmarks of the net_cache disk store, as a command line tool and a Flutter app.
+description: Benchmarks of net_cache (the disk store, first fetches, the proxy), as a command line tool and a Flutter app.
 publish_to: none
 version: 1.0.0+1
 
@@ -12,6 +12,7 @@ resolution: workspace
 dependencies:
   flutter:
     sdk: flutter
+  http: ^1.6.0
   material_ui: ^1.1.0
   net_cache:
     path: ..

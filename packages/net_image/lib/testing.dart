@@ -13,6 +13,11 @@
 library;
 
 export 'package:net_cache/testing.dart'
-    show FakeClock, FakeNetwork, FakeResponse;
+    show
+        FakeClock,
+        FakeNetwork,
+        FakeResponse,
+        runCacheWorkWithTimers,
+        runCacheWorkWithoutTimers;
 
 export 'src/fake.dart';

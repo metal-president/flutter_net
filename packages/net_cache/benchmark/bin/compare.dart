@@ -1,7 +1,9 @@
 // Merges benchmark results into one file and prints them as a Markdown
-// table next to a previous run, with a warning (a GitHub Actions
-// annotation) for each result at least 30% slower than before and for each
-// result over its limit.
+// table next to a previous run, under a line that names the environment
+// they were measured in (the one that the first input records: this tool
+// may run on another machine), with a warning (a GitHub Actions annotation) for
+// each result at least 30% slower than before and for each result over its
+// limit.
 //
 //     dart run bin/compare.dart --out results.json \
 //         [--previous previous.json] run1.json run2.json run3.json
@@ -58,14 +60,26 @@ void main(List<String> args) {
   final results = withoutReferenceLimits(
     _combine([for (final run in runs) _results(run)]),
   );
-  final dart = Platform.version.split(' ').first;
+  // Where the results were measured, as the runs recorded it (the first
+  // one that did): not where this tool runs, which may be another
+  // machine (results of a phone compared on a desktop). Run files
+  // without these fields are taken as those of this machine.
+  final measured = runs.firstWhere(
+    (run) => run['os'] != null,
+    orElse: () => runs.first,
+  );
+  final os = measured['os'] as String? ?? Platform.operatingSystem;
+  final osVersion =
+      measured['osVersion'] as String? ?? Platform.operatingSystemVersion;
+  final cpus = measured['cpus'] as int? ?? Platform.numberOfProcessors;
+  final dart = measured['dart'] as String? ?? Platform.version.split(' ').first;
   final quick = runs.any((run) => run['quick'] == true);
   final aot = runs.every((run) => run['aot'] == true);
   File(out).writeAsStringSync(
     const JsonEncoder.withIndent('  ').convert({
-      'os': Platform.operatingSystem,
-      'osVersion': Platform.operatingSystemVersion,
-      'cpus': Platform.numberOfProcessors,
+      'os': os,
+      'osVersion': osVersion,
+      'cpus': cpus,
       'dart': dart,
       'aot': aot,
       'quick': quick,
@@ -82,7 +96,16 @@ void main(List<String> args) {
   final previous = previousJson == null
       ? null
       : {for (final r in _results(previousJson)) r.name: r};
-  final table = StringBuffer();
+  // Where the results were measured: they depend on the machine, and are
+  // not comparable with those of another one.
+  final table = StringBuffer()
+    ..writeln(
+      'Measured on $os ($osVersion), $cpus CPUs, Dart $dart, '
+      '${aot ? 'compiled ahead of time' : 'not compiled ahead of time'}'
+      '${quick ? ', with --quick' : ''}: each result is the median of '
+      '${runs.length} ${runs.length == 1 ? 'run' : 'runs'}.',
+    )
+    ..writeln();
   final warnings = limitWarnings(results);
   var compare = true;
   if (previousJson != null) {

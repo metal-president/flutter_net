@@ -185,10 +185,11 @@ final class CacheEntry implements EvictionCandidate {
   /// replaces the one computed from the headers.
   final DateTime? freshUntilOverride;
 
-  /// The first 64 bits of the SHA-256 of the body, as 16 lower-case hex
-  /// digits, used to tell whether a new response has the same content.
-  /// Every store keeps exactly this value, so that digests can be compared
-  /// across stores.
+  /// A 64-bit hash of the body, as 16 lower-case hex digits, used to tell
+  /// versions of a body apart and whether a new response has the same
+  /// content. It is not a cryptographic hash: nothing checks a body against
+  /// it. Every store keeps exactly this value, so that digests can be
+  /// compared across stores.
   final String? digest;
 
   /// When the entry stops being of use: it is then stale and has no

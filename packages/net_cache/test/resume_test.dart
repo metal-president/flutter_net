@@ -11,6 +11,7 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
+import 'package:net_cache/src/body_digest.dart';
 
 import 'helpers.dart';
 
@@ -121,6 +122,51 @@ void main() {
     await partialKept(kept: kept);
   }
 
+  test('a large chunk followed at once by an error is kept whole, although '
+      'it was not written yet', () async {
+    h.serve((_) {
+      final body = StreamController<List<int>>();
+      body
+        ..add(Uint8List.fromList(whole.sublist(0, kept)))
+        ..addError(http.ClientException('Connection reset'));
+      unawaited(body.close());
+      return FakeResponse(
+        200,
+        body: body.stream,
+        headers: headersOf(),
+        contentLength: whole.length,
+      );
+    });
+    final response = await h.cache.send(http.Request('GET', uri));
+    await expectLater(
+      response.stream.drain<void>(),
+      throwsA(isA<NetCacheNetworkException>()),
+    );
+    // Kept once the download ended.
+    CacheEntry? partial;
+    for (var i = 0; i < 200 && partial == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      partial = await h.cache.store.partialBody(NetCache.keyOf(url));
+    }
+    expect(partial?.size, kept);
+    h.serve((r) {
+      final from = int.parse(
+        RegExp(r'bytes=(\d+)-').firstMatch(r.headers['range']!)![1]!,
+      );
+      return FakeResponse(
+        206,
+        body: whole.sublist(from),
+        headers: {
+          ...headersOf(),
+          'content-range': 'bytes $from-${whole.length - 1}/${whole.length}',
+        },
+      );
+    });
+    final resumed = await h.get();
+    expect(resumed.cacheInfo.resumedFrom, kept);
+    expect(resumed.bodyBytes, whole);
+  });
+
   group('an interrupted download', () {
     test('is kept and continued with Range and If-Range', () async {
       await interruptOnce();
@@ -150,9 +196,78 @@ void main() {
       // The digest is of the whole body.
       final entry = (await h.cache.entries()).single;
       expect(entry.size, whole.length);
+      expect(entry.digest, bodyDigest(whole));
       expect(entry.headers.containsKey('content-range'), isFalse);
       expect(await h.cache.store.totalBytes(), whole.length);
       expect(h.cache.stats.networkBytes, kept + whole.length - kept);
+    });
+
+    test(
+      'is continued by a request that comes right after it failed',
+      () async {
+        h.serve((_) => interrupted200());
+        final response = await h.cache.send(http.Request('GET', uri));
+        await expectLater(
+          response.stream.drain<void>(),
+          throwsA(isA<NetCacheNetworkException>()),
+        );
+        // At once, while the part to keep is still being stored.
+        h.serve(rangeAnswer);
+        final r = await h.get();
+        expect(r.bodyBytes, whole);
+        expect(h.network.last()!.headers['range'], 'bytes=$kept-');
+        expect(r.cacheInfo.resumedFrom, kept);
+        await h.cache.flush();
+        // No partial body is left beside the entry.
+        expect(await h.cache.store.partialBody(NetCache.keyOf(url)), isNull);
+        expect(await h.cache.store.totalBytes(), whole.length);
+      },
+    );
+
+    test(
+      'is not kept when the cache is cleared right after it failed',
+      () async {
+        h.serve((_) => interrupted200());
+        final response = await h.cache.send(http.Request('GET', uri));
+        await expectLater(
+          response.stream.drain<void>(),
+          throwsA(isA<NetCacheNetworkException>()),
+        );
+        // At once, while the part to keep is still being stored.
+        await h.cache.clear();
+        await h.cache.flush();
+        await partialKept(kept: false);
+        expect(await h.cache.store.partialBodies(), isEmpty);
+        expect(await h.cache.store.totalBytes(), 0);
+      },
+    );
+
+    test('whose files went with the cache directory is downloaded again, '
+        'without an error for the reader', () async {
+      // Not on Windows, which does not delete the files that a store has
+      // open.
+      if (Platform.isWindows) {
+        markTestSkipped('Not run on Windows.');
+        return;
+      }
+      await interruptOnce();
+      await h.cache.flush();
+      // As the system may do with a cache directory, while the app runs.
+      await root.delete(recursive: true);
+      final ranges = <String?>[];
+      h.serve((request) {
+        ranges.add(request.headers['range']);
+        return rangeAnswer(request);
+      });
+      final r = await h.get();
+      expect(r.statusCode, 200);
+      expect(r.bodyBytes, whole);
+      // Asked for the rest, then for everything.
+      expect(ranges, ['bytes=$kept-', null]);
+      await h.cache.flush();
+      expect(await h.cache.store.partialBody(NetCache.keyOf(url)), isNull);
+      final again = await h.get();
+      expect(again.bodyBytes, whole);
     });
 
     test('with a strong Last-Modified is continued with it', () async {
@@ -449,6 +564,165 @@ void main() {
         (await h.cache.store.partialBody(NetCache.keyOf(url)))?.size,
         kept,
       );
+    });
+
+    /// Continues the partial body with a request that is given up while
+    /// the store opens the writer of the rest: for the cache, in the moment
+    /// the 206 arrives. [leave] is what gives it up (the caller's abort by
+    /// default).
+    Future<void> leaveAsTheRestArrives({
+      Map<String, String> headers = const {},
+      void Function()? leave,
+    }) async {
+      final abort = Completer<void>();
+      var armed = false;
+      h.serve((r) {
+        armed = true;
+        return rangeAnswer(r);
+      });
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (!armed) return;
+        armed = false;
+        (leave ?? abort.complete)();
+        // The caller has left before the store goes on.
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      };
+      addTearDown(() => DiskStore.debugBeforeFileOperation = null);
+      await expectLater(
+        h.cache
+            .send(
+              http.Request('GET', uri)..headers.addAll(headers),
+              abortTrigger: abort.future,
+            )
+            .then((response) => response.stream.drain<void>()),
+        throwsA(isA<NetCacheCancelledException>()),
+      );
+      DiskStore.debugBeforeFileOperation = null;
+    }
+
+    /// The files of the partial bodies that are on the disk.
+    List<String> partialFiles() {
+      final directory = Directory(
+        '${root.path}${Platform.pathSeparator}partial',
+      );
+      if (!directory.existsSync()) return const [];
+      return [for (final item in directory.listSync()) item.path];
+    }
+
+    /// Waits a moment for [done] (what is given up ends after a few turns
+    /// of the event loop).
+    Future<void> soon(bool Function() done) async {
+      for (var i = 0; i < 50 && !done(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+
+    test('whose continuation is given up in the moment its response '
+        'arrives has the read of its partial body ended: no file is left '
+        'in use, the partial body stays, and the next request continues '
+        'it', () async {
+      final disk = h.cache.store as DiskStore;
+      await interruptOnce();
+      await leaveAsTheRestArrives();
+      await soon(() => disk.debugFilesInUse == 0);
+      expect(disk.debugFilesInUse, 0, reason: disk.debugState);
+      // Kept again a moment later (see "that is cancelled is kept").
+      await partialKept(size: kept);
+      expect((await disk.partialBody(NetCache.keyOf(url)))?.size, kept);
+      h.serve(rangeAnswer);
+      final response = await h.cache.send(http.Request('GET', uri));
+      expect(await response.stream.toBytes(), whole);
+      expect(h.network.requests.last.headers['range'], 'bytes=$kept-');
+    });
+
+    test('of an authorized request, whose continuation is given up in the '
+        'moment its response arrives, leaves no file on the disk after a '
+        'sign-out', () async {
+      const credentials = {'authorization': 'Bearer A'};
+      h.serve((_) => interrupted200());
+      final first = await h.cache.send(
+        http.Request('GET', uri)..headers.addAll(credentials),
+      );
+      await expectLater(
+        first.stream.drain<void>(),
+        throwsA(isA<NetCacheNetworkException>()),
+      );
+      await partialKept();
+      expect(partialFiles(), isNotEmpty);
+      await leaveAsTheRestArrives(headers: credentials);
+      await h.cache.clearAuthorized();
+      await soon(() => partialFiles().isEmpty);
+      expect(await h.cache.store.partialBody(NetCache.keyOf(url)), isNull);
+      expect(partialFiles(), isEmpty);
+    });
+
+    test('whose continuation arrives in the moment the cache closes leaves '
+        'no file of the partial body when the close has returned', () async {
+      await interruptOnce();
+      Future<void>? closed;
+      await leaveAsTheRestArrives(leave: () => closed = h.cache.close());
+      await closed;
+      expect(partialFiles(), isEmpty);
+    });
+
+    for (var microtasks = 0; microtasks <= 8; microtasks++) {
+      test('whose continuation is given up $microtasks microtask(s) before '
+          'the cache has the writer of the rest leaves no file in use '
+          '(among these moments: the body is listened to, and given up '
+          'before it comes to the read of the partial body)', () async {
+        await h.close();
+        final disk = open();
+        final store = _LosingPartialStore(disk);
+        h = Harness(store: store);
+        await interruptOnce();
+        h.serve(rangeAnswer);
+        final abort = Completer<void>();
+        store
+          ..writerDelay = microtasks
+          ..onWriterOpen = abort.complete;
+        // The caller gets the response or not, by the moment.
+        try {
+          final response = await h.cache.send(
+            http.Request('GET', uri),
+            abortTrigger: abort.future,
+          );
+          await response.stream.drain<void>();
+        } on NetCacheCancelledException {
+          // Given up.
+        }
+        await soon(() => disk.debugFilesInUse == 0);
+        expect(disk.debugFilesInUse, 0, reason: disk.debugState);
+      });
+    }
+
+    test('whose kept bytes cannot be read when it is continued gives the '
+        'connection of the request back: the next request to the host is '
+        'answered', () async {
+      await h.close();
+      final store = _LosingPartialStore(open());
+      // One connection for the host: one that is not given back shows.
+      h = Harness(store: store, maxConnectionsPerHost: 1);
+      await interruptOnce();
+      h.serve(rangeAnswer);
+      // The file goes between the store's check and its read.
+      store.onPartialOpen = () {
+        for (final path in partialFiles()) {
+          if (path.endsWith('.body')) File(path).deleteSync();
+        }
+      };
+      final response = await h.cache.send(http.Request('GET', uri));
+      await expectLater(
+        response.stream.drain<void>(),
+        throwsA(isA<FileSystemException>()),
+      );
+      store.onPartialOpen = null;
+      const other = 'https://example.com/other';
+      h.serve(
+        (_) => FakeResponse(200, body: 'other', headers: headersOf()),
+        other,
+      );
+      final next = await h.get(path: other).timeout(const Duration(seconds: 5));
+      expect(next.statusCode, 200);
     });
 
     test('is not continued by an authorized request kept in memory', () async {
@@ -816,7 +1090,7 @@ void main() {
         path: 'https://example.com/new2',
       );
       await h.get(path: 'https://example.com/new2');
-      await settle();
+      await h.cache.flush();
       expect(await h.cache.store.partialBodies(), isEmpty);
       expect(await h.cache.contains(used), isTrue);
     });
@@ -824,12 +1098,23 @@ void main() {
 }
 
 /// A disk store whose partial body is removed when a download continues
-/// it, while it is read, as when the cache is cleared at that moment.
+/// it, while it is read, as when the cache is cleared at that moment
+/// ([losePartial]); or that tells when the writer of the rest is open and
+/// gives it to the cache some microtasks later ([onWriterOpen]).
 final class _LosingPartialStore extends CacheStore {
   _LosingPartialStore(this.inner);
 
   final DiskStore inner;
   bool losePartial = false;
+
+  /// Called once the writer that continues a partial body is open; the
+  /// cache gets the writer [writerDelay] microtasks later.
+  void Function()? onWriterOpen;
+  int writerDelay = 0;
+
+  /// Called once the read of a partial body is open, before the cache
+  /// gets it.
+  void Function()? onPartialOpen;
 
   /// Called before a partial body is removed.
   Future<void> Function()? beforeRemovePartial;
@@ -896,8 +1181,11 @@ final class _LosingPartialStore extends CacheStore {
   Future<List<CacheEntry>> partialBodies() => inner.partialBodies();
 
   @override
-  Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) =>
-      inner.openReadPartial(partial);
+  Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) async {
+    final stream = await inner.openReadPartial(partial);
+    onPartialOpen?.call();
+    return stream;
+  }
 
   @override
   Future<CacheWriter> openWriteAfterPartial(
@@ -905,7 +1193,14 @@ final class _LosingPartialStore extends CacheStore {
     CacheEntry partial,
   ) async {
     if (losePartial) await inner.removePartial(partial.key);
-    return inner.openWriteAfterPartial(entry, partial);
+    final opened = onWriterOpen;
+    if (opened == null) return inner.openWriteAfterPartial(entry, partial);
+    final writer = await inner.openWriteAfterPartial(entry, partial);
+    opened();
+    for (var i = 0; i < writerDelay; i++) {
+      await null;
+    }
+    return writer;
   }
 
   @override

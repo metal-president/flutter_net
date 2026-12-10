@@ -224,10 +224,11 @@ changes more than `*.md` files and `docs/`. When it does not,
 step skipped, so that their checks still report.
 
 The benchmark workflow (`.github/workflows/benchmark.yaml`) runs the
-`net_cache` disk store benchmarks (`packages/net_cache/benchmark`, see its
-README) on pull requests and pushes to `main` that change
-`packages/net_cache` or the workflow, and weekly on `main`. It runs the
-compiled benchmark three times, takes the median of each result, and
+`net_cache` benchmarks (`packages/net_cache/benchmark`, see its README: the
+disk store, first fetches and the first byte of the proxy) on pull requests
+and pushes to `main` that change `packages/net_cache` or the workflow, and
+weekly on `main`. It runs the compiled benchmark three times, takes the
+median of each result, and
 compares them with the latest run on `main` (kept in the Actions cache). It
 adds a warning for each result 30% or more slower (and, for times, at least
 0.5 ms or 0.05 µs slower), and for each result over its limit (a 99th
@@ -238,11 +239,13 @@ reference only. It never fails for these, since shared runners vary. The table i
 results are an artifact of the run. A run on `main` becomes the next
 reference.
 
-The same benchmarks run on a phone in the Flutter app in
+The disk store benchmarks run on a phone in the Flutter app in
 `packages/net_cache/benchmark` (`flutter run --profile`), where the slice
 limit is 8 ms. The numbers in the `net_cache` README come from profile
 builds (AOT) on a mid-range Android phone and an iPhone, never from
-`dart run`.
+`dart run`. The times of the body digest, in its paragraph of that README,
+are an exception: they were measured on a Mac, compiled ahead of time, and
+in Chrome, as the paragraph says.
 
 `packages/net_image/benchmark` measures the BlurHash decoding and encoding
 the same way, from the command line (`dart build cli`, since a dependency

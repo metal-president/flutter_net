@@ -8,13 +8,23 @@ import 'package:path_provider/path_provider.dart';
 /// Creates the store of the default disk cache: a [DiskStore] in
 /// [directory], or by default in the application cache directory, opened
 /// on first use. Falls back to memory when the directory cannot be found or
-/// used.
+/// used. [onError] receives what the store reports, and whether the store
+/// works in memory then.
 CacheStore createDiskStore({
   required int maxBytes,
   required int memoryBytes,
-  required void Function(Object error, StackTrace stack) onError,
+  required DiskStoreErrorHandler onError,
   String? directory,
 }) => _LazyDiskStore(maxBytes, memoryBytes, onError, directory);
+
+/// Receives an error that the store of the default disk cache reports;
+/// [usingMemory] tells whether the store works in memory (it left its
+/// directory, or never could use it).
+typedef DiskStoreErrorHandler = void Function(
+  Object error,
+  StackTrace stack, {
+  required bool usingMemory,
+});
 
 /// Whether disk stores are available.
 const bool diskStoresAvailable = true;
@@ -42,7 +52,7 @@ final class _LazyDiskStore extends CacheStore {
   final String? _directory;
   final int _maxBytes;
   final int _memoryBytes;
-  final void Function(Object error, StackTrace stack) _onError;
+  final DiskStoreErrorHandler _onError;
   Future<CacheStore>? _store;
   CacheStore? _resolved;
 
@@ -69,16 +79,20 @@ final class _LazyDiskStore extends CacheStore {
         final base = await getApplicationCacheDirectory();
         directory = Directory('${base.path}${Platform.pathSeparator}net_image');
       }
-      return DiskStore(
+      late final DiskStore store;
+      return store = DiskStore(
         directory,
         maxBytes: _maxBytes,
         fallbackToMemory: true,
-        onError: _onError,
-        // onError logs the fallback with the settings of net_image.
+        // A store that falls back has done so when it reports that.
+        onError: (error, stack) =>
+            _onError(error, stack, usingMemory: store.isUsingMemoryFallback),
+        // onError logs what the store reports, with the settings of
+        // net_image.
         logLevel: LogLevel.none,
       );
     } on Object catch (error, stack) {
-      _onError(error, stack);
+      _onError(error, stack, usingMemory: true);
       return MemoryStore(maxBytes: _memoryBytes);
     }
   }

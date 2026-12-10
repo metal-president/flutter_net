@@ -56,7 +56,11 @@ const _minimumBytes = 1024 * 1024;
 /// copy of the index, which does not follow the writes of other tabs: an
 /// entry whose body another tab removed is a miss and leaves the index.
 /// When another tab upgrades the database, the store closes it and opens
-/// it again on its next operation.
+/// it again on its next operation. For a sign-out, this means that
+/// `NetCache.clearAuthorized` in one tab removes the entries that this
+/// tab's copy knows, and leaves what another tab stored since, while
+/// `NetCache.clear` empties the database for every tab (see On the web in
+/// the README).
 ///
 /// The store works in windows and in workers. When IndexedDB cannot be
 /// used (disabled, blocked, or in some private windows), the store works in memory instead, with a warning in the log

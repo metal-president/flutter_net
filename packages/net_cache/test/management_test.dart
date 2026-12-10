@@ -669,6 +669,32 @@ void main() {
       expect(await main.get(newer.id), isNull);
     });
 
+    test('SplitStore reads the bodies to move one at a time', () async {
+      final t0 = DateTime.utc(2026);
+      final main = _HeldGetStore(MemoryStore());
+      final store = SplitStore(main, onEvicted: (_) {});
+      addTearDown(store.close);
+      final entries = [
+        _entry('a', t0, 1, size: 1),
+        _entry('b', t0, 2, size: 1),
+      ];
+      for (final entry in entries) {
+        final writer = await store.openWrite(entry);
+        writer.add([1]);
+        await writer.commit(entry);
+      }
+      main.hold = Completer<void>();
+      final first = store.readToMove(entries[0]);
+      final second = store.readToMove(entries[1]);
+      await pumpEventQueue();
+      // The second read starts when the first one ended.
+      expect(main.gets, [entries[0].id]);
+      main.hold!.complete();
+      expect(await first, [1]);
+      expect(await second, [1]);
+      expect(main.gets, [entries[0].id, entries[1].id]);
+    });
+
     test(
       'MemoryStore.openRead tells that the entry was stored again',
       () async {
@@ -805,6 +831,25 @@ final class _DefaultOrderStore extends CacheStore {
 
   @override
   Future<void> close() => inner.close();
+}
+
+/// A store whose [get] waits for [hold] when it is set, and notes the ids
+/// asked for in [gets].
+final class _HeldGetStore extends _DefaultOrderStore {
+  _HeldGetStore(super.inner);
+
+  Completer<void>? hold;
+  final gets = <String>[];
+
+  @override
+  Future<CacheEntry?> get(String id) async {
+    final hold = this.hold;
+    if (hold != null) {
+      gets.add(id);
+      await hold.future;
+    }
+    return super.get(id);
+  }
 }
 
 /// Reports a size of 0 for every body.

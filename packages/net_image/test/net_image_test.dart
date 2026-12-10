@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
@@ -10,129 +11,10 @@ import 'package:net_cache/io.dart';
 import 'package:net_image/net_image.dart';
 import 'package:net_image/testing.dart';
 
+import 'animated_gif.dart';
+
 const url = 'https://example.com/a.png';
 const other = 'https://example.com/b.png';
-
-/// A 4 × 4 GIF with two frames.
-const animatedGif = [
-  71,
-  73,
-  70,
-  56,
-  57,
-  97,
-  4,
-  0,
-  4,
-  0,
-  129,
-  0,
-  0,
-  255,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  33,
-  255,
-  11,
-  78,
-  69,
-  84,
-  83,
-  67,
-  65,
-  80,
-  69,
-  50,
-  46,
-  48,
-  3,
-  1,
-  0,
-  0,
-  0,
-  33,
-  249,
-  4,
-  0,
-  10,
-  0,
-  0,
-  0,
-  44,
-  0,
-  0,
-  0,
-  0,
-  4,
-  0,
-  4,
-  0,
-  0,
-  8,
-  9,
-  0,
-  1,
-  8,
-  28,
-  72,
-  176,
-  32,
-  128,
-  128,
-  0,
-  33,
-  249,
-  4,
-  1,
-  10,
-  0,
-  1,
-  0,
-  44,
-  0,
-  0,
-  0,
-  0,
-  4,
-  0,
-  4,
-  0,
-  129,
-  0,
-  0,
-  255,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  8,
-  9,
-  0,
-  1,
-  8,
-  28,
-  72,
-  176,
-  32,
-  128,
-  128,
-  0,
-  59,
-];
 
 /// Lets the fake network, the cache and the real image decoder finish.
 Future<void> load(WidgetTester tester) async {
@@ -239,6 +121,131 @@ void main() {
       await load(tester);
       expect(sources, [NetImageSource.cache]);
       expect(images.requests(), 1);
+    });
+
+    // 720 KB: the cache would store a body of 512 KB or more that came in
+    // one chunk in slices on timers, which these tests do not run; the
+    // fake sends it in parts, as a network does.
+    testWidgets('a large image leaves no timer in a test that pumps without '
+        'a duration', (tester) async {
+      images.image(url, bytes: FakeNetImage.solidPng(600, 300));
+      await tester.pumpWidget(app(const NetImage(url)));
+      await load(tester);
+      expect(shown(tester)?.width, 600);
+      // The test ends here: a timer left behind would fail it.
+    });
+
+    testWidgets('a large image is shown again from the cache in a test that '
+        'pumps without a duration', (tester) async {
+      images.image(url, bytes: FakeNetImage.solidPng(600, 300));
+      await tester.pumpWidget(app(const NetImage(url)));
+      await load(tester);
+      NetImage.debugOverride = images; // Empties the ImageCache.
+      final sources = <NetImageSource>[];
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pumpWidget(
+        app(NetImage(url, onLoad: (info) => sources.add(info.source))),
+      );
+      await load(tester);
+      expect(sources, [NetImageSource.cache]);
+      expect(images.requests(), 1);
+    });
+  });
+
+  testWidgets('a body of 5 MB in one chunk is stored after one '
+      'pump(Duration.zero), with the timers of the cache left on', (
+    tester,
+  ) async {
+    var requests = 0;
+    final cache = NetCache(
+      store: MemoryStore(maxBytes: 16 << 20),
+      client: MockClient((request) async {
+        requests++;
+        return http.Response.bytes(
+          Uint8List(5 << 20),
+          200,
+          headers: {'cache-control': 'max-age=3600'},
+        );
+      }),
+      logLevel: LogLevel.none,
+    );
+    final address = Uri.parse('https://example.com/large.bin');
+    // The response ends with no pump.
+    expect(await cache.getBytes(address), hasLength(5 << 20));
+    // A method of the cache waits for the body to be stored. Not awaited
+    // here: without the pump below it would not end, and this test would
+    // only fail at its timeout.
+    int? count;
+    unawaited(cache.count().then((n) => count = n));
+    await tester.pump();
+    expect(count, isNull, reason: 'stored on timers, which did not run');
+    // One pump with a duration runs every slice of the store of the body,
+    // however many there are.
+    await tester.pump(Duration.zero);
+    expect(count, 1);
+    final again = await cache.get(address);
+    expect(again.cacheInfo.source, CacheSource.cache);
+    expect(requests, 1);
+    await cache.close();
+    // The test ends here: a timer left behind would fail it.
+  });
+
+  group('after runCacheWorkWithoutTimers', () {
+    setUp(runCacheWorkWithoutTimers);
+    tearDown(runCacheWorkWithTimers);
+
+    testWidgets('a client that sends a large image in one chunk leaves no '
+        'timer, and the image is shown again from the cache, with pumps '
+        'that give no time', (tester) async {
+      final bytes = FakeNetImage.solidPng(600, 300);
+      expect(bytes.length, greaterThan(512 * 1024));
+      // The widget uses the cache below, with a client of the test's own.
+      NetImage.debugOverride = null;
+      var requests = 0;
+      final cache = NetCache(
+        store: MemoryStore(maxBytes: 16 << 20),
+        client: MockClient((request) async {
+          requests++;
+          return http.Response.bytes(
+            bytes,
+            200,
+            headers: {
+              'cache-control': 'max-age=3600',
+              'content-type': 'image/png',
+            },
+          );
+        }),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(cache.close);
+      const url = 'https://example.com/large.png';
+      await tester.pumpWidget(app(NetImage(url, cache: cache)));
+      await load(tester);
+      expect(shown(tester)?.width, 600);
+      // The methods of the cache end with no timer: a pump that gives no
+      // time is enough. (Not awaited, so that the test fails here, and not
+      // at its timeout, if the body were stored on timers.)
+      int? count;
+      unawaited(cache.count().then((n) => count = n));
+      await tester.pump();
+      expect(count, 1);
+      // Shown again, from the cache.
+      PaintingBinding.instance.imageCache.clear();
+      final sources = <NetImageSource>[];
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pumpWidget(
+        app(
+          NetImage(
+            url,
+            cache: cache,
+            onLoad: (info) => sources.add(info.source),
+          ),
+        ),
+      );
+      await load(tester);
+      expect(sources, [NetImageSource.cache]);
+      expect(requests, 1);
+      // The test ends here: a timer left behind would fail it.
     });
   });
 
@@ -711,6 +718,39 @@ void main() {
       await tester.pumpAndSettle();
       expect(shown(tester)?.width, 10);
       expect(images.requests(), 1);
+    });
+
+    testWidgets('the list given to put can be changed afterwards', (
+      tester,
+    ) async {
+      // A cache with a disk store and its memory layer, as the default
+      // cache of an app has (the fake's cache keeps everything in memory).
+      NetImage.debugOverride = null;
+      final original = FakeNetImage.solidPng(10, 10);
+      final bytes = Uint8List.fromList(original);
+      final served = await tester.runAsync(() async {
+        final directory = await Directory.systemTemp.createTemp('net_image');
+        final cache = NetCache(
+          store: DiskStore(directory, maxBytes: 1 << 20),
+          client: MockClient((request) async => http.Response('', 500)),
+          logLevel: LogLevel.none,
+        );
+        try {
+          await NetImage.put(
+            url,
+            bytes,
+            freshFor: const Duration(days: 1),
+            cache: cache,
+          );
+          // The app uses its list again.
+          bytes.fillRange(0, bytes.length, 0);
+          return await cache.getBytes(Uri.parse(url));
+        } finally {
+          await cache.close();
+          await directory.delete(recursive: true);
+        }
+      });
+      expect(served, original);
     });
 
     testWidgets('put loads the shown image once', (tester) async {
@@ -1280,6 +1320,43 @@ void main() {
       expect(logs, contains(contains('both cache and mode are set')));
       await tester.pumpAndSettle();
     });
+  });
+
+  group('a cache made outside the test works with pumps only', () {
+    // The fake of setUp is made outside the fake clock of its test, as in
+    // the README; this one is used by two tests, one fake clock after
+    // another.
+    final shared = FakeNetImage()
+      ..image(url)
+      ..image(other);
+
+    // Reads [target], then reads it again and counts the entries, without
+    // real time (tester.runAsync) and without time on the fake clock.
+    Future<void> use(WidgetTester tester, NetCache cache, String target) async {
+      var first = false;
+      var second = false;
+      var count = -1;
+      unawaited(cache.getBytes(Uri.parse(target)).then((_) => first = true));
+      await tester.pump();
+      expect(first, isTrue);
+      unawaited(cache.getBytes(Uri.parse(target)).then((_) => second = true));
+      unawaited(cache.count().then((entries) => count = entries));
+      await tester.pump();
+      expect(second, isTrue);
+      expect(count, greaterThan(0));
+    }
+
+    testWidgets('made in setUp', (tester) => use(tester, images.cache, url));
+
+    testWidgets(
+      'used by a first test',
+      (tester) => use(tester, shared.cache, url),
+    );
+
+    testWidgets(
+      'and by a second one',
+      (tester) => use(tester, shared.cache, other),
+    );
   });
 
   group('isDiskAvailable', () {

@@ -8,6 +8,7 @@ import 'package:net_image/src/global.dart';
 
 void main() {
   tearDown(() async {
+    IndexedDbStore.debugFailOpen = false;
     NetImage.resetConfiguration();
     await NetImageGlobals.reset();
   });
@@ -29,5 +30,25 @@ void main() {
       NetImage.memoryCache,
     );
     expect(await NetImage.isDiskAvailable(), isTrue);
+  });
+
+  test('a store in IndexedDB that cannot open its database is logged as '
+      'working in memory', () async {
+    IndexedDbStore.debugFailOpen = true;
+    final logs = <NetLogRecord>[];
+    NetImage.configure(webPersistentCache: true, onLog: logs.add);
+    expect(await NetImage.defaultCache.count(), 0);
+    expect(
+      logs
+          .where((log) => log.package == 'net_image')
+          .map((log) => (log.level, log.message)),
+      [
+        (
+          LogLevel.warning,
+          'The image disk cache is not available; using memory.',
+        ),
+      ],
+    );
+    expect(await NetImage.isDiskAvailable(), isFalse);
   });
 }

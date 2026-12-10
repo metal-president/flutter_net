@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/http_date.dart';
+import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
 /// A seed made of [values], the same in every run (unlike [Object.hash],
@@ -214,13 +215,22 @@ final class MemoryStressPlatform extends StressPlatform {
 
 /// The settings of the runs of a variant.
 final class StressVariant {
-  const StressVariant(this.name, this.platform, {this.memoryOnly = false});
+  const StressVariant(
+    this.name,
+    this.platform, {
+    this.memoryOnly = false,
+    this.withoutTimers = false,
+  });
 
   final String name;
   final StressPlatform Function() platform;
 
   /// Whether authorized responses are kept only in memory.
   final bool memoryOnly;
+
+  /// Whether the cache does its work without timers (see
+  /// `runCacheWorkWithoutTimers`): the same is stored and served.
+  final bool withoutTimers;
 }
 
 /// Defines a test for each of [variants] and [seeds], of [operations]
@@ -316,6 +326,7 @@ final class _Run {
 
   Future<void> run() async {
     await platform.setUp(seed);
+    if (variant.withoutTimers) runCacheWorkWithoutTimers();
     try {
       cache = _openCache();
       for (var n = 0; n < operations; n++) {
@@ -335,6 +346,7 @@ final class _Run {
       } on Object {
         // Closed already.
       }
+      runCacheWorkWithTimers();
       await platform.tearDown();
     }
     if (verbose) {
@@ -393,6 +405,14 @@ final class _Run {
           : _concurrently('clear $n (concurrent)', cache.clear);
     }
     if (roll < 96) {
+      // Alone, when no authorized entry may be left, or alongside reads
+      // and writes, whose authorized downloads it stops.
+      if (roll < 94) {
+        return _concurrently(
+          'clearAuthorized $n (concurrent)',
+          cache.clearAuthorized,
+        );
+      }
       return _barrier('clearAuthorized $n', () async {
         await cache.clearAuthorized();
         final left = (await cache.entries()).where((e) => e.authorized);

@@ -1,10 +1,10 @@
 # net_image
 
-Network images for Flutter that just work: `NetImage(url)` caches on disk
-and in memory, decodes at the displayed size, shows images that are
-already loaded without flicker, handles errors without exceptions, and
-cancels downloads that are no longer needed. Caching follows the HTTP
-standard through [`net_cache`](https://pub.dev/packages/net_cache).
+Network images for Flutter: `NetImage(url)` caches on disk and in memory,
+decodes at the displayed size, shows images that are already loaded
+without flicker, handles errors without exceptions, and cancels downloads
+that are no longer needed. Caching follows the HTTP standard through
+[`net_cache`](https://pub.dev/packages/net_cache).
 
 ```dart
 const image = NetImage('https://example.com/photo.jpg');
@@ -20,8 +20,8 @@ reach the network. A Flutter app for Android needs
 `android/app/src/main/AndroidManifest.xml` for release builds (Flutter's
 template has it only in the debug and profile manifests).
 
-> **Status:** 0.1.x. Breaking changes come with a new minor version
-> (0.2.0).
+> **Status:** 0.2.x. Breaking changes come with a new minor version
+> (0.3.0).
 
 ## Contents
 
@@ -31,6 +31,7 @@ template has it only in the debug and profile manifests).
 - [BlurHash placeholders](#blurhash-placeholders)
 - [Memory: decoding at the displayed size](#memory-decoding-at-the-displayed-size)
 - [Caching](#caching)
+- [Signing out](#signing-out)
 - [When an image changes on the server](#when-an-image-changes-on-the-server)
 - [Errors and retries](#errors-and-retries)
 - [Network use](#network-use)
@@ -57,11 +58,10 @@ const avatar = NetImage('https://example.com/avatar.png', width: 48, height: 48)
 ```
 
 Images loaded with an `Authorization` or `Cookie` header are cached too.
-**When the user signs out or switches accounts, call
-`NetImage.clearAuthorized()`**, so that the next user never sees the
-previous user's images. Pass such headers with `headers` or
-`headersBuilder`: headers that a custom `client` adds itself are not seen
-by the cache, so `clearAuthorized()` would not find those images.
+**When the user signs out or switches accounts, clear the credentials and
+call `NetImage.clearAuthorized()`**, so that the next user is not shown
+the previous user's images: see [Signing out](#signing-out), also for
+the limits.
 
 ## Common settings
 
@@ -79,6 +79,8 @@ final image = NetImage(
 );
 ```
 
+- `headers` are fixed for the widget. Credentials that change with the
+  user go in a `headersBuilder`: see [Signing out](#signing-out).
 - A null, empty or invalid URL shows the error widget; nothing is thrown.
 - `errorBuilder` gets a `NetImageLoadException`: `NetImageHttpStatusException`
   (with `statusCode`), `NetImageNetworkException`,
@@ -161,8 +163,8 @@ const photo = NetImage(
 - `blurHashPunch` raises (above 1.0) or lowers the contrast.
 
 The algorithm is the published BlurHash algorithm, so strings made by any
-BlurHash encoder work. The best place to make one is where the image is
-uploaded, once, and stored next to the image's URL. In the app,
+BlurHash encoder work. Make one where the image is uploaded, once, and
+store it next to the image's URL. In the app,
 `BlurHash.encode` makes one from a `ui.Image`; it scales the image down to
 64 pixels a side and computes the string in another isolate (in the same
 isolate on the web):
@@ -205,8 +207,9 @@ limit of 1 ms, since it runs in the first frame.
 
 By default (`resize: NetImageResize.auto`) an image is decoded at its
 laid-out size times the device pixel ratio, keeping the aspect ratio and
-never enlarging it. A grid of large photos then uses a fraction of the
-memory, and decoded images stay in the `ImageCache` instead of being
+never enlarging it. A 4000 × 3000 photo shown at 512 × 384 physical
+pixels is then decoded to 0.8 MB instead of 48 MB (4 bytes for each
+pixel), and decoded images stay in the `ImageCache` instead of being
 evicted and reloaded. Sizes are rounded up to steps of 64 pixels so that
 small layout changes do not decode again. While a size animates (a `Hero`
 flight, an `AnimatedContainer`), a larger decoded variant already in the
@@ -283,9 +286,192 @@ NetImage(url, cache: avatars);
 `NetImage.defaultCache` can be replaced, and `NetImage.createCache` makes
 a cache with the image defaults.
 
+When the user signs out, clear a cache of your own through `NetImage`
+too: see [Signing out](#signing-out).
+
+## Signing out
+
+Images loaded with an `Authorization` or `Cookie` header are stored and
+marked. When the user signs out or switches accounts, call
+`NetImage.clearAuthorized()`, so that the next user is not shown the
+previous user's images (this section lists the limits). Clear or replace
+the credentials first, then call it, then change the screen:
+
+```dart
+import 'package:net_image/net_image.dart';
+
+String? token;
+
+Future<Map<String, String>> authHeaders() async => {
+  if (token != null) 'Authorization': 'Bearer $token',
+};
+
+final avatar = NetImage(
+  'https://example.com/me/avatar.png',
+  headersBuilder: authHeaders,
+);
+
+Future<void> signOut() async {
+  // 1. The credentials: cleared, or replaced by those of the next user.
+  token = null;
+  // 2. The stored and decoded images of the user who signed out.
+  await NetImage.clearAuthorized();
+  //    An app that stored images for that user with NetImage.put removes
+  //    them too: await NetImage.evict('https://example.com/me/avatar.png');
+  // 3. The screen of the next user.
+}
+```
+
+- **Pass credentials that change with the user with `headersBuilder`.**
+  Use fixed `headers` for what does not change with the user (a key that
+  all users of the app share). Headers that a custom `client` adds itself
+  are not seen by the cache, so `clearAuthorized()` would not find those
+  images.
+- The sign-out lasts from the call to its end. An image with a
+  `headersBuilder`, or with `headers` of an authorized request, that
+  starts to load in between sends nothing and does not call its
+  `headersBuilder`: no load that starts during the call sends the
+  credentials of the user who signs out. A `NetImage` of such an image
+  that is made meanwhile stays on its placeholder until the call has
+  ended (also one whose `headersBuilder` returns no credentials; images
+  without headers load as usual, except one with the same URL and size
+  as an image that waits, which shares that load and waits with it), and
+  `NetImage.prefetch` with such `headers` sends nothing and returns
+  false.
+- The `NetImage` widgets that show or load an image of the user who signs
+  out show their placeholder from the call on. All of these load again
+  after the first frame that follows the end of `clearAuthorized()`, with
+  what their `headersBuilder` returns then (and with the `headers` that
+  the widget has by then).
+- So an app that clears its credentials right after
+  `await NetImage.clearAuthorized()`, before it awaits anything else, is
+  safe too. One that awaits something else in between (a request to its
+  server, for example) is not: its widgets load again with the old
+  credentials, and that image is stored and shown again. Clear the
+  credentials first.
+- A widget with fixed `headers` loads again with those headers: right for
+  a key of the app, wrong for the credentials of one user. A widget whose
+  nearest route is leaving (it was replaced or popped; it is on screen
+  only while the transition runs) does not load again. That does not
+  cover a widget that stays on screen, a screen that is changed without
+  a route (an `AnimatedSwitcher`, for example), a widget in a route of a
+  nested `Navigator` (tabs, a shell) when the screen around that
+  navigator leaves, or a widget of the leaving screen that is built only
+  after the sign-out: there, fixed `headers` of one user
+  fetch that user's image once more after the sign-out. A `cacheKey` for
+  each user keeps that image from being shown to the next user, but it is
+  still fetched and stored. Only `headersBuilder` avoids both.
+- Apart from a sign-out, a widget that is only built again with other
+  `headers` at the same place does not load again, since headers are not
+  part of what identifies an image: give it a `key` that changes with the
+  user, or give each user's images a `cacheKey` of their own.
+- A sign-out empties Flutter's `ImageCache`: every decoded image that it
+  keeps, of this package or not (assets too), is decoded again when it is
+  needed next. The images that widgets show stay on screen. (With an
+  `ImageCache` that is switched off, `maximumSize` 0, one case is not
+  covered: a `NetImageProvider` inside a `ResizeImage` whose load was in
+  progress at the sign-out; use `resize:` of the provider instead.)
+- An image that is still loading for the previous user is given to
+  nobody. A listener of a `NetImageProvider` used directly (an `Image`,
+  `precacheImage`, a `DecorationImage`) gets an empty image in its place,
+  once, with no error: a transparent image of 1 × 1 pixel, which code
+  that reads the size of the image sees. Such a listener also keeps an
+  image it already had. To show the image of the next user there, make
+  the widget anew (a `key` that changes with the user) or use a
+  `cacheKey` for each user. `NetImage.precache` returns false for it.
+- An image stored with `NetImage.put` is not marked as one of an
+  authorized request. Remove what the app stored that way for a user
+  when that user signs out: with `NetImage.evict` (with `cache:` for an
+  image in a cache of your own), right after `clearAuthorized()`, once
+  the credentials are replaced. A widget that still shows the image
+  loads it again then, with what its `headersBuilder` returns at that
+  time, and goes on showing it until the new image or an error arrives,
+  or until its placeholder shows (after `placeholderDelay`). Or give
+  each user's images a `cacheKey` of their own. `evict` leaves the write
+  of the removal to the store (within a second with the default disk
+  cache); `flush()` on the cache writes it at once. `clearAuthorized()`
+  is certain to remove such an image by itself only in one case: since
+  the last call of `clearAuthorized` or `clearAll` (since the app
+  started, before the first such call), a widget or a provider
+  (`NetImage`, `NetImageProvider`, `NetImage.precache`; not
+  `NetImage.prefetch`) loaded its URL with `headers` that hold
+  credentials, sent credentials that its `headersBuilder` returned, or
+  was answered with the response of a request with credentials, and that
+  image is still shown or in memory. A widget with a `headersBuilder`
+  does not count while the cache answers it, without asking the server,
+  with the image that `put` stored (it sends nothing); nor does a widget
+  that finds the image already decoded (it loads nothing). What
+  `clearAuthorized()` removes that way is written
+  before the call returns, unless the store can neither write its index
+  nor delete the files (see `clearAuthorized` of `NetCache`).
+
+Decoded images are kept by URL (or `cacheKey`), not by headers: widgets
+that show the same URL at the same time share one image. An app that
+shows images of several users at once, from URLs that answer differently
+for each user, gives each user's images a `cacheKey` of their own.
+Without `cache`, `clearAuthorized()` removes the responses of authorized
+requests from the default caches and from the other caches that images
+were loaded through since the app started; `clearAuthorized(cache: ...)`
+removes them from that cache only. The decoded images of authorized
+requests go whatever cache they came from.
+
+A cache of your own (see [Caching](#caching)) that no image was loaded
+through yet (right after a start, or one that was made anew) is not known
+to `NetImage`, so pass each cache of your own as well:
+
+<!-- no-check -->
+```dart
+await NetImage.clearAuthorized();
+await NetImage.clearAuthorized(cache: avatars);
+```
+
+Keep this order, the call without `cache` first: a call with `cache`
+uses up the note of the URLs that were loaded with credentials, and a
+later call without it then leaves the images that `NetImage.put` stored
+under them in the default caches.
+
+Clear such a cache through `NetImage` (`clearAuthorized(cache: ...)`,
+`clearAll(cache: ...)`), not with its own `clear` or `clearAuthorized`:
+those do not tell `NetImage`, so the decoded images would stay on screen
+and in memory.
+
+`NetImage.clearAll()` does the same for the images of authorized
+requests, also in those other caches, besides removing every other image
+of the default caches (whose widgets load again at once, unless they
+have a `headersBuilder`: those load again after the frame as well). When
+a cache cannot be cleared, it throws that failure once the other caches
+are done; the images of authorized requests are removed from every cache
+all the same. When the widgets could not be told first (for example, in
+debug mode, a call during a build that the dartdoc of
+`NetImage.clearAuthorized` describes), that failure is thrown instead,
+and the one of the cache is logged.
+`NetImage.evict`, `refresh` and `put` are for one image that changed, and
+are no sign-out by themselves: they load the widgets showing it again at
+once, with the headers they have.
+
+A sign-out in a run where the disk cache could not be used since the app
+started does not reach the images that earlier runs stored on the disk:
+see [Notes](#notes) for what the app has to do then.
+
+On the web, the browser keeps an HTTP cache of its own, which a sign-out
+does not empty: an image that it stored for the previous user can come
+from it for the next one. Have the server send `Vary: Authorization` or
+`Cache-Control: no-store` with the images that differ by user.
+
+With `webPersistentCache`, the tabs of the site share the stored images,
+and `NetImage.clearAuthorized()` in one tab leaves what another tab
+stored since this tab opened the cache. `NetImage.clearAll()` empties
+the store, with what every tab stored. A tab that stays open can still
+show what it holds in memory: sign out there too, or load it again.
+
+An image that the browser shows itself (an `<img>` element: see
+[On the web](#on-the-web)) is fetched by the browser, with its cookies
+and none of the app's headers: like cache management, a sign-out does
+not apply to it.
+
 ## When an image changes on the server
 
-Either give the new image a new URL (best: the old one can be cached
+Either give the new image a new URL (the old one can then be cached
 forever), or have the server send `Cache-Control: no-cache` with an `ETag`
 so every use is revalidated cheaply. An image sent with `no-cache` (or
 `must-revalidate`) is not shown from the cache when the server cannot be
@@ -301,7 +487,11 @@ for an image that should still show offline, send `max-age=0` with the
   shown images change if the content did.
 - `NetImage.evict(url)` removes the image from the disk and memory caches
   and every decoded size from the `ImageCache`, and reloads shown images.
-- `NetImage.clearAll()` removes everything.
+  Wait for it before you set another `NetImage.defaultCache`: the setter
+  closes the cache that it replaces.
+- `NetImage.clearAll()` removes everything (and treats the images of
+  authorized requests as `NetImage.clearAuthorized()` does: see
+  [Signing out](#signing-out)).
 
 ## Errors and retries
 
@@ -341,8 +531,9 @@ await NetImage.put(
 );
 ```
 
-`prefetch` returns `true` when the image is stored (also when it was
-already fresh) and `false` when it failed; it never throws, so it can be
+`prefetch` returns `true` when the request succeeded or a fresh image
+was already stored (also for a response that may not be stored, such as
+`no-store`), and `false` when it failed; it never throws, so it can be
 called without `await`. Failures go to the `onError` of `NetImage.configure`
 and to the log.
 
@@ -350,7 +541,8 @@ and to the log.
 long the image stays valid; `Duration.zero` stores it but asks the server
 before each use. `etag` and `lastModified` (for example from the upload
 response) make that a cheap revalidation. `NetImage` widgets showing the
-same URL switch to the new image.
+same URL switch to the new image. For an image of one user, see
+[Signing out](#signing-out): `put` does not mark it as one.
 
 ## Signed URLs and cloud storage
 
@@ -363,6 +555,12 @@ final image = NetImage.resolve(
 
 The image is stored under `cacheKey`; `resolveUrl` is called only when the
 network is needed, so a fresh image never waits for a new download URL.
+
+A token in a URL is not a credential for `NetImage.clearAuthorized()`,
+which leaves such an image: when it differs by user, give each user's
+images a `cacheKey` of their own, or remove them with `NetImage.evict`
+(with `cache:` for a cache of your own) when the user signs out, once no
+widget shows them any more.
 
 ## App-wide settings
 
@@ -490,6 +688,21 @@ stays stored, since another download would give the same result.
 - When the disk cache cannot use its directory, images keep loading with
   a memory cache, and a warning is logged. `NetImage.isDiskAvailable()`
   tells whether the disk is in use.
+- When the disk cache could not be used since the app started,
+  `NetImage.clearAuthorized()` and `NetImage.clearAll()` remove the images
+  of this run: those that earlier runs stored on the disk stay, and a
+  start that can use the disk finds them. A default disk cache that is
+  first used before a binding of Flutter exists, without a
+  `cacheDirectory` from `NetImage.configure`, can be such a cache: where
+  the lookup of its directory needs the binding (in a test, for example),
+  it does not find it, and works in memory for the rest of the run.
+  `NetImage.isDiskAvailable()`
+  tells. When it is false at a sign-out, the app has to note that in
+  storage of its own that outlasts a restart, and to call
+  `NetImage.clearAuthorized()` at the next start where it is true, before
+  it shows an image. This is for an app whose images are stored on a
+  disk: on the web without `webPersistentCache`, nothing is, and
+  `NetImage.isDiskAvailable()` is false.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock of the disk cache, so the default cache works in memory
   until the app is restarted.
@@ -561,6 +774,27 @@ void main() {
   });
 }
 ```
+
+A test that gives `NetImage` a cache with a fake client of its own (a
+`MockClient` of `package:http`, for example) which sends an image of
+512 KB or more in one chunk does one of two things, since the cache
+stores such a chunk in slices on timers: it calls
+`runCacheWorkWithoutTimers` in `setUp` and `runCacheWorkWithTimers` in
+`tearDown` (both in `package:net_image/testing.dart`), or it adds
+`await tester.pump(Duration.zero);` (or `pumpAndSettle()`) once the image
+is loaded. Testing in the README of `net_cache` has the details.
+`FakeNetImage` sends images in parts, as a network does, and needs
+neither (with `chunkedImage`, which sends the parts you ask for, keep
+each part under 512 KB).
+
+A test that signs out is one more case. `NetImage.clearAuthorized()`
+goes through the entries of the caches in slices, which can return to
+the event loop on such a timer (as a rule with many images, now and then
+with a few): the test calls `runCacheWorkWithoutTimers`, or it starts
+the call, pumps (`await tester.pump(Duration.zero);`) and then awaits
+it. A test without `FakeNetImage` passes its own cache to the call
+(`clearAuthorized(cache: ...)`): without `cache`, the call opens the
+default disk cache, which a test with a fake clock cannot do.
 
 `FakeNetImage` also has `chunkedImage` (for progress), `networkError`,
 `offline`, `requests(url)`, and `network` and `clock` for finer control.

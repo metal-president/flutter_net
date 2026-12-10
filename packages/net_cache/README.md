@@ -33,8 +33,8 @@ reach the network. A Flutter app for Android needs
 `android/app/src/main/AndroidManifest.xml` for release builds (Flutter's
 template has it only in the debug and profile manifests).
 
-> **Status:** 0.1.x. Breaking changes come with a new minor version
-> (0.2.0).
+> **Status:** 0.2.x. Breaking changes come with a new minor version
+> (0.3.0).
 
 ## Contents
 
@@ -55,6 +55,7 @@ template has it only in the debug and profile manifests).
   - [Shared cache](#shared-cache)
 - [On the web](#on-the-web)
 - [Disk store](#disk-store)
+  - [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory)
   - [Encryption](#encryption)
 - [Performance](#performance)
   - [Pauses of the event loop](#pauses-of-the-event-loop)
@@ -72,27 +73,41 @@ dart pub add net_cache # flutter pub add net_cache in a Flutter app
 ```
 
 ```dart
-final cache = NetCache();
-final response = await cache.get(Uri.parse('https://example.com/data.json'));
-print(response.body);
-print(response.cacheInfo.source); // network, then cache, revalidated, ...
+import 'package:net_cache/net_cache.dart';
+
+Future<void> main() async {
+  final cache = NetCache();
+  final response = await cache.get(Uri.parse('https://example.com/data.json'));
+  print(response.body);
+  print(response.cacheInfo.source); // network, then cache, revalidated, ...
+}
 ```
 
 `NetCache()` keeps responses in memory. To keep them on disk, pass a
-`DiskStore` from `package:net_cache/io.dart`:
+`DiskStore` from `package:net_cache/io.dart` (import it, and `dart:io` for
+`Directory`):
 
 ```dart
 final cache = NetCache(
-  store: DiskStore(Directory('/path/to/cache'), maxBytes: 100 * 1024 * 1024),
+  store: DiskStore(
+    Directory('/path/to/cache/net_cache'),
+    maxBytes: 100 * 1024 * 1024,
+  ),
 );
 ```
 
-In a Flutter app, take the directory from `getApplicationCacheDirectory()`
-of `path_provider`.
+Give the store a directory of its own: when it opens, it deletes from the
+folders that it uses there (`data`, `files`, `headers`, `partial`, `tmp`)
+every file that is not its own. In a Flutter app, use a directory below
+the one that `getApplicationCacheDirectory()` of `path_provider` returns,
+such as `<cache>/net_cache`.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
-without reading the disk. `memoryMaxBytes: 0` turns it off.
+without reading the disk. `memoryMaxBytes: 0` turns it off. A response
+served from it is the list that the layer holds: a reader of a response
+stream (`send`) must not change its chunks in place (the bytes that
+`get`, `getBytes` and `post` return are the caller's own).
 
 To use the cache where an `http.Client` is expected, use `cache.client` or
 a `CachingClient`:
@@ -117,15 +132,103 @@ Responses to authorized requests (by default, requests with an
 user signs out or switches accounts, call:
 
 ```dart
+// 1. Before the call: clear or replace the credentials of that user.
 await cache.clearAuthorized();
+// 2. After it has returned: start the requests of the next user.
 ```
 
 Otherwise a URL that answers for the current user (such as a profile API)
 can return the previous user's stored response, unless the server sends
-`Vary: Authorization`. Requests still in progress do not store their
-responses after this call. A stored response that an authorized request
-revalidates, and a download that an authorized request started and
-another one continues, count as authorized too.
+`Vary: Authorization`.
+
+Clear or replace the credentials before the call. From the call on, make
+no request with the old ones, and no URL of `NetCacheProxy.urlFor` with
+them: for the cache, such a request is one of the next user, and its
+response is stored. Start the requests of the next user when the call has
+returned: until then, a request can still be answered from what the
+previous user stored.
+
+On the web, the browser keeps an HTTP cache of its own, which the call
+does not empty, and the tabs of a site share an `IndexedDbStore`, each
+with its own copy of the index: see [On the web](#on-the-web) for both.
+
+What the call does:
+
+- Authorized requests still in progress do not store their responses
+  after it.
+- It returns once the store wrote the removal (a `DiskStore` its index,
+  with the files deleted), so that an app that ends or is killed right
+  afterwards does not find those responses when it starts again. This
+  has four limits:
+  - If the store can neither write its index nor delete the files, an
+    app that ends before a later flush worked still finds them at its
+    next start: the store tries again by itself, and `flush`, another
+    `clearAuthorized` and `close` try at once. `onError` gets the
+    failure, unless a flush that the store had started by itself met it
+    first: then the `onError` of the store gets it, and this call returns
+    without it.
+  - When the write of the index that the call waited for fails, or its
+    own write fails, the call deletes the files and returns before the
+    index is written anew. If the app ends before the store's next flush
+    worked, `entries()` can list those responses at its next start, with
+    their URLs, until each is first read; none of them is returned.
+  - A store that works in memory since it opened, or that could not open
+    its directory, removes nothing from it: see
+    [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
+  - The store does not ask the operating system to write to the device
+    at once: after a power loss, or a crash of the operating system,
+    right after the call, what the call wrote may be missing, and those
+    responses may be found again.
+
+Give a `DiskStore` an `onError` of its own as well: the failure of a
+flush that the store had started by itself goes to that one, and not to
+the `onError` of the cache. Treat an error that either of the two gets
+during the call as a sign-out that is not done: call `clearAuthorized`
+again, or `clear`, which throws when the clear of the store fails.
+During a sign-out, call `flush()` of the cache, not of the store: a
+failure then reaches the `onError` of the cache. A store that could not
+open its directory needs more than that: see
+[A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
+
+With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
+for a cache that it shows images from: that call also drops the decoded
+images, which a call on the cache itself does not tell `net_image` to do.
+
+The details:
+
+- A body of such a request that is being downloaded, or that was read
+  and is not stored yet, is no longer written from the call on. What was
+  written of it (a temporary file of a `DiskStore`) is deleted before the
+  call returns (or, when the cache is closed meanwhile, before `close`
+  returns, which waits 5 seconds at most). When a store does not end the
+  write of a body within `responseTimeout` + `idleTimeout`, the call goes
+  on without it, and the temporary file is deleted when that write ends,
+  or when the store is opened next. Its readers still get the rest
+  of the body, except a reader that had fallen behind the others and
+  would have read the rest from the store, which fails.
+- A file that a reader is still reading stays until the reader has read
+  it, or let go of it (with a response whose body is never read and that
+  the app still holds: until the store is opened next; closing the cache
+  does not delete that file). This holds for the
+  body of a stored response, and for the part of an earlier download that
+  such a request continues.
+- A stored response that an authorized request revalidates, and a
+  download that an authorized request started and another one continues,
+  count as authorized too.
+- `clear` does the same, also when the store cannot be emptied: it then
+  throws what the store threw, and has removed the responses of
+  authorized requests all the same (if a `DiskStore` cannot write to its
+  directory at all and the app ends before it can again, the next start
+  may still find them: call `clear` again).
+
+A store keeps, with each entry, the values of the request headers that
+its response names in `Vary`, to match later requests. With
+`Vary: Authorization` or `Vary: Cookie`, that value is the credential
+itself: a `DiskStore` without a `cipher` writes it to its index file as it
+is, and it stays in that file after the entry is removed (by
+`clearAuthorized` too) until the store writes its index anew, which a
+`clear` does. Give the store a `cipher` (see [Encryption](#encryption))
+when the cache directory must not hold credentials.
 
 `storeAuthorizedResponses` chooses where these responses go:
 `AuthorizedStorage.store` (the default; on disk with a `DiskStore`),
@@ -153,6 +256,44 @@ final cache = NetCache(
       headers.keys.any((name) => name.toLowerCase() == 'x-api-key'),
 );
 ```
+
+`clearAuthorized` removes what the cache marked, and the cache marks a
+response when `isAuthorized` found credentials in the headers of its
+request (by default, an `Authorization` or a `Cookie` header). So the
+call leaves:
+
+- A response to a request with credentials in the user info of its URL
+  (`https://user:password@host/…`): an HTTP client such as the one of
+  `dart:io` sends them, but the response is not marked, and the user
+  info is part of the key that the store writes. Pass credentials with
+  `headers` instead.
+- A response to a request with a token in the query of its URL (a signed
+  URL): `isAuthorized` is given the headers only. A later request for
+  the same URL, or with the same `cacheKey`, gets it.
+- A response to a request whose credentials the HTTP client added by
+  itself. A browser adds its cookies to the requests to the origin of
+  the page, and to those to other origins when the `withCredentials` of
+  the `BrowserClient` is true; a client that keeps cookies of its own
+  can add them as well.
+- What `put` and `putStream` stored: it is not marked, also when it
+  replaces a response that was.
+- A response to a request without credentials that is stored with its
+  `Set-Cookie` header (`storeSetCookie: true`).
+
+When such responses differ by user, send a header that `isAuthorized`
+counts as well (for a client that adds the credentials by itself,
+`isAuthorized: (_) => true` marks every response to a request), give
+each user's responses a `cacheKey` of their own, or remove them when the
+user signs out (`remove` and then `flush`, which writes the removal, or
+`clear`). What `put` and `putStream` stored needs a `cacheKey` for each
+user or that removal: a header does not mark it. `remove` and `clear` do
+not stop a request of that kind whose body is still arriving: its
+response is stored when it ends. Cancel such requests first
+(`abortTrigger`), or remove again once they have ended; a `cacheKey` for
+each user needs neither. Wait for these calls before you close the
+cache: followed by `close` in the same turn, a `remove` can leave some of
+the responses of its URL or fail with a `StateError`, and a `removeWhere`
+fails with a `StateError` and removes nothing.
 
 ## Freshness and retention
 
@@ -329,15 +470,50 @@ print((await cache.entries()).length);
 await cache.remove('https://example.com/avatar.png');
 await cache.removeWhere((entry) => entry.key.contains('/drafts/'));
 await cache.trim(); // Also runs on its own, in small steps.
-await cache.flush(); // Writes pending metadata, for example before exit.
+await cache.flush(); // Waits for bodies being stored, writes metadata.
 await cache.clear();
 await cache.close();
 ```
 
-`prefetch` waits behind other requests for a connection, returns whether
-a usable response is stored, and never throws; failures go to `onError`
-and the log. `prefetchWithInfo` returns the metadata and throws instead.
-Background revalidations wait behind other requests too.
+What `put` and `putStream` store is not marked as the response of an
+authorized request: see [Signing out](#signing-out) for what that means
+when the user signs out.
+
+A response ends as soon as its whole body arrived, and is stored right
+after. The methods above and the next requests for the same response
+wait for it (`clear` and `clearAuthorized` do not: a response that ended
+before them and is not stored yet is not stored; for `clearAuthorized`,
+one of an authorized request); call `flush` to wait
+for every response being stored before you use the store directly
+(`cache.store`) or check `cache.updates` and the log in a test. `close`
+waits up to 5 seconds for them.
+
+Each of these waits except that of `close` has a limit,
+`responseTimeout` + `idleTimeout` (a request for the same response can
+wait twice). A method that goes on after that time says so in the log (a
+warning for `flush` and `close`), and a response that was read before the
+call may then not be stored (the next request fetches it again):
+
+- `remove`, `removeWhere`, `put` and `putStream`, and a response that
+  invalidates stored ones (a 404 or 410, a successful unsafe request, a
+  HEAD), keep the responses that are not stored yet from being stored, so
+  that nothing they removed comes back and nothing replaces what was put.
+- `remove`, `put`, `putStream` and a response that invalidates stored
+  ones do so as well for a response for the same URL that was read while
+  they waited, also when their wait ended in time.
+
+Two things have no limit. When such a response is being written to the
+store at that moment, a method that removes waits for it to end. And a
+store whose commit never ends still holds everything that takes the
+cache's write lock after it: `clear`, `clearAuthorized`, `put`, `trim`,
+the commits of other responses and the end of `close`.
+
+`prefetch` waits behind other requests for a connection and for the
+response to be stored, returns whether the server answered with a 2xx
+response (or a usable response was already stored), and never throws;
+failures go to `onError` and the log. `prefetchWithInfo` returns the
+metadata and throws instead. Background revalidations wait behind other
+requests too.
 
 `cache.updates` reports entries that were stored, updated, revalidated
 (`notModified`), invalidated or evicted, including by background
@@ -387,7 +563,16 @@ for other requests and does not count toward the store's size. **So a
 read the body as a stream with `cache.send` instead. `release()` deletes
 the temporary file; files left over are deleted after 24 hours
 (`temporaryFileLifetime`) by a later call, and when a `DiskStore` on the
-same directory opens. Without a `DiskStore`, temporary files go to
+same directory opens. `clearAuthorized` and `clear` do not delete
+temporary files: one of an authorized request stays until `release()`,
+until the 24 hours have passed, or until the store is opened next. Call
+`release()` on the files of a user before the sign-out. A `getFile` of an
+authorized request whose download is still in progress at the sign-out
+downloads the body again afterwards, with the headers it was given: wait
+for such calls, or cancel them (`abortTrigger`), before the sign-out.
+`AuthorizedStorage.memoryOnly` does not change this: `getFile` writes the
+body of such a response to a temporary file too. Without a `DiskStore`,
+temporary files go to
 `net_cache_files` in the user's cache directory on Linux
 (`$XDG_CACHE_HOME`, or `~/.cache`), where the system's temporary directory
 is shared by every user, and in the system's temporary directory elsewhere
@@ -431,9 +616,44 @@ the end plays again without the network.
 - **Safety.** The server listens on 127.0.0.1 only, on a port the system
   chooses. Each URL contains a random token (32 bytes from
   `Random.secure()`), and requests without it get 403, since other apps on
-  the device can connect to the port. The proxy fetches only from the
-  origins registered with `urlFor` (or found in an HLS playlist), and
-  `headers` stay in the proxy instead of the URL.
+  the device can connect to the port. The token is the same in all the
+  URLs of a proxy, also after a sign-out, and the origins of the URLs (a
+  scheme, host and port with their headers) are numbered in order:
+  whoever has one URL can ask the proxy for any path of any of these
+  origins, with its headers. Give the URLs to the player only. The proxy
+  fetches only from the origins registered with `urlFor` (or found in an
+  HLS playlist), and `headers` stay in the proxy instead of the URL.
+- **Signing out.** `clearAuthorized` and `clear` of the cache (of a
+  shared cache, `clear` alone: `clearAuthorized` does nothing there) make
+  the URLs that `urlFor` made with `headers` unusable. Stop the players
+  of the previous user before the call. A player that still uses such a
+  URL sees this: from the call on, the proxy answers its new requests
+  with 403 and sends nothing for them, and the proxy closes the
+  connections of the requests that it had accepted before the call, once
+  the call has removed the responses from the store. A download that
+  another request of the app shares goes on for that request. Until they
+  are ended, the requests of the proxy can still reach the server with
+  those headers (such as one that waited to be sent, a retry or a
+  revalidation), and a request to the server for one of them can also
+  start afterwards (such as a revalidation in the background):
+  [Signing out](#signing-out) says what becomes of the responses of
+  requests in progress. Make the URLs anew, with the headers of the next
+  user, and use them when the call has returned.
+
+  Headers that tell users apart but that the cache does not take for
+  credentials (by default it takes `Authorization` and `Cookie`) need the
+  `isAuthorized` of the cache as well (see [Signing out](#signing-out)):
+  to the cache, the requests of such a URL are not those of a user, so
+  `clearAuthorized` leaves what they stored, and the part of a download
+  that the proxy ended stays after either call: a request of the next
+  user for that URL can get them.
+
+  A URL made without `headers` goes on working, and its requests in
+  progress are not ended (also one that is being answered from a stored
+  response of an authorized request). **HLS** below says which URLs of a
+  playlist get the headers of the playlist (`headersForOtherHosts`). The
+  responses of those that do not are not those of an authorized request,
+  so `clearAuthorized` leaves them, and `clear` removes them.
 - **URLs.** A proxy URL is
   `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, with the
   original path and query, so relative URLs in playlists and manifests
@@ -541,8 +761,8 @@ continued is kept).
   cross-origin request need CORS permission from the server. A body that
   keeps its connection frees a place in the limits but not in the HTTP
   client's own limit of connections per host (NSURLSession's
-  `httpMaximumConnectionsPerHost`, 6 by default; 6 in browsers; both
-  over HTTP/1.1 only): over HTTP/1.1, once that limit is reached,
+  `httpMaximumConnectionsPerHost`; 6 in browsers; both over HTTP/1.1
+  only): over HTTP/1.1, once that limit is reached,
   another request to the host waits until a paused body is read or
   cancelled, and fails with `NetCacheTimeoutException` when
   `responseTimeout` passes first. With net_http, the option
@@ -617,8 +837,16 @@ A `NetLogRecord` has the level, message, package name, time, error and
 stack trace. `net_image` uses the same levels and record (package name
 `net_image`), and `net_http` has settings of the same form. In `dart:developer`, every package uses level
 1000 for errors, 900 for warnings, 800 for info and 500 for debug. A
-`DiskStore` takes its own `logLevel` and `onLog` for the warning when it
-falls back to memory.
+`DiskStore` takes its own `logLevel` and `onLog` for its own warnings: a
+fallback to memory, a file that could not be deleted, a directory whose
+owner could not be checked, an index that could not be written anew, a
+clear that failed, data that could not be decrypted (damaged records of
+its index go to its `onError`).
+
+The logs (warnings too) and the errors given to `onError` contain the
+full URLs of the requests (their query included), and the warnings of a
+`DiskStore` contain the path of its directory: remove them before you
+send logs elsewhere.
 
 ## Standards
 
@@ -707,6 +935,14 @@ rules of RFC 9111 for shared caches:
 - The browser has its own HTTP cache under `fetch`. It turns 304 responses
   into 200 responses, so `revalidated` is not always reported, and the
   browser's cache may answer before `net_cache` asks the network.
+  `clearAuthorized` and `clear` do not empty it: after a sign-out, it can
+  answer a request of the next user with a response that it stored for
+  the previous one. In Chrome, a response with a `max-age` did so for a
+  request with another `Authorization` header, and the request did not
+  reach the server; with `Vary: Authorization` or
+  `Cache-Control: no-store` on the response, the request reached the
+  server. Have the server send one of the two with the responses that
+  differ by user.
 - CORS hides response headers such as `ETag`, `Date`, `Age` and `Vary`
   unless the server lists them in `Access-Control-Expose-Headers`.
   Without `Date` and `Age`, ages count from when the response arrived;
@@ -754,9 +990,22 @@ rules of RFC 9111 for shared caches:
     whose body another tab removed is a miss and leaves the index. When
     another tab upgrades the database, the store closes it and opens it
     again.
+  - For a sign-out, this means that `clearAuthorized` in one tab removes
+    only the entries that this tab's copy of the index knows: what another
+    tab stored since this tab opened the store stays in the database
+    unless that tab removes it itself (a tab that was closed since
+    cannot), and a later page load finds it. `clear` empties the
+    database, with what every tab stored; a store that is opened for the
+    sign-out reads the index as it is then, so its `clearAuthorized`
+    removes what every tab stored until then. A tab that stays open can
+    still answer with what it holds in memory until it signs out itself
+    or is loaded again. Where several tabs can be open, sign out with
+    `clear`, in each open tab.
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
-    `onError`; `await store.isAvailable()` tells which.
+    `onError`; `await store.isAvailable()` tells which. What earlier
+    page loads stored in the database stays there: see
+    [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
   - It takes a `cipher` like `DiskStore` (see [Encryption](#encryption)).
 
 ## Disk store
@@ -769,6 +1018,37 @@ rules of RFC 9111 for shared caches:
 - Each index record has a length and a checksum, so a record cut off by
   a crash is dropped. The index is compacted when it has more than twice
   the records it needs plus 1,000; reads and writes continue meanwhile.
+- After a write to the index file that failed (a full disk), or when the
+  file cannot be opened again to add to it, nothing is added to that
+  file: the next flush writes the index anew from the entries in memory,
+  in the steps of a compaction. Not to return a response that was removed
+  comes before keeping what is stored: until the index can be written
+  anew, what is stored is known in memory only, and is downloaded again
+  if the app ends before. While that fails, the store tries again by
+  itself:
+  - First after `flushDelay`, then at intervals that double, of 1 second
+    at least and 60 seconds at most, and after that when the store
+    changes next.
+  - `flush`, a sign-out and `close` try at once; an attempt of theirs
+    that fails widens the interval too, and the store goes on from there.
+    A flush that was waiting for a write of the index when that write
+    failed (the one of a sign-out too) returns without trying. The
+    failure goes where the failure of that write goes: to the `onError`
+    of the store when the store had started that flush by itself, to the
+    `onError` of the cache when `flush()` or `clearAuthorized()` of the
+    cache had, and only to the caller when the app had called `flush()`
+    of the store itself. The store's own flush writes the index anew
+    after `flushDelay`; when that fails, the `onError` of the store gets
+    it.
+  - The store flushes again in the same way after a flush that could not
+    tell whose the directory is (its owner file could not be read), while
+    something waits to be written.
+  - Once these flushes of the store itself have ended, the next change is
+    flushed after the longest interval, once; a flush that worked makes
+    the interval `flushDelay` again.
+
+  A program does not end while such a flush waits (about two minutes in
+  all): command-line tools and tests call `close()` before they end.
 - Files of removed entries are deleted in the background, a few at a
   time, so evicting many entries does not wait for each file. `flush()`
   and `close()` wait for these deletes.
@@ -782,7 +1062,8 @@ rules of RFC 9111 for shared caches:
   removed before its body is read. The files of a version are deleted
   when no read uses them (and, for a replaced version, once the index
   file has the new one, so that an app that ends meanwhile still finds
-  the version before). A response whose body is dropped unread gives
+  the version before, or at once when the entry is removed). A response
+  whose body is dropped unread gives
   them back when it is garbage-collected; read or cancel bodies to free
   them at once.
 - One store per directory: a second store fails with `NetCacheStoreLockedException`, or,
@@ -800,14 +1081,65 @@ rules of RFC 9111 for shared caches:
   also while the app runs. The store then makes its directories (and its
   index) again: the responses being written at that moment are passed on
   but not stored (`onError` gets the errors), and the entries whose files
-  went are downloaded again. On Android, iOS, macOS and Linux it locks
-  the directory again; if a store of another process holds it now, it
-  works in memory until the app restarts: it stores and deletes nothing
-  more in the directory, and the responses being written are passed on
-  but not stored (their temporary files stay until a store opens the
-  directory again).
+  went are downloaded again. Closing the store restores nothing: a
+  directory that was deleted stays deleted. On Android, iOS, macOS and
+  Linux the store locks the directory again, and works in memory until
+  the app restarts if a store of another process holds it now (or it
+  cannot write its owner file there, as on a full disk, or a `clear`
+  cannot lock it again, which then fails):
+  - It stores nothing more in the directory, tries once to delete each
+    file of its own entries and writes there (no file that the other
+    store wrote; an entry of this store that the other took from the
+    index is then downloaded again), and passes on the responses being
+    written without storing them.
+  - This starts once the store finds the directory gone or another
+    store's: at an operation that fails on a missing file, or before it
+    writes its index (within `flushDelay` after a change) or clears.
+  - Until then, if the other store made the directories again first, this
+    one may still write files there; they have names of their own, and it
+    deletes them when it falls back (except the small metadata file of a
+    partial body, named after its key: the other store then downloads
+    that body again).
 - Native HTTP clients work only in the isolate that created them; create a
   client and a cache in each isolate.
+
+### A sign-out while the store works in memory
+
+A `DiskStore` that works in memory since it opened (with
+`fallbackToMemory: true`, its directory held by another store or not
+usable at that moment) did not read what earlier runs stored in the
+directory, and does not change it: `clear`, `clearAuthorized`, `remove`
+and `removeWhere` remove nothing there, and return as usual. The
+responses of authorized requests that earlier runs stored are found again
+by the next run that can use the directory. An `IndexedDbStore` that
+could not open its database is in the same case, for what earlier page
+loads stored in it.
+
+A `DiskStore` without `fallbackToMemory` (the default) that cannot open
+its directory removes nothing there either, and tells it in another way:
+its operations throw, so `clearAuthorized` removes nothing there and
+`onError` gets the error (a `NetCacheStoreLockedException` when another
+store holds the directory), and `isDiskAvailable()` throws instead of
+returning false.
+
+After a sign-out, check `await store.isDiskAvailable()` (`isAvailable()`
+of an `IndexedDbStore`). When it is false, or throws, the cache cannot do
+the rest:
+the app has to note, in storage of its own that outlasts a restart, that
+the sign-out did not reach what earlier runs stored, and to call
+`clearAuthorized` at the next start where it is true, before it sends a
+request.
+
+A store that left its directory while it ran deletes the files of its
+entries there, those of earlier runs included, once each. Files that
+could not be deleted then stay (a warning in the log of the store tells
+of each; the store of the default disk cache of `net_image` has its log
+turned off), and when both files of an entry stay, a later run that can
+use the directory may find that response. A body file that a reader
+still reads is deleted when the reader has read it or let go of it, with
+no warning. If the app ends before that, the file stays, and a later run
+does not find it as a response. The check above is for such a store too:
+`isDiskAvailable()` is false for it as well.
 
 ### Encryption
 
@@ -897,7 +1229,8 @@ Dart 3.14: on a Linux cloud VM (Intel Xeon 2.30 GHz, 4 vCPUs, 15 GB of
 memory), and as profile builds on a Galaxy A53 5G (Android 14) and an
 iPhone 17 (iOS 27.2.1). Each entry has a 55-character URL and six typical
 response headers. Times are medians of repeated measurements; on the
-phones, the medians of 3 runs.
+phones, the medians of 3 runs. The tables of this section were measured
+with version 0.1.0, and not again with 0.2.0.
 
 | Index | 1,000 entries | 10,000 entries | 50,000 entries |
 | --- | ---: | ---: | ---: |
@@ -931,7 +1264,7 @@ signed URL of several hundred characters, an entry takes more than 500 B.
 | Compaction of the index to 4,500 entries | 7.9 ms | 23 ms | 7.3 ms |
 | `entries()` of 10,000 entries | 30 ms | 95 ms | 25 ms |
 | `remove(url)` of a URL not stored, among 10,000 entries | 8.4 ms | 23 ms | 4.7 ms |
-| `clearAuthorized()` with nothing authorized, among 10,000 entries | 2.1 ms | 3.8 ms | 0.48 ms |
+| `clearAuthorized()` with nothing authorized, among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 2.1 ms | 3.8 ms | 0.48 ms |
 | `count()` | under 0.01 ms | under 0.01 ms | under 0.01 ms |
 
 With `InsecureTestCipher` from `testing.dart` (a cipher for tests in pure
@@ -972,7 +1305,7 @@ isolate, starting that isolate.
 | Compaction of the index | 0.53 ms (2.0 ms) | 0.42 ms (0.90 ms) |
 | `entries()` of 10,000 entries, for reference | 7.2 ms (7.7 ms) | 2.3 ms (2.4 ms) |
 | `remove(url)` among 10,000 entries | 0.94 ms (2.1 ms) | 0.50 ms (1.3 ms) |
-| `clearAuthorized()` among 10,000 entries | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
+| `clearAuthorized()` among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
 
 The phone figures were measured before the slices of the repetitions were
 pooled: each is the median, over the repetitions, of the 99th percentile
@@ -1048,7 +1381,8 @@ class OtherClientAdapter extends http.BaseClient {
       throw http.ClientException(error.message, request.url);
     }
     return http.StreamedResponse(
-      // A Stream<List<int>>, with its errors converted too.
+      // A Stream<List<int>>, with its errors converted too. Each chunk must
+      // be a list of its own: the cache passes it on and stores it later.
       response.body.handleError((Object error) {
         if (error is OtherCancelledError) {
           throw http.RequestAbortedException(request.url);
@@ -1140,7 +1474,11 @@ clock.advance(const Duration(minutes: 2));
 network.offline = true;
 final response = await cache.get(Uri.parse('https://example.com/a'));
 assert(response.cacheInfo.source == CacheSource.staleIfError);
-assert(network.count() == 1);
+assert(network.count() == 2); // The request that failed counts too.
+
+// A response is stored after its body ended: flush before checking the
+// store, its changes or the log.
+await cache.flush();
 
 // A custom store conforms when the report has no failures. Pass `reopen`
 // to also check that a persistent store keeps its entries.
@@ -1148,6 +1486,59 @@ final report = await checkStoreConformance(MemoryStore.new);
 print(report); // Each failure with the expected and actual result.
 assert(report.failures.isEmpty);
 ```
+
+In a widget test, whose clock is fake, a cache over a `MemoryStore`
+works with the pumps of the test alone, wherever it was made: in the
+test, in `setUp`, or once for several tests (in a browser, compiled to
+JavaScript, `put` and `putStream` need real time all the same). A
+`DiskStore` works on real
+files: use a cache over one within `tester.runAsync`.
+
+A body that arrives as from a network, in parts (of 64 KB at most as a
+rule), is stored as it arrives, with no timer. `FakeNetwork` sends a
+body given as a string or a list that way, so tests with it, and with
+`FakeNetImage` of `net_image`, need nothing more for that.
+
+When 512 KB or more of a body wait to be written at once (a large body
+that a fake client of yours, such as `MockClient` of `package:http`,
+sends in one chunk), they are written and digested in slices, which
+return to the event loop on timers of zero duration. So does the work of
+the cache that goes through its entries (such as `clearAuthorized`,
+`remove` of a URL, `removeWhere`, `trim` and `entries`), each time a
+slice of it has lasted half a millisecond: as a rule with many entries,
+and now and then with a few, when the machine is slow at that moment. A
+test with a fake clock (a widget test, `package:fake_async`) runs no
+timer until it lets time pass. The response still ends (unless more than
+16 MB wait to be written besides its last chunk, which pauses the
+download). But the next requests for it, the methods of the cache and
+`close` (whose time limit is a timer too) wait for those timers, and a
+widget test that ends before they ran fails with `A Timer is still
+pending even after the widget tree was disposed.` Such a test does one of
+two things. It makes the caches work without timers:
+
+<!-- no-check -->
+```dart
+setUp(runCacheWorkWithoutTimers);
+tearDown(runCacheWorkWithTimers);
+```
+
+The same is stored and reported, in the same order, with no timer (for
+tests only: an app would hold up its frames). Or it runs the timers once
+the response is read:
+
+<!-- no-check -->
+```dart
+await tester.pump(Duration.zero); // Or: await tester.pumpAndSettle();
+// With package:fake_async: async.elapse(Duration.zero);
+```
+
+One call is enough, whatever the size of the body, and it comes before
+the test awaits something that waits for the body to be stored: a test
+that awaits one of those first (`await cache.count()`, a second request)
+does not go on, and fails only at its timeout. A `prefetch` of such a
+body ends only once the timers ran: start it, pump, then await it. The
+same goes for a call that goes through the entries: start it, call
+`pump(Duration.zero)`, then await it.
 
 ## Custom stores
 
@@ -1163,6 +1554,8 @@ from `keepsEvictionOrder`.
 entry was stored again since it was read, so that the cache serves the
 body with the headers it belongs to.
 `checkStoreConformance` checks all of them, including the eviction order.
+A writer gets the bytes that the readers of the response have: it must not
+change them, and copies them to keep them once the body ended.
 
 To keep the received part of interrupted downloads, a store returns true
 from `keepsPartialBodies` and implements `keepPartial`, `partialBody`,
@@ -1178,8 +1571,39 @@ final class MyStore extends CacheStore {
 }
 ```
 
-`CacheEntry.digest` is the first 64 bits of the SHA-256 of the body, as 16
-lower-case hex digits, in every store.
+`clearAuthorized` does not throw when the store fails to list or to
+remove an entry: the error goes to `onError`, and the call returns the
+number of entries that it asked the store to remove (with the responses
+of authorized requests that were read and are not stored yet). A store
+of your own that keeps an
+entry whose removal failed returns it again afterwards. Treat an error
+that `onError` gets during a sign-out as a sign-out that is not done:
+call `clearAuthorized` again, or `clear`, which throws when the store
+fails.
+
+`CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`
+as the body arrives), as 16 lower-case hex digits, the same in every store
+and on every platform (the VM, JavaScript and WebAssembly give the same
+values). It is used for two things only: to tell whether a body that is
+stored again is the same as before (a `notModified` change instead of
+`updated`), and to tell versions of a body apart. It is not a
+cryptographic hash, and nothing checks a body against it: it uses no
+secret key (it starts from fixed, public constants), so someone who
+chooses the bodies can make two with the same value, while two different
+bodies that were not made for it have the same value with a chance of
+about 1 in 2^64. It uses the HalfSipHash round function with fixed, public
+constants as its key (one round per 32-bit word of the body, three
+finalization rounds for each half of the result) and also mixes in the
+length of the body, so its values are not HalfSipHash values. HalfSipHash
+is the variant of SipHash with 32-bit words, defined at
+[github.com/veorq/SipHash](https://github.com/veorq/SipHash); SipHash is
+described in Jean-Philippe Aumasson and Daniel J. Bernstein,
+[SipHash: a fast short-input PRF](https://eprint.iacr.org/2012/351)
+(2012). The implementation here is the package's own. Hashing 5 MB in
+pieces of 64 KB took 4 to 6 ms compiled ahead of time, depending on the
+code that calls it, on a Mac with an Apple M3, and in Chrome on the same
+machine 2.6 to 2.7 ms compiled to JavaScript and 6.5 to 7.0 ms compiled
+to WebAssembly.
 
 ## Maintenance
 

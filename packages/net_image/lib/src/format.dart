@@ -45,13 +45,14 @@ abstract class NetImageFormat {
   /// any) whose body starts with [head] (at most [headBytes]) is in this
   /// format. [url] is the URL the response came from, when known. Called in
   /// the order the formats were registered; the first that returns true
-  /// parses the body.
+  /// parses the body. Must not change [head], which the cache may keep.
   bool canDecode(String? contentType, Uint8List head, {Uri? url});
 
   /// Parses [bytes], away from the main isolate where the platform allows
   /// it, with the [options] of the image (of any format: a format reads
   /// only its own type). Throws when they cannot be parsed; the load then
-  /// fails with a `NetImageDecodeException`.
+  /// fails with a `NetImageDecodeException`. Must not change [bytes]: the
+  /// cache may keep them, or still have to store them.
   Future<ParsedNetImage> parse(
     Uint8List bytes, {
     List<NetImageFormatOptions> options = const [],

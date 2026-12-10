@@ -418,9 +418,23 @@ void main() {
     PaintingBinding.instance.imageCache.clear();
     images.clock.advance(const Duration(hours: 2));
     await tester.pumpWidget(app(const NetImage(url)));
-    await load(tester);
-    expect(vector, findsOneWidget);
+    for (var i = 0; vector.evaluate().isEmpty && i < 200; i++) {
+      await tester.pump(Duration.zero);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+    expect(vector, findsOneWidget, reason: 'the image within 200 turns');
     expect(images.requests(url), 2);
+    // The second request started the automatic trim of the cache: wait,
+    // with a limit, for its end, so that it leaves no timer.
+    final trim = images.cache.trim();
+    var trimmed = false;
+    trim.whenComplete(() => trimmed = true).ignore();
+    for (var i = 0; !trimmed && i < 200; i++) {
+      await tester.pump(Duration.zero);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+    expect(trimmed, isTrue, reason: 'the end of the trim within 200 turns');
+    await trim;
   });
 
   testWidgets('evict, clearAll and clearAuthorized drop the parsed image', (

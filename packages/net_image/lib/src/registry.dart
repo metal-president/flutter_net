@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:net_cache/net_cache.dart';
 
@@ -11,6 +12,10 @@ import 'provider.dart';
 abstract interface class NetImageClient {
   /// The key of the image in its cache, or null.
   String? get imageKey;
+
+  /// The keys of what it shows beside its image: its thumbnail, and the
+  /// image that it keeps from the URL it had before.
+  Iterable<String> get otherKeys;
 
   /// The cache of the image.
   NetCache get imageCache;
@@ -26,7 +31,16 @@ abstract interface class NetImageClient {
 
   /// Loads the image again. [revalidate] confirms it with the server;
   /// [keepShown] keeps the current image until the new one is ready.
+  /// Nothing is loaded while the image waits for [reloadAfterSignOut].
   void reload({bool revalidate = false, bool keepShown = true});
+
+  /// The user signed out, and the image (or its thumbnail) is one of an
+  /// authorized request: stops its load and shows nothing of it, until
+  /// [reloadAfterSignOut] (see `NetImageRegistry.reloadAfterSignOut`).
+  void signedOut();
+
+  /// Loads the image again, once, after [signedOut].
+  void reloadAfterSignOut();
 }
 
 /// Tracks decoded variants and displayed images, so that an image can be
@@ -46,14 +60,106 @@ abstract final class NetImageRegistry {
     if (_authorized.add(cacheKey)) _maybePrune();
   }
 
-  /// Returns and forgets the keys recorded by [markAuthorized].
+  /// Notes that the user signed out (`NetImage.clearAuthorized`), and
+  /// returns and forgets the keys recorded by [markAuthorized].
   static Set<String> takeAuthorized() {
+    _signOuts++;
     final keys = {..._authorized};
     _authorized.clear();
     return keys;
   }
 
-  /// Records a key that may be in the `ImageCache`.
+  static var _signOuts = 0;
+
+  /// How many times the user signed out so far: a load notes it when it
+  /// starts, to tell whether the user signed out meanwhile (see
+  /// `SignOutWatch`).
+  static int get signOuts => _signOuts;
+
+  /// The calls of `NetImage.clearAuthorized` in progress.
+  static var _signingOut = 0;
+
+  /// The displayed images to load again after a sign-out.
+  static final _toReload = <NetImageClient>{};
+  static var _reloadScheduled = false;
+
+  /// A call of `NetImage.clearAuthorized` starts.
+  static void signOutStarted() => _signingOut++;
+
+  /// A call of `NetImage.clearAuthorized` ends.
+  static void signOutEnded() {
+    _signingOut--;
+    if (_signingOut == 0) {
+      _signOutEnd?.complete();
+      _signOutEnd = null;
+    }
+    _scheduleReloads();
+  }
+
+  static Completer<void>? _signOutEnd;
+
+  /// Whether a sign-out is in progress.
+  static bool get signingOut => _signingOut > 0;
+
+  /// Completes when no sign-out is in progress any more, or null when
+  /// none is. A load that may send credentials waits for it, and sends
+  /// nothing (see `SignOutWatch`).
+  static Future<void>? get signOutEnd =>
+      signingOut ? (_signOutEnd ??= Completer<void>()).future : null;
+
+  /// Loads [client] again for a sign-out (see
+  /// `NetImageClient.signedOut`): not at once, but after the first frame
+  /// that follows the end of every `NetImage.clearAuthorized` in
+  /// progress, or the next frame when none is. An app that awaits
+  /// `clearAuthorized` and then changes its credentials and its screen
+  /// does so before that frame is over: the image is then loaded with
+  /// the headers that its widget has by then, and those that its
+  /// `headersBuilder` returns then, or not at all when its widget is
+  /// gone.
+  static void reloadAfterSignOut(NetImageClient client) {
+    _toReload.add(client);
+    _scheduleReloads();
+  }
+
+  static void _scheduleReloads() {
+    if (_toReload.isEmpty || _reloadScheduled) return;
+    _reloadScheduled = true;
+    final binding = SchedulerBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _reloadScheduled = false;
+      // Not while a sign-out is in progress, whether it started before
+      // this was scheduled or since: it schedules them again when it
+      // ends.
+      if (_signingOut > 0) return;
+      final clients = _toReload.toList();
+      _toReload.clear();
+      for (final client in clients) {
+        // One that fails (a callback of the app that throws) does not
+        // leave the others waiting.
+        try {
+          client.reloadAfterSignOut();
+        } on Object catch (error, stack) {
+          FlutterError.reportError(
+            FlutterErrorDetails(
+              exception: error,
+              stack: stack,
+              library: 'net_image',
+              context: ErrorDescription(
+                'while an image was loaded again after a sign-out',
+              ),
+            ),
+          );
+        }
+      }
+    }, debugLabel: 'NetImage.reloadAfterSignOut');
+    // The callback runs with a frame: one is asked for.
+    binding.ensureVisualUpdate();
+  }
+
+  /// Records a key that may be in the `ImageCache`: when a provider
+  /// makes the key, and again when its load starts (a key that was
+  /// forgotten between the two, while the load was deferred, is recorded
+  /// again).
   static void addVariant(NetImageKey key) {
     var added = false;
     final set = _variants.putIfAbsent(key.cacheKey, () {
@@ -71,10 +177,26 @@ abstract final class NetImageRegistry {
   static int _pruneAt = _minPruneAt;
   static const _minPruneAt = 256;
 
+  static var _pruneScheduled = false;
+
+  /// Prunes once the recorded keys are too many: not at once, but after
+  /// the code that records a key has returned. [_prune] forgets the keys
+  /// that the `ImageCache` does not track, and the `ImageCache` starts to
+  /// track a key in the same synchronous run in which its load starts
+  /// (`ImageCache.putIfAbsent` calls `loadImage` and tracks the key when
+  /// it returns): a prune in the middle of that run would forget the key
+  /// of an image that is about to be loaded, and `evictVariants` would
+  /// miss it later.
   static void _maybePrune() {
-    if (_variants.length + _authorized.length <= _pruneAt) return;
-    _prune();
-    _pruneAt = max(_minPruneAt, 2 * (_variants.length + _authorized.length));
+    if (_pruneScheduled || _variants.length + _authorized.length <= _pruneAt) {
+      return;
+    }
+    _pruneScheduled = true;
+    scheduleMicrotask(() {
+      _pruneScheduled = false;
+      _prune();
+      _pruneAt = max(_minPruneAt, 2 * (_variants.length + _authorized.length));
+    });
   }
 
   /// Forgets the keys of images that are not shown and have nothing left
@@ -100,6 +222,14 @@ abstract final class NetImageRegistry {
   @visibleForTesting
   static int get trackedKeys => {..._variants.keys, ..._authorized}.length;
 
+  /// What is compared with the number at which the keys are pruned
+  /// next, and that number, for tests.
+  @visibleForTesting
+  static int get debugRecorded => _variants.length + _authorized.length;
+
+  @visibleForTesting
+  static set debugPruneAt(int value) => _pruneAt = value;
+
   /// The recorded keys of the image with [cacheKey].
   static Iterable<NetImageKey> variantsOf(String cacheKey) =>
       _variants[cacheKey] ?? const <NetImageKey>{};
@@ -110,10 +240,30 @@ abstract final class NetImageRegistry {
     ParsedImageCache.remove(cacheKey);
     final keys = _variants.remove(cacheKey);
     if (keys == null) return;
-    final imageCache = PaintingBinding.instance.imageCache;
+    // (Recorded without a binding, by a provider that made its key: no
+    // `ImageCache` holds them.)
+    final imageCache = imageCacheOrNull;
+    if (imageCache == null) return;
     for (final key in keys) {
       imageCache.evict(key);
     }
+  }
+
+  /// Flutter's `ImageCache`, or null where no binding exists (before
+  /// `runApp` or `WidgetsFlutterBinding.ensureInitialized`, in another
+  /// isolate, in a test without a binding): nothing is decoded or shown
+  /// there, and there is no cache to empty.
+  static ImageCache? get imageCacheOrNull {
+    final PaintingBinding binding;
+    try {
+      // Without a binding this throws (a `FlutterError` in debug mode, a
+      // `TypeError` otherwise), and the framework has no other way to
+      // ask. Nothing else stands in this `try`.
+      binding = PaintingBinding.instance;
+    } on Object {
+      return null;
+    }
+    return binding.imageCache;
   }
 
   /// Removes every recorded variant from the `ImageCache`, and every

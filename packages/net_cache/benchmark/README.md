@@ -1,17 +1,19 @@
 # net_cache benchmarks
 
-Benchmarks of the `net_cache` disk store: loading the index (time, the
+Benchmarks of `net_cache`. The disk store: loading the index (time, the
 longest slice of work, the longest pause of the event loop, memory per
 entry), metadata lookups next to a `Map` with the same keys, scans of every
-entry, hits read from disk, writes, eviction and compaction. Times are
-medians of repeated measurements.
+entry, hits read from disk, writes, removals, eviction and compaction.
+First fetches through the cache and the proxy (see "On the command
+line"). Times are medians of repeated measurements.
 
 Two kinds of results have limits, and a result over its limit is marked
 (and gives a warning in CI):
 
 - The slices of the cache's own work, between two returns to the event
   loop, while the index loads, entries are evicted, the index is
-  compacted, a URL is removed or the authorized responses are cleared:
+  compacted, a URL is removed, the authorized responses are cleared or a
+  body of 5 MB that arrived in one chunk is stored:
   their 99th percentile, over the repetitions of the operation in a run
   (the longest of fewer than 100 slices), may take 2 ms on a desktop or
   server, 8 ms on a phone. The cache reports each slice of its sliced
@@ -54,8 +56,34 @@ build/benchmark --json run1.json      # --quick for a fast check
 Each load of an index runs in a new process, so that nothing is loaded or
 warm beforehand.
 
+The command line tool also measures first fetches through `NetCache` with
+a `DiskStore`, from a local origin server:
+
+- One body of 26 KB.
+- 12 bodies of 26 KB at once, until the last response ends. For
+  reference, also with a client of `package:http` and no cache, with the
+  same 6 connections for a host, and the first as a multiple of the
+  second.
+- A body of 5 MB. A response ends before its body is stored: the 12
+  bodies and the body of 5 MB are also measured until they are stored.
+- The slices of the store of a body of 5 MB that arrives in one chunk
+  (repeated until there are 100 slices, for the percentile).
+- Through `NetCacheProxy`, the time to the first byte of a video of 20 MB
+  that is not stored, requested with `Range: bytes=0-`, also when its
+  first chunk has 5 MB (as when bytes piled up in the socket while the
+  app was busy; that body comes from a client of the cache in the same
+  process).
+
+The origin server and the client of the proxy run in other processes of
+the tool, since in the isolate of the cache they would share its event
+loop. These times depend on the speed of file operations and of the
+loopback connection; the JSON results name the system they ran on.
+`--network-only` runs only these.
+
 `bin/compare.dart` combines repeated runs (the median of each result) and
-compares them with a previous run; the benchmark workflow uses it:
+compares them with a previous run, under a line that names the system the
+results were measured on, as the first run file records it (results of
+different systems are not comparable); the benchmark workflow uses it:
 
 ```sh
 dart run bin/compare.dart --out results.json \

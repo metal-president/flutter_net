@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
+import 'body_digest.dart';
 import 'byte_range.dart';
 import 'cache_control.dart';
 import 'cache_entry.dart';
@@ -121,6 +122,26 @@ const _maxRememberedErrorBody = 64 * 1024;
 ///
 /// To use it as an `http.Client`, use [client] or create a [CachingClient].
 ///
+/// A response ends once its whole body arrived, and the body is stored
+/// right after (see [flush]). The methods that read or change stored
+/// responses, and the next request for the same response, wait for the
+/// bodies that are not stored yet: each wait lasts [responseTimeout] +
+/// [idleTimeout] at most ([close]: 5 seconds; a request for the same
+/// response can wait twice, and its body once more for an older one of
+/// its key), so that a store that does not end a write does not hold the
+/// cache. When that time is exceeded, a response that was read before the
+/// call may not be stored (the next request fetches it again): [remove],
+/// [removeWhere], [put] and [putStream], and a response that invalidates
+/// stored ones, keep the responses that are not stored yet from being
+/// stored, so that nothing they removed comes back and nothing replaces
+/// what was put. One write has no limit: when such a response is being
+/// written to the store at that moment, a method that removes waits for
+/// it to end, also when its own wait ended in time. [clear] and
+/// [clearAuthorized] do not wait for the bodies: those not stored yet are
+/// not stored (for [clearAuthorized], those of authorized requests). They
+/// wait, for the same time at most, for the writes of authorized
+/// downloads that they stop to be discarded.
+///
 /// Create as many caches as needed; [instance] is a default one created on
 /// first use. Close a cache with [close] when it is no longer needed: this
 /// stops its background work and closes its store.
@@ -163,9 +184,13 @@ class NetCache {
   ///   `Authorization` or `Cookie` header is. Pass your own test for
   ///   credentials in other headers, such as `X-Api-Key`. Headers added
   ///   inside the injected client are not seen: add credentials with
-  ///   `headers`, `headersBuilder` or a wrapper around the cache.
+  ///   `headers`, `headersBuilder` or a wrapper around the cache. Nor are
+  ///   the cookies that the client adds by itself (a browser, or a client
+  ///   that keeps cookies of its own): see Signing out in the README.
   /// - [storeSetCookie]: whether `Set-Cookie` headers are stored (never in a
-  ///   [shared] cache). False by default.
+  ///   [shared] cache). False by default. A response to a request without
+  ///   credentials is not marked for [clearAuthorized], also when it is
+  ///   stored with such a header.
   /// - [logLevel], `onLog`: logging. Each message is a [NetLogRecord] with
   ///   its level, package name, time and error. With no `onLog`, messages go
   ///   to `dart:developer` `log` (level 1000 for errors, 900 for warnings,
@@ -239,7 +264,8 @@ class NetCache {
     await old?.close();
   }
 
-  /// Where responses are kept.
+  /// Where responses are kept. A response is stored after its body ended
+  /// (see [flush]).
   final CacheStore store;
 
   /// The most bytes of the memory layer in front of [store]; 0 when it is
@@ -314,6 +340,16 @@ class NetCache {
   /// started before it do not store their responses.
   int _authorizedGeneration = 0;
 
+  /// How many times the user signed out so far ([clearAuthorized],
+  /// [clear]; in a [shared] cache [clear] alone, since [clearAuthorized]
+  /// does nothing there). It changes in the call itself, before the call
+  /// waits for anything: what holds the credentials of a user (a
+  /// `NetCacheProxy`) compares it with the number it read when it was
+  /// given them, and passes no request with them to the cache once the
+  /// two differ.
+  @internal
+  int get signOutCount => _authorizedGeneration;
+
   final LogHandler? _onLog;
   final DateTime Function() _clock;
   final Random _random;
@@ -372,7 +408,9 @@ class NetCache {
 
   /// Changes to entries: responses stored, replaced, confirmed unchanged,
   /// invalidated or evicted, and one change for each [clear] or
-  /// [clearAuthorized]. Delivered asynchronously.
+  /// [clearAuthorized]. Delivered asynchronously. A response is stored
+  /// after its body ended: its change comes after that (call [flush] to
+  /// wait for it, for example before subscribing in a test).
   Stream<CacheChange> get updates => _changes.stream;
 
   /// Counters of cache use since the cache was created or [resetStats] was
@@ -420,6 +458,11 @@ class NetCache {
   /// Throws [NetCacheNetworkException], [NetCacheTimeoutException] or
   /// [NetCacheCancelledException] when there is no response to return. Error
   /// statuses are returned as responses.
+  ///
+  /// The chunks of the response stream are those that the store writes,
+  /// after the reader got them, and may keep: do not change them in place
+  /// (the bytes that [get], [getBytes] and [post] return are the caller's
+  /// own).
   Future<CachedStreamedResponse> send(
     http.BaseRequest request, {
     CachePolicy policy = CachePolicy.standard,
@@ -503,6 +546,10 @@ class NetCache {
             maxRetries: maxRetries,
             fileExtension: fileExtension,
           )
+          // Taken before the first wait of this method: a caller that
+          // compares `signOutCount` right before it calls this method (a
+          // `NetCacheProxy`) counts on it, so that a request sent before
+          // a sign-out is never taken for one of the next user.
           ..authorizedGeneration = _authorizedGeneration
           ..lowPriority = lowPriority;
     if (method == 'GET') return _get(context);
@@ -674,9 +721,11 @@ class NetCache {
   /// for a connection. With [CachePolicy.revalidate], a stored response is
   /// confirmed with the server even when it is fresh.
   ///
-  /// Returns true when a usable 2xx response is stored or was already
-  /// fresh, and false otherwise. Never throws: the error goes to [onError]
-  /// and the log (a cancellation goes nowhere).
+  /// Returns true when the server answered with a 2xx response or a usable
+  /// response was already stored, and false otherwise. A response that may
+  /// be stored is stored when this returns: it waits for that, for about
+  /// [responseTimeout] + [idleTimeout] at most. Never throws: the error
+  /// goes to [onError] and the log (a cancellation goes nowhere).
   Future<bool> prefetch(
     Uri url, {
     Map<String, String>? headers,
@@ -739,6 +788,8 @@ class NetCache {
       client: client,
     );
     await response.stream.drain<void>();
+    // Returns once the body is stored.
+    await _afterCommitsOf(response.cacheInfo.cacheKey, 'prefetch');
     if (response.statusCode < 200 || response.statusCode > 299) {
       throw NetCacheHttpStatusException(
         response.statusCode,
@@ -754,6 +805,20 @@ class NetCache {
     _Request r, {
     bool skipCoalescing = false,
   }) async {
+    // A response for the same key that was read may still be being stored
+    // (see _SharedFetch.closeReaders). Not again for a request that starts
+    // over without sharing: it waited already, or reloads.
+    if (!skipCoalescing && _pendingCommits.containsKey(r.key)) {
+      var aborted = false;
+      await Future.any([
+        _afterCommitsOf(r.key, 'A request for ${r.key}'),
+        r.abort.then((_) => aborted = true),
+      ]);
+      _checkOpenOrCancel(r);
+      if (aborted && _pendingCommits.containsKey(r.key)) {
+        throw NetCacheCancelledException(r.url);
+      }
+    }
     final headers = r.headers;
     var requestCc = CacheControl.parse(headers['cache-control']);
     if (requestCc.isEmpty &&
@@ -1348,14 +1413,30 @@ class NetCache {
       'read the cache',
     );
     if (stored == null) return null;
+    final part = _ListenedOnce(stored);
     final rest = network.body;
     Stream<List<int>> body() async* {
-      yield* stored;
+      yield* part;
       yield* rest;
     }
 
     final whole = body();
     return network.replace(
+      // The store keeps the file of the partial body in use until its read
+      // ends. A response that is cancelled before anything listened to
+      // that read (every caller left in the moment it arrived, see
+      // _deliverBodyWriting: its body is not listened to then) would leave
+      // the file in use until the stream is collected, and a sign-out or a
+      // removal meanwhile could not delete it. So the cancel ends the read
+      // itself (the store gives the file back when the read has had its
+      // turn for a file slot: at once, unless every slot is taken).
+      // Whether the read was listened to is asked of the read, and not of
+      // the body made here, which can be listened to and given up before
+      // it comes to the read.
+      cancel: () {
+        network.cancel();
+        if (!part.listened) part.listen(null).cancel().ignore();
+      },
       response: http.StreamedResponse(
         whole,
         200,
@@ -1581,6 +1662,53 @@ class NetCache {
     Map<String, String> sentHeaders, {
     CacheEntry? resumed,
   }) async {
+    final write = _BodyWrite();
+    _writes.add(write);
+    try {
+      await _deliverBodyWriting(
+        write,
+        shared,
+        r,
+        network,
+        sentHeaders,
+        resumed: resumed,
+      );
+    } finally {
+      // Where the write leaves [_authorizedWrites], however the body
+      // ended: once what the writer wrote is committed, kept or discarded,
+      // also when the keep of a part or a discard goes on after the
+      // delivery (see _BodyWrite). The one other place is a sign-out that
+      // gave up on it (see _stopAuthorizedWrites).
+      void ended() {
+        _authorizedWrites.remove(write);
+        _writes.remove(write);
+        write.end();
+      }
+
+      if (write.keeping == null && write.discarding == null) {
+        ended();
+      } else {
+        unawaited(write.settled().whenComplete(ended));
+      }
+      final discarding = write.discarding;
+      if (discarding == null) {
+        write.opened();
+      } else {
+        unawaited(discarding.whenComplete(write.opened));
+      }
+    }
+  }
+
+  /// [_deliverBody], with [bodyWrite] in [_authorizedWrites] while the
+  /// body of an authorized request is written.
+  Future<void> _deliverBodyWriting(
+    _BodyWrite bodyWrite,
+    _SharedFetch shared,
+    _Request r,
+    NetworkResponse network,
+    Map<String, String> sentHeaders, {
+    CacheEntry? resumed,
+  }) async {
     final response = network.response;
     final status = response.statusCode;
     final headers = response.headers;
@@ -1589,11 +1717,14 @@ class NetCache {
 
     final post = r.post;
     if ((status == 404 || status == 410) && r.writeAllowed) {
+      await _afterCommitsOf(r.key, 'The $status for ${r.key}');
       if (post == null) {
         await _removeKey(r.key, CacheChangeType.invalidated);
       } else {
         await _removePostVariants(r.key, sentHeaders, post.marker);
       }
+    } else if (post == null && r.writeAllowed) {
+      _forgetError(r.key, status);
     }
 
     // A body continued from the partial body of an authorized request is
@@ -1652,8 +1783,14 @@ class NetCache {
       entry = entry.copyWith(freshUntilOverride: until);
     }
 
+    // The user signed out (see _signedOutSince) since the request was
+    // sent: nothing of the body is written, not even to a temporary file.
+    var signedOut = _signedOutSince(r, entry.authorized);
     CacheWriter? writer;
-    if (storable && !tooLarge) {
+    if (storable && !tooLarge && !signedOut) {
+      // From before the writer opens, so that a sign-out meanwhile waits
+      // for what it wrote to be discarded (see _stopAuthorizedWrites).
+      if (entry.authorized) _authorizedWrites.add(bodyWrite);
       writer = await _guardStore<CacheWriter?>(
         () async {
           if (resumed == null) return _store.openWrite(entry);
@@ -1668,6 +1805,21 @@ class NetCache {
         null,
         'write to the cache',
       );
+      signedOut = _signedOutSince(r, entry.authorized);
+      if (signedOut && writer != null) {
+        _log(
+          LogLevel.debug,
+          'Stopped storing ${r.key}: the user signed out, or the cache was '
+          'cleared',
+        );
+        // Not awaited: the response goes on whatever time the store
+        // takes to discard the writer. The sign-out waits for it (see
+        // _BodyWrite.stopNow).
+        unawaited(_discard(bodyWrite, writer).whenComplete(bodyWrite.opened));
+        writer = null;
+      } else {
+        bodyWrite.opened();
+      }
     }
     // Whether the received part is kept when the download is interrupted.
     final resumable =
@@ -1718,29 +1870,187 @@ class NetCache {
           : unstorable ??
                 (tooLarge
                     ? NotStoredReason.tooLarge
+                    : signedOut
+                    ? NotStoredReason.authorized
                     : NotStoredReason.storeFailed),
       resumedFrom: resumed?.size,
     );
     _stats = _stats.add(misses: 1);
 
-    final digestSink = _DigestSink();
-    final digest = sha256.startChunkedConversion(digestSink);
+    final digest = BodyDigest();
     final remembered = rememberError ? BytesBuilder(copy: false) : null;
     var received = 0;
     var writing = writer != null;
     shared.storing = writing;
     final completer = Completer<void>();
     StreamSubscription<List<int>>? subscription;
+
+    // The chunks are written and digested after they are passed on, so that
+    // a reader (a player behind the proxy) gets each chunk without waiting
+    // for its digest; large chunks are digested in slices. Each queued
+    // chunk comes with the number of its bytes from the network.
+    final queued = Queue<(List<int>, int)>();
+    var queuedBytes = 0;
+    Future<void>? storing;
+    var pausedForStore = false;
+
+    void resumeIfDrained() {
+      if (pausedForStore && queuedBytes <= _maxQueuedStoreBytes ~/ 2) {
+        pausedForStore = false;
+        subscription?.resume();
+      }
+    }
+
+    // Ends the write of a body that is not stored after all, and discards
+    // what was written: the readers that fell behind fail, the others get
+    // the rest of the body.
+    Future<void> discardWrite() {
+      writing = false;
+      queued.clear();
+      queuedBytes = 0;
+      shared.stopStoring();
+      final discarded = _discard(bodyWrite, writer!);
+      resumeIfDrained();
+      return discarded;
+    }
+
+    void stopWriting(Object error, StackTrace stack) {
+      unawaited(discardWrite());
+      _reportError(
+        NetCacheStoreException('Writing to the cache failed', error),
+        stack,
+      );
+    }
+
+    // The user signs out (see _stopAuthorizedWrites): not a failure, so
+    // nothing goes to onError.
+    bodyWrite.stop = () {
+      final opened = writer;
+      if (opened != null &&
+          bodyWrite.discarding == null &&
+          (writing || !bodyWrite.underLock)) {
+        _log(
+          LogLevel.debug,
+          'Stopped storing ${r.key}: the user signed out, or the cache was '
+          'cleared',
+        );
+        // A body that ended waits for its commit, or for the keep of its
+        // part, which may be making its files ready: they are discarded
+        // now, and not only when its turn comes under the lock. One that
+        // passed its check under the lock is being stored, and the
+        // removal that follows the sign-out removes it.
+        return writing ? discardWrite() : _discard(bodyWrite, opened);
+      }
+      return bodyWrite.discarding ?? Future<void>.value();
+    };
+
+    // Passes the network bytes of [chunk] to the writer.
+    void write(List<int> chunk, int fromNetwork) {
+      try {
+        if (fromNetwork == chunk.length) {
+          writer!.add(chunk);
+        } else if (fromNetwork > 0) {
+          writer!.add(chunk.sublist(chunk.length - fromNetwork));
+        }
+      } on Object catch (error, stack) {
+        stopWriting(error, stack);
+      }
+    }
+
+    Future<void> store() async {
+      // After the chunk reached the readers. A small body is stored after a
+      // microtask, with no timer, which a test with a fake clock (as in
+      // widget tests) would have to run; a large chunk after a return to
+      // the event loop, so that the readers take it first.
+      if (queuedBytes >= _storeSliceMinBytes) {
+        await afterEventLoop();
+      } else {
+        await Future<void>.value();
+      }
+      final watch = Stopwatch()..start();
+      var sliceBytes = 0;
+      while (writing && queued.isNotEmpty) {
+        final (queuedChunk, fromNetwork) = queued.first;
+        final chunk = queuedChunk is Uint8List
+            ? queuedChunk
+            : Uint8List.fromList(queuedChunk);
+        // A piece at a time, so that a large chunk does not hold up the event
+        // loop. The bytes from the network are at the end of the chunk; the
+        // others come from a resumed partial body, and are digested (the
+        // digest is of the whole body) but not written.
+        final end = min(_storePieceBytes, chunk.length);
+        final piece = Uint8List.sublistView(chunk, 0, end);
+        write(piece, max(0, end - (chunk.length - fromNetwork)));
+        if (!writing) break;
+        digest.add(piece);
+        queuedBytes -= end;
+        sliceBytes += end;
+        if (end == chunk.length) {
+          queued.removeFirst();
+        } else {
+          // The rest stays queued, for a partial body kept meanwhile (see
+          // interrupted).
+          queued
+            ..removeFirst()
+            ..addFirst((
+              Uint8List.sublistView(chunk, end),
+              min(fromNetwork, chunk.length - end),
+            ));
+        }
+        resumeIfDrained();
+        // Not after the last piece: nothing is left to wait for.
+        if (queued.isNotEmpty &&
+            sliceBytes >= _storeSliceMinBytes &&
+            watch.elapsedMicroseconds > _sliceMicroseconds) {
+          await yieldSlice(watch);
+          watch.reset();
+          sliceBytes = 0;
+        }
+      }
+      endSlice(watch);
+      storing = null;
+      resumeIfDrained();
+    }
+
+    // Writes the chunks still queued, without their digest, for a partial
+    // body kept when the download stops.
+    void writeQueued() {
+      while (writing && queued.isNotEmpty) {
+        final (chunk, fromNetwork) = queued.removeFirst();
+        queuedBytes -= chunk.length;
+        write(chunk, fromNetwork);
+      }
+    }
+
+    // The generations of the cache and of the key (see _supersededSince)
+    // when the download ended.
+    int? generationAtEnd;
+    var keyGenerationAtEnd = 0;
+
     // Ends the write of an interrupted download: keeps the received part
     // when the download can continue later, or else discards it.
     Future<void> interrupted() {
-      writing = false;
+      // A write that failed has ended the writer already.
+      if (!writing) return Future<void>.value();
       // The bytes of a resumed partial body are in the writer already,
       // even those not passed on yet.
       final have = max(received, skip);
       if (!resumable || have < resume.minBytes || have >= declaredLength) {
-        return _abortWriter(writer!);
+        // Not kept: the chunks that wait are not written first.
+        writing = false;
+        queued.clear();
+        queuedBytes = 0;
+        return _discard(bodyWrite, writer!);
       }
+      // Kept with every chunk received, also those not written yet.
+      writeQueued();
+      if (!writing) return Future<void>.value();
+      writing = false;
+      // Like the commit of a whole body: the next request for the key
+      // waits for it (see _get), and continues from the part kept.
+      final kept = Completer<void>();
+      final keyGeneration = _trackCommit(r.key, entry.url, kept.future);
+      bodyWrite.keeping = kept.future;
       return _keepPartial(
         writer!,
         entry.copyWith(
@@ -1750,19 +2060,137 @@ class NetCache {
           lastAccessedAt: now(),
         ),
         r,
-      );
+        generationAtEnd ??= _cacheGeneration,
+        keyGeneration,
+        bodyWrite,
+      ).whenComplete(kept.complete);
     }
 
     CacheEntry? stored;
+    // Whether the whole body arrived: it is stored even if every reader
+    // leaves while it is written (see onDone).
+    var ended = false;
+    // The end of the body, from the network or (see onAbandoned) when
+    // every reader left once it had every byte.
+    Future<void> endOfBody() async {
+      ended = true;
+      generationAtEnd ??= _cacheGeneration;
+      final complete = declaredLength == null || declaredLength == received;
+      // Completes once a body to store is stored, or not.
+      Completer<void>? storedNow;
+      // The bodies of the key that ended before this one and are not
+      // stored yet.
+      var before = const <Future<void>>[];
+      if (writing && complete) {
+        // The readers have the whole body: their streams end now, and the
+        // rest of its write, its digest and its commit come afterwards.
+        // Readers that fell behind, requests for it that come meanwhile
+        // (see _get) and the methods that read or change the store (see
+        // _afterCommits) wait for it.
+        shared.closeReaders();
+        storedNow = Completer<void>();
+        before = [...?_pendingCommits[r.key]?.commits.keys];
+        keyGenerationAtEnd = _trackCommit(
+          r.key,
+          entry.url,
+          storedNow.future,
+          authorized: entry.authorized,
+        );
+      }
+      try {
+        // Every chunk written and digested, for a body to store. Not when
+        // the store of the body stopped or the body is cut short: nothing
+        // is left to do for a response that does not end before (the
+        // write may be waiting for a timer; see store).
+        if (storedNow != null) await storing;
+        if (writing) {
+          writing = false;
+          if (!complete) {
+            _log(
+              LogLevel.warning,
+              'Incomplete body for ${r.key}: $received of $declaredLength '
+              'bytes; not stored',
+            );
+            writing = true;
+            await interrupted();
+          } else {
+            entry = entry.copyWith(size: received, digest: digest.close());
+            // The bodies of a key are committed in the order they ended,
+            // whatever time the store takes to write and prepare each:
+            // the one that ended last is the one that stays. (Requests
+            // for one key that do not share a fetch: a reload, other
+            // headers.) Those before never wait for this one.
+            if (before.isNotEmpty && !await _settled(before)) {
+              // One of them is still not stored, and may be stored
+              // later: this body is not stored, so that the older body
+              // never replaces it. The next request fetches it again.
+              _log(
+                LogLevel.debug,
+                'Not stored: ${r.key} (a response for it that was read '
+                'before is not stored yet)',
+              );
+              await _discard(bodyWrite, writer!);
+            } else {
+              stored = await _commit(
+                writer!,
+                entry,
+                r,
+                generationAtEnd!,
+                keyGenerationAtEnd,
+                bodyWrite,
+              );
+            }
+          }
+        }
+        if (remembered != null && !_signedOutSince(r, authorized)) {
+          // A larger body is remembered as empty: the status is what
+          // saves the requests.
+          _rememberError(
+            r.key,
+            response,
+            received <= _maxRememberedErrorBody
+                ? remembered.takeBytes()
+                : Uint8List(0),
+            authorized: authorized,
+          );
+        }
+      } finally {
+        shared.close(stored: stored);
+        storedNow?.complete();
+        if (!completer.isCompleted) completer.complete();
+      }
+    }
+
     shared.onAbandoned = () {
       // Every participant left: stop the download.
       network.cancel();
       subscription?.cancel().ignore();
-      if (writing) unawaited(interrupted());
+      // Not once the stream ended: endOfBody ends the write then.
+      if (writing && !ended) {
+        if (declaredLength != null && received == declaredLength) {
+          // Every byte arrived, before the end of the stream: a whole
+          // body, stored as when the stream ends.
+          unawaited(endOfBody());
+          return;
+        }
+        unawaited(interrupted());
+      }
       if (!completer.isCompleted) completer.complete();
     };
     shared.complete(_Body(response, info));
     shared.bodyStarted = true;
+    // Every participant left before this point (the cache closed, or the
+    // one reader went, in the moment the response arrived): nothing
+    // called what stops the download, as it was not set yet.
+    if (shared.isAborted && !completer.isCompleted) {
+      shared.onAbandoned!();
+      // Until what it started has ended: for a body whose every byte had
+      // arrived (an empty one), that is the end of its write, which
+      // completes this. The body of the cancelled response is not
+      // listened to.
+      await completer.future;
+      return;
+    }
     if (completer.isCompleted) return;
     var paused = false;
     shared.onFlowChanged = () {
@@ -1788,80 +2216,49 @@ class NetCache {
             ? chunk.length
             : received - skip;
         _stats = _stats.add(networkBytes: fromNetwork);
-        if (writing) {
-          if (received > _largestBody) {
-            writing = false;
-            shared.stopStoring();
-            unawaited(_abortWriter(writer!));
-          } else {
-            try {
-              if (fromNetwork == chunk.length) {
-                writer!.add(chunk);
-              } else if (fromNetwork > 0) {
-                writer!.add(chunk.sublist(chunk.length - fromNetwork));
-              }
-              digest.add(chunk);
-            } on Object catch (error, stack) {
-              writing = false;
-              shared.stopStoring();
-              _reportError(
-                NetCacheStoreException('Writing to the cache failed', error),
-                stack,
-              );
-              unawaited(_abortWriter(writer!));
-            }
-          }
-        }
         if (remembered != null && received <= _maxRememberedErrorBody) {
           remembered.add(chunk);
         }
+        if (writing) {
+          if (received > _largestBody) {
+            unawaited(discardWrite());
+          } else if (_signedOutSince(r, entry.authorized)) {
+            // A second defence: the sign-out stopped the write already
+            // (see _stopAuthorizedWrites).
+            unawaited(bodyWrite.stop!());
+          } else {
+            // Queued before it is passed on, so that a partial body kept
+            // meanwhile (see interrupted) has it.
+            queued.add((chunk, fromNetwork));
+            queuedBytes += chunk.length;
+          }
+        }
+        // Passed on first, then written and digested (see store).
         shared.add(chunk);
+        if (writing && queued.isNotEmpty) {
+          // Awaited by onDone; store() reports its own errors.
+          storing ??= store()..ignore();
+          // Not for the chunk alone: a body that arrives whole ends its
+          // response, whatever its size.
+          if (!pausedForStore &&
+              queuedBytes - chunk.length > _maxQueuedStoreBytes) {
+            pausedForStore = true;
+            subscription?.pause();
+          }
+        }
       },
       onError: (Object error, StackTrace stack) {
+        // The body may be more than the body of the network response: a
+        // continued response reads the partial body first, and an error
+        // of that read leaves the network body unlistened. The response
+        // is cancelled, which gives the connection of that body back (a
+        // network body that failed itself has ended: nothing to do then).
+        network.cancel();
         if (writing) unawaited(interrupted());
         shared.addError(error, stack);
         if (!completer.isCompleted) completer.complete();
       },
-      onDone: () async {
-        try {
-          if (writing) {
-            writing = false;
-            final complete =
-                declaredLength == null || declaredLength == received;
-            if (!complete) {
-              _log(
-                LogLevel.warning,
-                'Incomplete body for ${r.key}: $received of $declaredLength '
-                'bytes; not stored',
-              );
-              writing = true;
-              await interrupted();
-            } else {
-              digest.close();
-              entry = entry.copyWith(
-                size: received,
-                digest: _digestOf(digestSink.value),
-              );
-              stored = await _commit(writer!, entry, r);
-            }
-          }
-          if (remembered != null && !_signedOutSince(r, authorized)) {
-            // A larger body is remembered as empty: the status is what
-            // saves the requests.
-            _rememberError(
-              r.key,
-              response,
-              received <= _maxRememberedErrorBody
-                  ? remembered.takeBytes()
-                  : Uint8List(0),
-              authorized: authorized,
-            );
-          }
-        } finally {
-          shared.close(stored: stored);
-          if (!completer.isCompleted) completer.complete();
-        }
-      },
+      onDone: endOfBody,
       cancelOnError: true,
     );
     await completer.future;
@@ -1873,15 +2270,29 @@ class NetCache {
     CacheWriter writer,
     CacheEntry partial,
     _Request r,
+    int generation,
+    int keyGeneration,
+    _BodyWrite write,
   ) async {
     // Before the lock: the writer may wait for a file (see
     // StagedCacheWriter).
     await finishWriting(writer);
     return _writeLock.run(() async {
-      if (_closed || _signedOutSince(r, partial.authorized)) {
-        await _abortWriter(writer);
+      // Compared and written under the lock, like a commit (see
+      // _afterSuperseding).
+      if (_closed ||
+          _signedOutSince(r, partial.authorized) ||
+          _supersededSince(partial.key, generation, keyGeneration)) {
+        _log(
+          LogLevel.debug,
+          'Not kept to continue later: ${partial.key} (the cache was '
+          'cleared or closes, the user signed out, or the response was '
+          'removed or replaced, since the download stopped)',
+        );
+        await _discardUnderLock(write, writer);
         return;
       }
+      write.underLock = true;
       try {
         if (await _store.keepPartial(writer, partial)) {
           _log(
@@ -1902,6 +2313,24 @@ class NetCache {
     });
   }
 
+  /// Discards [writer], the writer of [write]: once, whoever asks first
+  /// (a write that failed, a commit that is dropped, a sign-out).
+  Future<void> _discard(_BodyWrite write, CacheWriter writer) =>
+      write.discarding ??= _abortWriter(writer);
+
+  /// [_discard], under the write lock: for a commit or a keep that is
+  /// dropped, or that failed. The lock is not held for a writer that does
+  /// not end its abort, where another waits for the discard for a limited
+  /// time: a discard that a sign-out started already is not awaited here
+  /// (the sign-out waits for it), and neither is one of a cache that
+  /// closes (its [close] waits for every write to end, before it closes
+  /// the store).
+  Future<void> _discardUnderLock(_BodyWrite write, CacheWriter writer) {
+    if (write.discarding != null) return Future<void>.value();
+    final discarding = _discard(write, writer);
+    return _closed ? Future<void>.value() : discarding;
+  }
+
   Future<void> _abortWriter(CacheWriter writer) async {
     try {
       await writer.abort();
@@ -1919,15 +2348,39 @@ class NetCache {
     CacheWriter writer,
     CacheEntry entry,
     _Request r,
+    int generation,
+    int keyGeneration,
+    _BodyWrite write,
   ) async {
-    // Before the lock: the writer may wait for a file (see
-    // StagedCacheWriter).
-    await finishWriting(writer);
+    // A body that arrived whole is stored also while the cache closes
+    // (close waits for it before it closes the store), unless the user
+    // signed out, the cache was cleared, or its key was removed or stored
+    // by a method that did not wait for it, since.
+    bool dropped() =>
+        _storeClosing ||
+        _signedOutSince(r, entry.authorized) ||
+        _supersededSince(entry.key, generation, keyGeneration);
+    // Before the lock: the writer may wait for a file, and makes its
+    // files ready, so that the commit under the lock only records them
+    // (see StagedCacheWriter). Not for a body that is not stored.
+    if (dropped()) {
+      await finishWriting(writer);
+    } else {
+      await prepareCommit(writer, entry);
+    }
     return _writeLock.run(() async {
-      if (_closed || _signedOutSince(r, entry.authorized)) {
-        await _abortWriter(writer);
+      if (dropped()) {
+        // No change is reported, and what the writer prepared is deleted.
+        _log(
+          LogLevel.debug,
+          'Not stored: ${entry.key} (the cache was cleared or closes, the '
+          'user signed out, or the response was removed or replaced, since '
+          'it was read)',
+        );
+        await _discardUnderLock(write, writer);
         return null;
       }
+      write.underLock = true;
       try {
         final previous = await _store.get(entry.id);
         final siblings = await _store.variants(entry.key);
@@ -1959,13 +2412,13 @@ class NetCache {
       } on NetCacheStoreFullException catch (error) {
         // Expected when the browser's storage is used up: not an error.
         _log(LogLevel.info, 'Not stored: ${entry.key} ($error)');
-        await _abortWriter(writer);
+        await _discardUnderLock(write, writer);
       } on Object catch (error, stack) {
         _reportError(
           NetCacheStoreException('Storing ${entry.key} failed', error),
           stack,
         );
-        await _abortWriter(writer);
+        await _discardUnderLock(write, writer);
       }
       return null;
     });
@@ -2391,6 +2844,12 @@ class NetCache {
   /// with the same validators, or invalidates it when they differ
   /// (RFC 9111 4.3.5).
   Future<void> _applyHead(_Request r, NetworkResponse network) async {
+    _forgetError(r.key, network.response.statusCode);
+    // Also applied to a response for it that is still being stored. One
+    // that this does not see (the wait gave up, or it was read while this
+    // waited) is not stored: its validators may be other ones.
+    await _afterCommitsOf(r.key, 'The HEAD response for ${r.key}');
+    await _afterSuperseding(_supersede(r.key));
     final variants = await _guardStore(
       () => _store.variants(r.key),
       const <CacheEntry>[],
@@ -2427,6 +2886,7 @@ class NetCache {
     Map<String, String> headers,
     String marker,
   ) async {
+    await _afterSuperseding(_supersede(key));
     final variants = await _guardStore(
       () => _store.variants(key),
       const <CacheEntry>[],
@@ -2466,6 +2926,8 @@ class NetCache {
     }
     for (final key in targets) {
       _negative.remove(key);
+      // Not undone by a response for it that is still being stored.
+      await _afterCommitsOf(key, 'The invalidation of $key');
       await _removeKey(key, CacheChangeType.invalidated);
     }
   }
@@ -2487,6 +2949,10 @@ class NetCache {
   /// responses answer POST requests (see [CachePost]) gives the newest of
   /// them; a request gives only a response to GET.
   Future<CacheInfo?> peek(Object target) async {
+    _checkOpen();
+    // All of them: a commit of another key may evict this one.
+    await _afterCommits('peek');
+    // The cache may have closed meanwhile.
     _checkOpen();
     final entry = await _lookup(target);
     if (entry == null) return null;
@@ -2546,6 +3012,9 @@ class NetCache {
   /// [remove], [removeWhere] or [clearAuthorized] to remove entries.
   Future<List<CacheEntry>> entries() async {
     _checkOpen();
+    await _afterCommits('entries');
+    // The cache may have closed meanwhile.
+    _checkOpen();
     return _store.entries();
   }
 
@@ -2556,31 +3025,63 @@ class NetCache {
   /// The total size of the stored bodies in bytes.
   Future<int> totalBytes() async {
     _checkOpen();
+    await _afterCommits('totalBytes');
+    // The cache may have closed meanwhile.
+    _checkOpen();
     return _store.totalBytes();
   }
 
   /// The number of stored entries.
   Future<int> count() async {
     _checkOpen();
+    await _afterCommits('count');
+    // The cache may have closed meanwhile.
+    _checkOpen();
     return _store.entryCount();
   }
 
   /// Removes the stored responses for [target]: every variant of its key
   /// and, when [target] is a URL, the entries downloaded from that URL
-  /// under another key. Returns how many entries were removed.
+  /// under another key. Returns how many entries were removed. (Called
+  /// while a [clear] runs, the number returned and the number of changes
+  /// that [updates] receives depend on how far the clear has come; the two
+  /// calls together leave none of these entries.) A request for [target]
+  /// whose body is still arriving stores its response when it ends: cancel
+  /// it first, or call this again then.
   Future<int> remove(Object target) async {
     _checkOpen();
+    // Only when a body waits to be stored: with nothing to wait for, an
+    // await here still gives the turn back to the caller and runs the rest
+    // of this method in a microtask, so the synchronous part of a close()
+    // called right after this method would come before the check below
+    // (the call would fail as closed, and remove nothing).
+    if (_commitsWait) {
+      // All of them: a URL removes the entries stored under other keys too.
+      await _afterCommits('remove');
+      // The cache may have closed meanwhile.
+      _checkOpen();
+    }
     final key = keyFor(target);
-    _negative.remove(key);
-    var removed = await _removeKey(key, CacheChangeType.invalidated);
     final url = switch (target) {
       Uri() => target,
       http.BaseRequest() => target.url,
       String() => parseRequestUrl(target),
       _ => null,
     };
+    _negative.remove(key);
+    // The responses that are not stored yet, of the key and, for a URL, of
+    // the other keys that it was downloaded under (with a cacheKey): one
+    // pass of the lock for all of them.
+    final ofKey = _supersede(key);
+    final ofUrl = url != null && _supersedeUrl(url);
+    await _afterSuperseding(ofKey || ofUrl);
+    var removed = await _removeKey(
+      key,
+      CacheChangeType.invalidated,
+      superseded: true,
+    );
     if (url != null) {
-      // The entries stored under another key (with a cacheKey).
+      // The entries stored under another key.
       final text = url.toString();
       final normalized = normalizeUrl(url);
       removed += (await _removeMatching((entry) {
@@ -2603,6 +3104,14 @@ class NetCache {
   /// The entries are tested a slice at a time, returning to the event loop
   /// between slices.
   Future<int> removeWhere(bool Function(CacheEntry entry) test) async {
+    _checkOpen();
+    if (!await _afterCommits('removeWhere')) {
+      // None of the responses that it did not wait for is stored: [test]
+      // cannot be asked about them.
+      _cacheGeneration++;
+      await _afterSuperseding(true);
+    }
+    // The cache may have closed meanwhile.
     _checkOpen();
     final ids = await _guardStore(
       () => _store.findIds((_) => true),
@@ -2663,7 +3172,10 @@ class NetCache {
   }
 
   /// Removes the responses stored from authorized requests (see
-  /// [isAuthorized]). Returns how many entries were removed. [updates]
+  /// [isAuthorized]). Returns how many entries it asked the store to
+  /// remove (one whose removal failed is counted too: the error goes to
+  /// [onError]), with the responses of authorized requests that were read
+  /// and are not stored yet (see [clearAuthorizedKeys]). [updates]
   /// receives one [CacheChangeType.cleared] change with
   /// [CacheClearScope.authorized].
   ///
@@ -2671,7 +3183,64 @@ class NetCache {
   /// response for the previous user is not returned for the same URL (a
   /// server that sends `Vary: Authorization` keeps them apart on its own,
   /// but many do not). Authorized requests still in progress do not store
-  /// their responses.
+  /// their responses. Clear or replace the credentials before the call,
+  /// and start the requests of the next user when it has returned (see
+  /// Signing out in the README).
+  ///
+  /// A body of such a request that is being downloaded, or that was read
+  /// and is not stored yet, is no longer written from this call on, and
+  /// what was written of it (a temporary file of a `DiskStore`) is deleted
+  /// before this returns. Its readers get the rest of the body all the
+  /// same, except one that fell behind the others and would have read the
+  /// rest from the store: it fails. A file that a reader is still reading
+  /// stays until the reader has read it, or let go of it (with a response
+  /// whose body is never read and that the app still holds: until the
+  /// store is opened next; closing the cache does not delete that file):
+  /// the body of a stored response, and the part of an
+  /// earlier download that such a request continues. A response that
+  /// starts to arrive after the call is not written at all: its
+  /// [CacheInfo.isStored] is false, with [NotStoredReason.authorized].
+  /// If a store does not end the write of a body within [responseTimeout]
+  /// + [idleTimeout], this goes on without it: the temporary file is then
+  /// deleted when that write ends, or when the store is opened next. A
+  /// [close] that comes meanwhile ends this wait at once, and waits for
+  /// that write itself before it closes the store.
+  ///
+  /// Before it returns, it has the store write what is pending
+  /// (`CacheStore.flush`): a `DiskStore` writes its index and waits for
+  /// the files of the removed entries to be deleted, so that an app that
+  /// ends right afterwards does not find those responses at its next
+  /// start. When that fails (a full disk, or a directory whose owner file
+  /// cannot be read, for example), the error goes to [onError] like other
+  /// failures of the store (when a flush that the store had started by
+  /// itself met the failure first, the `onError` of the store gets it
+  /// instead, and this call returns without it), and the entries are
+  /// removed for the running app all the same. A `DiskStore` then still
+  /// deletes, by their names,
+  /// the files of those entries and the files of the versions that were
+  /// replaced and not yet deleted (those that those entries replaced, and
+  /// a response of an authorized request that another response replaced),
+  /// unless these cannot be deleted either. In that case (neither the
+  /// index written nor the files deleted), the store writes its index at
+  /// its next flush: it starts one by itself (after its `flushDelay`,
+  /// then at intervals that double, of 1 second at least and 60 seconds
+  /// at most, then when the store changes next), and [flush], another
+  /// call of this method and [close] start one at once (a [close] flushes
+  /// once, and once more when the index file fails during that flush;
+  /// when it fails during the second one too, the store closes without
+  /// its index written). An app that ends before one of them worked
+  /// still finds those responses at its next start. The part of an
+  /// interrupted download of such a request, which the store keeps to
+  /// continue the download, is removed too, and is not used any more
+  /// while the app
+  /// runs; when its files cannot be deleted, the store tries again at
+  /// each [flush] that the app calls, at the next call of this method and
+  /// when it closes (not at the flushes that the store starts by itself).
+  /// If the app ends while such a part is
+  /// still there, the next start finds it: a request for its URL may then
+  /// continue the download from it, when the server answers that it still
+  /// has the same version (the validator of the part, an `ETag` for
+  /// example).
   ///
   /// Does nothing in a [shared] cache, which stores only responses that
   /// may be returned to anyone.
@@ -2679,13 +3248,23 @@ class NetCache {
 
   /// Like [clearAuthorized], but returns the keys of the removed entries
   /// (one per entry), for layers that keep their own data by key, such as
-  /// decoded images.
+  /// decoded images. A response of an authorized request that was read
+  /// and is not stored yet (see [flush]) counts as an entry: its key is
+  /// returned, and it is not stored.
   Future<List<String>> clearAuthorizedKeys() async {
     _checkOpen();
     if (shared) return const [];
     _authorizedGeneration++;
     _negative.removeWhere((_, e) => e.authorized);
-    final removed = await _writeLock.run(() async {
+    // The responses of authorized requests that were read and are not
+    // stored yet, noted now: once they are dropped, nothing tells of them.
+    final notStored = [..._pendingAuthorized.keys];
+    // The bodies of authorized requests that are being downloaded are no
+    // longer written. No commit to wait for: the bodies of authorized
+    // requests that arrived and are not stored yet are not stored (see
+    // _signedOutSince), and the removal comes after those that are being
+    // stored, under the lock.
+    final removed = await _afterStoppingWrites(() async {
       for (final partial in await _guardStore(
         _store.partialBodies,
         const <CacheEntry>[],
@@ -2693,7 +3272,18 @@ class NetCache {
       )) {
         if (partial.authorized) await _removePartial(partial.key);
       }
-      return _removeMatching((entry) => entry.authorized, emitEach: false);
+      final removed = await _removeMatching(
+        (entry) => entry.authorized,
+        emitEach: false,
+      );
+      // And the responses of authorized requests that were read and
+      // were not stored yet: they are not stored (see _signedOutSince),
+      // and their callers have them all the same.
+      return [
+        ...removed,
+        for (final key in notStored)
+          if (!removed.contains(key)) key,
+      ];
     });
     _emit(
       const CacheChange(
@@ -2702,8 +3292,285 @@ class NetCache {
         scope: CacheClearScope.authorized,
       ),
     );
+    // Written before this returns: an app that ends right after it does
+    // not find, at its next start, a response of the user who signed out
+    // (one whose files could not be deleted yet, or the version before of
+    // an entry that was stored again and is not written yet). A failure
+    // goes to onError, like that of flush: the keys are still returned,
+    // for the layers that remove their own data by key.
+    await _guardStore(_store.flush, null, 'write the cache');
     return removed;
   }
+
+  /// The writes in progress of the bodies of authorized requests.
+  final _authorizedWrites = <_BodyWrite>{};
+
+  /// The writes of bodies that have not ended, of every request: from
+  /// the start of the delivery of the body until what its writer wrote is
+  /// committed, kept as a part, or gone (see `_BodyWrite.ended`). [close]
+  /// waits for them before it closes the store.
+  final _writes = <_BodyWrite>{};
+
+  /// Stops the writes of the bodies of authorized requests that are being
+  /// downloaded, and waits for what they wrote to be discarded (a
+  /// temporary file of a `DiskStore`). Their readers get the rest of each
+  /// body all the same.
+  ///
+  /// Called right after [_authorizedGeneration] changed, with nothing
+  /// awaited between: every write is stopped before another chunk
+  /// arrives, and a chunk that came later would not be written either
+  /// (see [_signedOutSince]). The wait is not longer than
+  /// [_afterCommits] waits, so that a writer that never ends does not
+  /// hold the sign-out: its temporary file then goes when the writer
+  /// ends, or when the store is opened next.
+  Future<void> _stopAuthorizedWrites() async {
+    if (_authorizedWrites.isEmpty) return;
+    // Those whose stop has not ended.
+    final stopping = {..._authorizedWrites};
+    final stopped = [
+      for (final write in stopping.toList())
+        write.stopNow().whenComplete(() => stopping.remove(write)),
+    ];
+    // Until the limit, or until the cache closes (see
+    // _afterStoppingWrites). The timer of the limit ends with the wait.
+    final limit = Completer<void>();
+    final timer = Timer(responseTimeout + idleTimeout, limit.complete);
+    final bool stoppedAll;
+    try {
+      stoppedAll = await _within(
+        Future.any([limit.future, _closing.future]),
+        Future.wait(stopped),
+      );
+    } finally {
+      timer.cancel();
+    }
+    if (!stoppedAll && !_closing.isCompleted) {
+      // Not waited for again by the next sign-out: what they wrote is
+      // discarded when they end, or when the store is opened next.
+      _authorizedWrites.removeAll(stopping);
+      _log(
+        LogLevel.warning,
+        'A write of the body of an authorized request did not stop within '
+        '${(responseTimeout + idleTimeout).inSeconds} s; what it wrote is '
+        'discarded when it ends',
+      );
+    }
+  }
+
+  /// Completes when [close] starts. Synchronously: what waits for it does
+  /// not depend on the microtasks of the zone the cache was made in
+  /// (which no longer run when that zone was the fake clock of a test
+  /// that ended).
+  final _closing = Completer<void>.sync();
+
+  /// The sign-outs that wait for the writes they stopped, and have not put
+  /// their removal in the queue of the write lock yet.
+  final _signOutsStarting = <Future<void>>{};
+
+  /// What [clearAuthorizedKeys] and [clear] do to the store: stops the
+  /// writes of authorized downloads (see [_stopAuthorizedWrites]), then
+  /// runs [removal] under the write lock.
+  ///
+  /// A [close] meanwhile ends the wait for the stopped writes at once, and
+  /// waits until the removal is in the queue of the lock: it closes the
+  /// store under the lock, so after the removal. A sign-out that was
+  /// called before the cache closed removes what is stored (unless its
+  /// removal is not in that queue within the limit of the close: see
+  /// [close]). The close waits for what the stopped writers were
+  /// discarding, in place of the sign-out.
+  Future<T> _afterStoppingWrites<T>(Future<T> Function() removal) async {
+    final queued = Completer<void>();
+    _signOutsStarting.add(queued.future);
+    final Future<T> removing;
+    try {
+      await _stopAuthorizedWrites();
+      removing = _writeLock.run(removal);
+    } finally {
+      _signOutsStarting.remove(queued.future);
+      queued.complete();
+    }
+    return removing;
+  }
+
+  /// The commits of bodies whose readers have them already (see
+  /// [_SharedFetch.closeReaders]), by cache key.
+  final _pendingCommits = <String, _PendingKey>{};
+
+  /// The number of keys with a body that is not stored yet.
+  @internal
+  @visibleForTesting
+  int get debugPendingKeys => _pendingCommits.length;
+
+  /// The number of writes of bodies that have not ended.
+  @internal
+  @visibleForTesting
+  int get debugWrites => _writes.length;
+
+  /// How many of [_pendingCommits] are bodies of authorized requests, by
+  /// cache key: [clearAuthorizedKeys] returns these keys too.
+  final _pendingAuthorized = <String, int>{};
+
+  /// Notes [commit], of a body of [key] downloaded from [url], until it
+  /// ends. Returns the generation of the key (see [_supersededSince]).
+  int _trackCommit(
+    String key,
+    Uri url,
+    Future<Object?> commit, {
+    bool authorized = false,
+  }) {
+    final pending = _pendingCommits.putIfAbsent(key, _PendingKey.new);
+    if (authorized) {
+      _pendingAuthorized[key] = (_pendingAuthorized[key] ?? 0) + 1;
+    }
+    late final Future<void> tracked;
+    tracked = commit.then<void>((_) {}, onError: (Object _) {}).whenComplete(
+      () {
+        pending.commits.remove(tracked);
+        if (pending.commits.isEmpty &&
+            identical(_pendingCommits[key], pending)) {
+          _pendingCommits.remove(key);
+        }
+        if (authorized) {
+          final left = _pendingAuthorized[key]! - 1;
+          if (left == 0) {
+            _pendingAuthorized.remove(key);
+          } else {
+            _pendingAuthorized[key] = left;
+          }
+        }
+      },
+    );
+    pending.commits[tracked] = url;
+    return pending.generation;
+  }
+
+  /// Waits for [commits], for the time [_afterCommits] waits at most.
+  /// Returns whether they all ended: false when it gave up.
+  Future<bool> _settled(List<Future<void>> commits) async {
+    if (commits.isEmpty) return true;
+    var settled = true;
+    await Future.wait(commits).timeout(
+      responseTimeout + idleTimeout,
+      onTimeout: () {
+        settled = false;
+        return const [];
+      },
+    );
+    return settled;
+  }
+
+  /// Waits for [commits] like [_settled], and logs when it gave up.
+  Future<bool> _waited(
+    List<Future<void>> commits,
+    String what,
+    LogLevel gaveUp,
+  ) async {
+    final settled = await _settled(commits);
+    if (!settled) {
+      _log(
+        gaveUp,
+        '$what did not wait longer than '
+        '${(responseTimeout + idleTimeout).inSeconds} s for the responses '
+        'that were read and are not stored yet',
+      );
+    }
+    return settled;
+  }
+
+  /// Whether a body that arrived is not stored yet.
+  bool get _commitsWait =>
+      _pendingCommits.values.any((pending) => pending.commits.isNotEmpty);
+
+  /// Waits for the bodies that arrived to be stored, so that a method that
+  /// reads or changes the store after a response was read sees its body
+  /// (and is not undone by a commit that ends later).
+  /// Not longer than a request that joins a running fetch waits, so that
+  /// a store that never ends a commit does not hold the cache. Returns
+  /// false when it gave up (logged for [what], at the level [gaveUp]): what
+  /// a method that removes responses does about the bodies that are still
+  /// not stored then, see [_afterSuperseding].
+  Future<bool> _afterCommits(String what, {LogLevel gaveUp = LogLevel.info}) =>
+      _waited(
+        [for (final pending in _pendingCommits.values) ...pending.commits.keys],
+        what,
+        gaveUp,
+      );
+
+  /// Like [_afterCommits], for the bodies of [key] only: a request for it
+  /// that comes once a response was read is answered from the store.
+  ///
+  /// Whatever reads or changes the stored responses of a key because of a
+  /// response waits for it first: a request for the key (see [_get]), a
+  /// 404 or 410, a request with an unsafe method, a HEAD. (The 304 of a
+  /// request is applied by that request, which waited when it started.)
+  Future<bool> _afterCommitsOf(String key, String what) =>
+      _waited([...?_pendingCommits[key]?.commits.keys], what, LogLevel.info);
+
+  /// The generation of the whole cache: advanced by [clear], and by a
+  /// [removeWhere] that gave up waiting (see [_afterSuperseding]).
+  int _cacheGeneration = 0;
+
+  /// Whether what a download left to store (its body, or the part kept to
+  /// continue it) must not be stored any more. [generation] and
+  /// [keyGeneration] are the generations of the cache and of [key] when
+  /// the download ended (see [_trackCommit]): the cache was cleared, or
+  /// the responses of the key were removed or stored by a method that did
+  /// not wait for the download, if one of them changed since. Such a
+  /// method neither waits for the download nor is undone by it.
+  ///
+  /// The generation of a key lasts as long as a body of the key is not
+  /// stored yet, and is compared only meanwhile.
+  bool _supersededSince(String key, int generation, int keyGeneration) =>
+      generation != _cacheGeneration ||
+      _pendingCommits[key]?.generation != keyGeneration;
+
+  /// The responses of [key] that were read and are not stored yet are not
+  /// stored: its stored responses are removed, or stored by the caller.
+  /// Returns whether there was one (nothing to do otherwise). A caller
+  /// that removes goes on with [_afterSuperseding].
+  bool _supersede(String key) {
+    final pending = _pendingCommits[key];
+    if (pending == null) return false;
+    pending.generation++;
+    return true;
+  }
+
+  /// [_supersede], for every key with a response downloaded from [url]
+  /// (see [remove]).
+  bool _supersedeUrl(Uri url) {
+    final text = url.toString();
+    final normalized = normalizeUrl(url);
+    var superseded = false;
+    for (final pending in _pendingCommits.values) {
+      if (pending.commits.values.any(
+        (from) => from.toString() == text || normalizeUrl(from) == normalized,
+      )) {
+        pending.generation++;
+        superseded = true;
+      }
+    }
+    return superseded;
+  }
+
+  /// What a method that removes stored responses does once it changed a
+  /// generation (see [_supersede]), before it reads or removes anything in
+  /// the store: when a body was not stored yet ([superseded]), it takes
+  /// the write lock once. With no such body there is nothing to wait for.
+  ///
+  /// In this order: the generation, the lock, the removal. A commit takes
+  /// the lock, compares the generations, then writes. One that compared
+  /// before the generation changed may be writing: the lock is free again
+  /// once it has ended, and the removal that follows removes what it
+  /// stored. A commit that takes the lock later, of a body that ended
+  /// before the generation changed, sees the change and does not store.
+  /// The other way round (the lock, then the generation), a commit that
+  /// takes the lock in between would pass its comparison, and write after
+  /// the removal: the removed response would be back.
+  ///
+  /// The wait for the lock has no limit, like that of [put] and [clear]:
+  /// with one, the commit that is writing would end after the removal.
+  Future<void> _afterSuperseding(bool superseded) =>
+      superseded ? _writeLock.run(() async {}) : Future<void>.value();
 
   /// The version of [entry]: an entry stored again with the same id is
   /// another version.
@@ -2718,14 +3585,69 @@ class NetCache {
   /// Removes every entry, including the files of a disk store. [updates]
   /// receives one [CacheChangeType.cleared] change with
   /// [CacheClearScope.all]. As with [clearAuthorized], authorized requests
-  /// still in progress do not store their responses.
+  /// still in progress do not store their responses, and the bodies of such
+  /// requests that are being downloaded are no longer written. A response
+  /// that ended before the clear and is not stored yet (see [flush]) is not
+  /// stored either, nor is the part of an interrupted download kept to
+  /// continue it. A [put] in progress stores its entry after the clear,
+  /// and so does a request that is not authorized and whose body is
+  /// still arriving: its response is stored when it ends.
+  /// When this signs a user out, the order of [clearAuthorized] holds:
+  /// the credentials cleared or replaced before the call, the requests of
+  /// the next user started when it has returned.
+  ///
+  /// When the store cannot be emptied (whatever the store and the reason:
+  /// a `DiskStore` that cannot tell whose its directory is or cannot write
+  /// its index, a store of your own that throws), this throws what the
+  /// store threw, and [onError] does not get it as well. The responses of
+  /// authorized requests are removed all the same, as [clearAuthorized]
+  /// removes them, and [updates] receives the change of a
+  /// [clearAuthorized] ([CacheClearScope.authorized]) instead of that of a
+  /// clear: an app that calls this when the user signs out leaves none of
+  /// them for the next user while it runs (a [close] that is called
+  /// meanwhile closes the store after that removal). When that removal
+  /// fails too, its failure is logged. A `DiskStore` whose directory
+  /// cannot be written at all leaves its files as they are: if the app
+  /// ends before the directory can be written again, the next start may
+  /// find those responses again. Call this again then.
+  ///
+  /// A `DiskStore` that empties itself and cannot delete some of its files
+  /// (they are in use, or the directory refuses) still returns. The files
+  /// of its entries are not read any more, now or at the next start, and
+  /// are deleted when the store is opened next. The
+  /// part of an interrupted download, which the store keeps to continue
+  /// the download, is not used any more while the app runs, and the store
+  /// tries again to delete it at each [flush] that the app calls, at a
+  /// [clearAuthorized] and when it closes (not at the flushes that the
+  /// store starts by itself). If the
+  /// app ends while such a part is still there, the next start finds it:
+  /// a request for its URL may then continue the download from it, when
+  /// the server answers that it still has the same version (the validator
+  /// of the part, an `ETag` for example). The store's own `onError` and
+  /// log (those of the `DiskStore`, not [onError] of the cache) get one
+  /// report with the number of the files. When the clear fails instead
+  /// (the store cannot write its index either), that number is in the
+  /// log of the store only; the clear that succeeds later reports how
+  /// many are left then.
   Future<void> clear() async {
     _checkOpen();
     // Like clearAuthorized: authorized requests in progress do not store.
     _authorizedGeneration++;
+    // Nor do the downloads that ended and are not stored yet (see
+    // _supersededSince): nothing to wait for.
+    _cacheGeneration++;
     _negative.clear();
     _protected.clear();
-    await _writeLock.run(_store.clear);
+    await _afterStoppingWrites(() async {
+      try {
+        await _store.clear();
+      } on Object {
+        // In the same turn of the lock: a close that was called meanwhile
+        // closes the store after this, as it does after the clear.
+        await _removeAuthorizedAfterFailedClear();
+        rethrow;
+      }
+    });
     _emit(
       const CacheChange(
         key: null,
@@ -2735,8 +3657,69 @@ class NetCache {
     );
   }
 
+  /// What [clear] does when the store could not be emptied, under the
+  /// write lock that it holds: removes the stored responses of authorized
+  /// requests, as [clearAuthorizedKeys] does (their writes were stopped by
+  /// the clear already), and tells the same change. Also when the cache
+  /// was closed meanwhile: the store closes after this (see
+  /// [_afterStoppingWrites]). The caller of [clear] gets the failure of
+  /// the store, so nothing here goes to [onError]: what fails (a removal,
+  /// each of which is tried, or the write that follows, often for the
+  /// same reason as the clear) is logged once.
+  Future<void> _removeAuthorizedAfterFailedClear() async {
+    if (shared) return;
+    var failures = 0;
+    Object? firstError;
+    StackTrace? firstStack;
+    Future<T?> attempt<T>(Future<T> Function() operation) async {
+      try {
+        return await operation();
+      } on Object catch (error, stack) {
+        failures++;
+        firstError ??= error;
+        firstStack ??= stack;
+        return null;
+      }
+    }
+
+    final partials = await attempt(_store.partialBodies) ?? const [];
+    for (final partial in partials) {
+      if (partial.authorized) {
+        await attempt(() => _store.removePartial(partial.key));
+      }
+    }
+    final ids =
+        await attempt(() => _store.findIds((entry) => entry.authorized)) ??
+        const [];
+    for (final id in ids) {
+      await attempt(() => _store.remove(id));
+    }
+    _emit(
+      const CacheChange(
+        key: null,
+        type: CacheChangeType.cleared,
+        scope: CacheClearScope.authorized,
+      ),
+    );
+    // Written, as after clearAuthorized: an app that ends right after
+    // this does not find those responses at its next start.
+    await attempt(_store.flush);
+    if (failures > 0) {
+      _log(
+        LogLevel.warning,
+        'After a clear that failed, the responses of authorized requests '
+        'could not all be removed, or the removal could not be written '
+        '(failed steps: $failures; the first failure follows)',
+        error: firstError,
+        stackTrace: firstStack,
+      );
+    }
+  }
+
   /// Stores [bytes] as the response for [target] (a key or a URL), for example
-  /// an image just uploaded, so that it is not downloaded again.
+  /// an image just uploaded, so that it is not downloaded again. The entry
+  /// is not marked as the response of an authorized request, also when it
+  /// replaces one that was: [clearAuthorized] leaves it.
   ///
   /// It is stored as a [statusCode] (200) response with `Date` (now) and
   /// `Cache-Control: max-age` set to [freshFor] (whole seconds, rounded down);
@@ -2777,6 +3760,9 @@ class NetCache {
     String? fileExtension,
   }) async {
     _checkOpen();
+    await _afterCommits('put');
+    // The cache may have closed meanwhile.
+    _checkOpen();
     final key = keyFor(target);
     final recordedUrl =
         url ??
@@ -2810,8 +3796,7 @@ class NetCache {
           fileExtensionFor(stored['content-type'], recordedUrl),
     );
     final writer = await _store.openWrite(entry);
-    final digestSink = _DigestSink();
-    final digest = sha256.startChunkedConversion(digestSink);
+    final digest = BodyDigest();
     var size = 0;
     try {
       await for (final chunk in body) {
@@ -2829,16 +3814,19 @@ class NetCache {
       await _abortWriter(writer);
       rethrow;
     }
-    digest.close();
-    entry = entry.copyWith(size: size, digest: _digestOf(digestSink.value));
+    entry = entry.copyWith(size: size, digest: digest.close());
     late CacheEntry committed;
-    // Before the lock: the writer may wait for a file (see
-    // StagedCacheWriter).
-    await finishWriting(writer);
+    // Before the lock: the writer may wait for a file, and makes its
+    // files ready (see StagedCacheWriter).
+    await prepareCommit(writer, entry);
     await _writeLock.run(() async {
       final CacheEntry? previous;
       try {
         _checkOpen();
+        // A response for the key that was read before and is not stored
+        // yet does not replace this one later. Under the lock: a commit
+        // before this one has ended, and the next one compares.
+        _supersede(key);
         previous = await _store.get(entry.id);
         committed = await writer.commit(_withEvictionTime(entry));
       } on Object {
@@ -2877,6 +3865,9 @@ class NetCache {
   /// Runs automatically in small steps (first a minute after the cache is
   /// first used, then every few hours); call it to run it now.
   Future<void> trim() async {
+    _checkOpen();
+    await _afterCommits('trim');
+    // The cache may have closed meanwhile.
     _checkOpen();
     final running = _trimming;
     if (running != null) return running;
@@ -2980,6 +3971,19 @@ class NetCache {
   /// loop (0.5 ms; one step of the store can take as long again).
   static const _sliceMicroseconds = 500;
 
+  /// The most bytes written and digested between two checks of the time
+  /// of a slice.
+  static const _storePieceBytes = 64 * 1024;
+
+  /// The fewest bytes written and digested before the download returns to
+  /// the event loop: a body smaller than this (most images) is stored at
+  /// once, with no timer, which a test with a fake clock would have to run.
+  static const _storeSliceMinBytes = 512 * 1024;
+
+  /// The most bytes of a download that may wait to be written and digested
+  /// before the download pauses.
+  static const _maxQueuedStoreBytes = 16 * 1024 * 1024;
+
   /// The earliest time there is.
   static final _beforeAnyTime = DateTime.fromMillisecondsSinceEpoch(
     -8640000000000000,
@@ -2997,6 +4001,8 @@ class NetCache {
     _lastTrim = time;
     unawaited(
       trim().catchError((Object error, StackTrace stack) {
+        // Closed while it waited for a body to be stored: not an error.
+        if (_closed) return;
         _reportError(
           NetCacheStoreException('Trimming the cache failed', error),
           stack,
@@ -3146,8 +4152,20 @@ class NetCache {
     return _store.keepsEvictionOrder ? needed.clamp(32, 64) : max(32, needed);
   }
 
-  /// Writes pending metadata (such as access times) to the store.
+  /// Waits for the responses whose body arrived to be stored, then writes
+  /// pending metadata (such as access times) to the store.
+  ///
+  /// A response ends once its whole body arrived; the body is stored right
+  /// after. The methods of the cache that read or change single entries,
+  /// and the next requests for the same response, wait for it ([clear] and
+  /// [clearAuthorized] do not: such a body is then not stored; for
+  /// [clearAuthorized], one of an authorized request); call this before
+  /// using [store] directly. It waits for about [responseTimeout] +
+  /// [idleTimeout] at most.
   Future<void> flush() async {
+    if (_closed) return;
+    await _afterCommits('flush', gaveUp: LogLevel.warning);
+    // The cache may have closed meanwhile.
     if (_closed) return;
     await _guardStore(_store.flush, null, 'write the cache');
   }
@@ -3192,19 +4210,118 @@ class NetCache {
 
   /// Cancels every request in progress, stops background work, and closes
   /// the store and the HTTP client this cache created. Requests in
-  /// progress fail with [NetCacheCancelledException].
+  /// progress fail with [NetCacheCancelledException]. Bodies that arrived
+  /// whole are still stored: it waits up to 5 seconds for them before it
+  /// closes the store, and those not stored by then are dropped.
+  ///
+  /// Wait for your own calls in progress ([remove], [removeWhere] and the
+  /// like) before you call this: one that is still at work may fail with
+  /// a [StateError], and what it removes once a `DiskStore` began to
+  /// write for the last time (while it writes, or afterwards, while it
+  /// waits for its files to be deleted) may not be written (see
+  /// `DiskStore.close`).
+  ///
+  /// Before it closes the store, it waits for every discard in progress,
+  /// and for every part of a cancelled download that was being kept,
+  /// within the same 5 seconds: what the downloads that it cancelled
+  /// wrote, and what a sign-out ([clearAuthorized], [clear]) that it cut
+  /// short was discarding, is gone when it returns (the temporary files
+  /// of a `DiskStore`). With a store that does not end a discard, it
+  /// closes the store after the 5 seconds, with a warning in the log, and
+  /// what was written goes when the discard ends, or when the store is
+  /// opened next. A [clearAuthorized] or [clear] in progress removes
+  /// what is stored before the store closes; if it has not come to that
+  /// within the 5 seconds (one that was called under the fake clock of a
+  /// test that no longer runs, for example), the store closes with a
+  /// warning in the log, and responses of authorized requests may still
+  /// be stored: call [clearAuthorized] again when the cache is opened
+  /// next.
+  ///
+  /// What is not covered: a discard that started under the cache's write
+  /// lock before the close holds that lock while it lasts, so a store
+  /// that never ends it keeps the cache from closing, as a store whose
+  /// commit never ends does. Such a discard is that of a response which
+  /// [clear], [clearAuthorized], or a method or response that removes or
+  /// replaces it, kept from being stored; of a response whose commit
+  /// failed; and of a [put] or [putStream] that waited for the lock when
+  /// the cache closed.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _closing.complete();
+    // One limit for every wait below.
+    final limit = Completer<void>();
+    final timer = Timer(const Duration(seconds: 5), limit.complete);
+    try {
+      await _closeWithin(limit.future);
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  Future<void> _closeWithin(Future<void> limit) async {
     for (final ref in _aborts) {
       final completer = ref.target;
       if (completer != null && !completer.isCompleted) completer.complete();
     }
     _aborts.clear();
     _limiter.failWaiting(NetCacheCancelledException());
-    final pending = [for (final shared in _inFlight.values) shared.done];
-    await Future.wait(pending)
-        .timeout(const Duration(seconds: 5), onTimeout: () => const []);
+    final pending = [
+      for (final shared in _inFlight.values) shared.done,
+      // Bodies that arrived whole, some of fetches not shared, are stored.
+      for (final key in _pendingCommits.values) ...key.commits.keys,
+    ];
+    if (!await _within(limit, Future.wait(pending))) {
+      _log(
+        LogLevel.warning,
+        'close did not wait longer than 5 s for the requests in progress '
+        'and the responses that were read and are not stored yet; these '
+        'are not stored',
+      );
+    }
+    // Every write ends before the store closes: what the downloads that
+    // this close cancelled wrote is discarded (at once, or, for a part
+    // that would have been kept, at its turn under the lock, which does
+    // not wait for the discard: see _discardUnderLock), and so is what a
+    // sign-out was discarding when this close ended its wait. For what is
+    // left of the limit.
+    final writes = [..._writes];
+    if (!await _within(
+          limit,
+          Future.wait([for (final write in writes) write.ended]),
+        ) &&
+        // Not for a body that still waits to be stored: the warning above
+        // was about it.
+        writes.any((w) => w.discarding != null || w.keeping != null)) {
+      _log(
+        LogLevel.warning,
+        'close did not wait longer than 5 s for the store to discard what '
+        'the cancelled downloads wrote; it goes when the discards end, or '
+        'when the store is opened next',
+      );
+    }
+    // The sign-outs in progress remove what is stored before the store
+    // closes (see _afterStoppingWrites): this waits until each has its
+    // removal in the queue of the lock, ahead of the close of the store
+    // below. Without it the order would rest on how many microtasks each
+    // side takes, and on their zones: a sign-out that was called in a
+    // zone whose microtasks run later than those of this close (under the
+    // fake clock of a test, for example), with no write to stop, would
+    // queue its removal after the close of the store, and find nothing.
+    // Within the limit, like the other waits: a sign-out whose zone no
+    // longer runs never queues its removal.
+    while (_signOutsStarting.isNotEmpty) {
+      if (!await _within(limit, Future.wait([..._signOutsStarting]))) {
+        _log(
+          LogLevel.warning,
+          'close did not wait longer than 5 s for a clearAuthorized or clear '
+          'in progress to remove what is stored: responses of authorized '
+          'requests may still be stored; call clearAuthorized again when '
+          'the cache is opened next',
+        );
+        break;
+      }
+    }
     await _writeLock.run(() async {
       _storeClosing = true;
       try {
@@ -3219,6 +4336,14 @@ class NetCache {
     await _changes.close();
     if (_ownsClient) _client?.close();
     _client = null;
+  }
+
+  /// Waits for [work], until [limit] completes at most; whether [work]
+  /// ended.
+  Future<bool> _within(Future<void> limit, Future<void> work) async {
+    var ended = false;
+    await Future.any([work.then((_) => ended = true), limit]);
+    return ended;
   }
 
   // ---------------------------------------------------------------------
@@ -3429,7 +4554,14 @@ class NetCache {
     return sie == null ? null : fr.freshUntil.add(sie);
   }
 
-  Future<int> _removeKey(String key, CacheChangeType type) async {
+  Future<int> _removeKey(
+    String key,
+    CacheChangeType type, {
+    bool superseded = false,
+  }) async {
+    // A response for the key that was read and is not stored yet is not
+    // stored after this ([superseded]: the caller saw to it).
+    if (!superseded) await _afterSuperseding(_supersede(key));
     final variants = await _guardStore(
       () => _store.variants(key),
       const <CacheEntry>[],
@@ -3455,6 +4587,17 @@ class NetCache {
       return null;
     }
     return remembered;
+  }
+
+  /// Drops the remembered 404 or 410 of [key] when its origin answers a
+  /// request that may write to the cache with [status]: the remembered
+  /// answer says that the URL is not there, and any other answer than a
+  /// 404, a 410 (which replaces it once it is read, when it is remembered
+  /// too) or a server error, which says nothing about the URL, takes its
+  /// place, whether it is stored or not. (A 404 or 410 that is still
+  /// arriving then is remembered once it was read: its body ended last.)
+  void _forgetError(String key, int status) {
+    if (status != 404 && status != 410 && status < 500) _negative.remove(key);
   }
 
   void _rememberError(
@@ -3750,6 +4893,116 @@ final class _NoStandIn {
 
 /// One network fetch shared by the identical requests that arrive before
 /// its response headers.
+/// The bodies of a key whose readers have them already (see
+/// `_SharedFetch.closeReaders`) and that are not stored yet.
+final class _PendingKey {
+  /// Advanced by what removes or stores the responses of the key without
+  /// waiting for these bodies, which are then not stored (see
+  /// `NetCache._supersededSince`).
+  int generation = 0;
+
+  /// The commits of the bodies, each with the URL its body came from.
+  final commits = <Future<void>, Uri>{};
+}
+
+/// The write of a body to the store, from before its writer opens until
+/// the body is committed, kept as the part of an interrupted download, or
+/// discarded.
+///
+/// The rule for the body of an authorized request: from before its writer
+/// opens until what the writer wrote is committed, kept as a part, or
+/// gone (its discard has ended), the write is in the set that a sign-out
+/// stops and waits for (`NetCache._authorizedWrites`; it leaves the set at
+/// the end of `NetCache._deliverBody`, or when a sign-out gave up on it,
+/// see below). A sign-out leaves alone
+/// only a commit, or the keep of a part, that passed its check under the
+/// write lock: the removal of the sign-out comes after it under the lock,
+/// and removes what it stored. The wait of a sign-out has a limit: a write
+/// whose discard has not ended by then is forgotten, and what it wrote
+/// goes when the discard ends, or when the store is opened next.
+///
+/// The ways a write ends, each of which keeps the rule: the writer does
+/// not open (nothing was written); it is discarded once it is open, as the
+/// user signed out meanwhile; it is discarded while the body arrives (a
+/// write that failed, a body too large, a sign-out); the readers leave or
+/// the network fails, and it is discarded or kept as a part; the body ends
+/// and it is committed, or dropped at its commit; the cache closes, which
+/// cancels the download.
+///
+/// The rule of `close`: before it closes the store, it waits for every
+/// write to end ([ended]: the discards in progress, also those that a
+/// sign-out started, and the keeps of the parts of the downloads that it
+/// cancelled, which are dropped at their turn under the lock), within
+/// its 5 seconds; a discard under the lock of a cache that closes does
+/// not hold the lock (`NetCache._discardUnderLock`).
+///
+/// The states of a write, as cases of the rule:
+///
+/// 1. not opened, as the response has not come: never opened (the
+///    request sees that the user signed out);
+/// 2. opening: discarded once it is open ([opened]);
+/// 3. written, as the body arrives: stopped and discarded ([stop]);
+/// 4. the body ended, and its commit is not under the write lock yet (its
+///    files are made ready, it waits for an older body of its key, or it
+///    waits for the lock): discarded ([stop]);
+/// 5. its commit writes under the lock ([underLock]): left alone;
+/// 6. the part of an interrupted download is kept ([keeping]): as 4
+///    before the lock, as 5 under it;
+/// 7. being discarded already ([discarding]), while the body is still
+///    delivered: the same discard;
+/// 8. being discarded, after the delivery ended (the readers left, the
+///    network failed, a write failed): the same discard ([settled]).
+///
+/// The sign-out waits for the discard in 2, 3, 4, 6, 7 and 8. The tests of
+/// test/sign_out_test.dart follow this list.
+final class _BodyWrite {
+  /// Stops the write and discards what was written, unless it is being
+  /// stored under the write lock; set once the writer is open.
+  Future<void> Function()? stop;
+
+  final _opened = Completer<void>();
+
+  /// The writer is open, or it was discarded because the user signed out
+  /// while it opened.
+  void opened() {
+    if (!_opened.isCompleted) _opened.complete();
+  }
+
+  /// The discard of the writer, once it was asked (see
+  /// `NetCache._discard`).
+  Future<void>? discarding;
+
+  /// Whether the commit of the body, or the keep of its part, passed its
+  /// check under the write lock: it writes to the store, and is no longer
+  /// stopped.
+  bool underLock = false;
+
+  /// The keep of the part of an interrupted download, which can go on
+  /// after the delivery of the body ended.
+  Future<void>? keeping;
+
+  /// Completes once neither [keeping] nor [discarding] goes on: what the
+  /// writer wrote is kept, or gone.
+  Future<void> settled() async {
+    final keeping = this.keeping;
+    if (keeping != null) await keeping;
+    final discarding = this.discarding;
+    if (discarding != null) await discarding;
+  }
+
+  /// Stops the write; completes once what was written is discarded.
+  Future<void> stopNow() => stop?.call() ?? _opened.future;
+
+  final _ended = Completer<void>();
+
+  /// Completes once the delivery of the body ended and [settled]
+  /// completed: nothing of the write goes on.
+  Future<void> get ended => _ended.future;
+
+  /// The write ended (see [ended]).
+  void end() => _ended.complete();
+}
+
 final class _SharedFetch {
   _SharedFetch(this.key);
 
@@ -3840,7 +5093,12 @@ final class _SharedFetch {
   }
 
   _Participant join(Future<void> abort, Uri url) {
-    final participant = _Participant(this, url);
+    // The participant holds the signal that cancels it: the cache holds it
+    // weakly (see NetCache._combineAbort), and the request of a reader
+    // that joined the download of another one is gone once it has its
+    // response. Without this, `close` could not cancel that reader after
+    // a garbage collection.
+    final participant = _Participant(this, url, abort);
     _participants.add(participant);
     abort.then((_) => participant.cancel());
     return participant;
@@ -3878,6 +5136,18 @@ final class _SharedFetch {
     _participants.clear();
   }
 
+  /// Ends the streams of the readers once the whole body arrived, before it
+  /// is stored. Those that fell behind stay: they read the rest from the
+  /// store once [close] tells what was stored.
+  void closeReaders() {
+    if (_closed) return;
+    _closed = true;
+    for (final p in _participants.toList()) {
+      p._close();
+    }
+    _participants.removeWhere((p) => p._finished);
+  }
+
   void close({CacheEntry? stored}) {
     _setStored(stored);
     if (_closed) return;
@@ -3908,7 +5178,7 @@ final class _SharedFetch {
 }
 
 final class _Participant {
-  _Participant(this._shared, this._url) {
+  _Participant(this._shared, this._url, this._abort) {
     _controller = StreamController<List<int>>(
       onCancel: () {
         _rest?.cancel().ignore();
@@ -3934,6 +5204,11 @@ final class _Participant {
 
   final _SharedFetch _shared;
   final Uri _url;
+
+  /// The signal that cancels this participant, held here so that it
+  /// lasts as long as the participant (see [_SharedFetch.join]).
+  // ignore: unused_field
+  final Future<void> _abort;
   final _outcome = Completer<_Outcome>();
   late final StreamController<List<int>> _controller;
   bool _finished = false;
@@ -4145,15 +5420,24 @@ final class _DigestSink implements Sink<Digest> {
   void close() {}
 }
 
-/// Runs asynchronous operations one at a time.
+/// Runs asynchronous operations one at a time, in the order of the calls.
 final class _Lock {
-  Future<void> _last = Future.value();
+  /// The end of the last operation that runs or waits; null while the lock
+  /// is free. No future is kept from one use to the next: one that
+  /// completed in another zone (that of a test with a fake clock that
+  /// ended, or the zone the cache was made in) would start the next
+  /// operation with the microtasks of that zone, which may never run.
+  Future<void>? _last;
 
   Future<T> run<T>(Future<T> Function() operation) {
-    final previous = _last;
+    // Free: after a microtask of the caller's zone, as after an operation.
+    final previous = _last ?? Future<void>.value();
     final completer = Completer<void>();
-    _last = completer.future;
-    return previous.then((_) => operation()).whenComplete(completer.complete);
+    final end = _last = completer.future;
+    return previous.then((_) => operation()).whenComplete(() {
+      if (identical(_last, end)) _last = null;
+      completer.complete();
+    });
   }
 }
 
@@ -4240,9 +5524,32 @@ List<int> encodeUtf8(String value) => utf8.encode(value);
 /// An `Age` header value: whole seconds, never negative.
 int _ageSeconds(Duration age) => age.isNegative ? 0 : age.inSeconds;
 
-/// Whether two body digests match. A store may keep only the start of a
-/// digest (a `DiskStore` keeps 64 bits), so a prefix matches.
+/// Whether two body digests match: every store keeps the same value.
 bool _sameDigest(String? a, String? b) => a != null && a == b;
 
-/// The first 64 bits of [digest] in hex: the value of `CacheEntry.digest`.
-String? _digestOf(Digest? digest) => digest?.toString().substring(0, 16);
+/// A stream that says whether it was listened to. For the read of a
+/// partial body, which the store keeps a file for until the read ends: the
+/// response that the read is a part of ends it when it is cancelled
+/// unread (see [NetCache._resumedResponse]).
+final class _ListenedOnce<T> extends StreamView<T> {
+  _ListenedOnce(super.stream);
+
+  /// Whether [listen] was called.
+  var listened = false;
+
+  @override
+  StreamSubscription<T> listen(
+    void Function(T event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    listened = true;
+    return super.listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+}
