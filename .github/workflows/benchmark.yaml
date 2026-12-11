@@ -22,7 +22,7 @@ on:
       - packages/net_cache/**
       - .github/workflows/benchmark.yaml
   schedule:
-    - cron: "41 3 * * 1"
+    - cron: "41 0 * * 4"
   workflow_dispatch:
 
 permissions:

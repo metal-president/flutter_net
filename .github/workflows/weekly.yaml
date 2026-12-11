@@ -7,7 +7,7 @@ name: Weekly
 # many seeds.
 on:
   schedule:
-    - cron: "23 3 * * 1"
+    - cron: "23 0 * * 4"
   workflow_dispatch:
 
 permissions:
