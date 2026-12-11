@@ -177,7 +177,8 @@ The weekly workflow runs many seeds on Linux, macOS and Windows.
   podspec, privacy manifest and Android lint rules apply only through the
   dependencies (`cronet_http`, `cupertino_http`, `path_provider`).
 - `net_cache` is a Dart package; it supports any Dart program with the Dart
-  version of the lowest supported Flutter.
+  version of the lowest supported Flutter, so its README also names that
+  Dart version.
 - Without native code of their own, the packages have no Android lint, no
   next-Xcode job and no CocoaPods build in pull request CI: the examples
   are built for iOS with the default dependency manager on `macos-latest`,

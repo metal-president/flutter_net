@@ -32,9 +32,15 @@ Every release of the packages in this repository follows these steps.
      dependencies, imports) and the first example without missing steps?
    - Is the text easy to read: short sentences, no repeated notes, details
      after the basics?
+   - Does each statement about a platform, an SDK or a dependency
+     (behavior, limits, required settings) link to its source wherever one
+     exists, preferably the official documentation? Do the links still lead
+     to the right pages?
 
    CI compiles the Dart examples of every package README
    (`tool/check_readme_snippets.dart`); this review covers what it cannot.
+   <!-- repo-specific: readme-review -->
+   <!-- /repo-specific -->
 5. **Manual checks.** Checks that CI cannot run:
    <!-- repo-specific: manual-checks -->
    - The `net_image` example on the oldest supported iOS simulator and
