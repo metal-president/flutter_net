@@ -28,14 +28,17 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      # First, on the clean checkout: a warning (such as a changed file)
+      # The lock file must match the pubspecs, and each package must match
+      # the content hash in the lock file. Runs before the dry run, which
+      # would update the lock file; it changes no file of the checkout.
+      - run: flutter pub get --enforce-lockfile
+      # Next, on the clean checkout: a warning (such as a changed file)
       # fails the dry run.
       - name: Check the published contents
         run: |
           for dir in packages/*/; do
             (cd "$dir" && dart pub publish --dry-run)
           done
-      - run: flutter pub get
       - run: dart format --output=none --set-exit-if-changed .
       - run: dart analyze --fatal-infos
       - name: Check README code examples
@@ -117,7 +120,7 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
         if: env.CODE == 'true'
       - run: dart test ${{ matrix.args }}
         if: env.CODE == 'true'
@@ -150,7 +153,7 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
         if: env.CODE == 'true'
       - run: flutter test ${{ matrix.args }}
         if: env.CODE == 'true'

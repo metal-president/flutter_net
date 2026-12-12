@@ -151,6 +151,10 @@ The weekly workflow runs many seeds on Linux, macOS and Windows.
   - CI runs analyze and the tests with the versions in `pubspec.lock`,
     which Dependabot updates every week, and again after
     `flutter pub downgrade`.
+  - Pull request CI runs `flutter pub get --enforce-lockfile`, which fails
+    when `pubspec.lock` does not match the pubspecs or a downloaded package
+    does not match its content hash. Commit `pubspec.lock` with every
+    change to a pubspec.
 - **Where versions are written.** The policy and the values live in this
   document. The README states only the requirements users need: the lowest
   supported Flutter (for example "Flutter 3.50 or later") and the minimum
