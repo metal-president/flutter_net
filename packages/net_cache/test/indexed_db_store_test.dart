@@ -38,6 +38,7 @@ void main() {
   tearDown(() async {
     IndexedDbStore.debugFailOpen = false;
     IndexedDbStore.debugQuotaFailures = 0;
+    IndexedDbStore.debugDeleteFailures = 0;
     for (final n in created) {
       await _deleteDatabase(n);
     }
@@ -461,6 +462,63 @@ void main() {
     expect(keys, contains('${url}new'));
     expect(keys.length, lessThan(4));
     expect(logs.map((l) => l.message), contains(contains('storage is full')));
+  });
+
+  test('a removal that the database refuses keeps the entry and throws: '
+      'a sign-out does not return it, and removes it once the database '
+      'lets it, so that the next page load does not find it', () async {
+    final s = store();
+    final h = harness(s);
+    h.respond(200, body: 'of A', headers: cacheable);
+    await h.get(headers: {'authorization': 'Bearer A'});
+    await h.cache.flush();
+    IndexedDbStore.debugDeleteFailures = 1;
+    expect(await h.cache.clearAuthorized(), 0);
+    expect(
+      h.errors.whereType<NetCacheStoreException>().where(
+        (e) => e.incompleteClear == CacheClearScope.authorized,
+      ),
+      hasLength(1),
+    );
+    // Kept: in the database, and by the store.
+    expect(await _keys(name, 'bodies'), hasLength(1));
+    expect(await s.entries(), hasLength(1));
+    // The cache does not return it.
+    final miss = await h.get(
+      headers: {'authorization': 'Bearer B'},
+      policy: CachePolicy.cacheOnly,
+    );
+    expect(miss.statusCode, 504);
+    h.errors.clear();
+    await h.cache.flush();
+    expect(h.errors, isEmpty);
+    expect(await _keys(name, 'bodies'), isEmpty);
+    await h.close();
+    final next = store();
+    addTearDown(next.close);
+    expect(await next.entries(), isEmpty);
+  });
+
+  test('an eviction for room that the database refuses keeps the entries '
+      'it would have removed: a sign-out still removes them', () async {
+    final s = store();
+    final h = harness(s);
+    h.respond(200, body: 'of A', headers: cacheable);
+    await h.get(headers: {'authorization': 'Bearer A'});
+    await h.cache.flush();
+    IndexedDbStore.debugQuotaFailures = 1;
+    IndexedDbStore.debugDeleteFailures = 1;
+    h.respond(200, body: 'other', headers: cacheable, path: '${url}other');
+    await h.get(path: '${url}other');
+    await h.cache.flush();
+    // Kept, in memory too: the database refused.
+    expect(await s.entries(), hasLength(1));
+    expect(await h.cache.clearAuthorized(), 1);
+    expect(await _keys(name, 'bodies'), isEmpty);
+    await h.close();
+    final next = store();
+    addTearDown(next.close);
+    expect(await next.entries(), isEmpty);
   });
 
   test(

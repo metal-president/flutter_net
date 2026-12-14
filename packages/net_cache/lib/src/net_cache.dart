@@ -350,6 +350,62 @@ class NetCache {
   @internal
   int get signOutCount => _authorizedGeneration;
 
+  /// The ids of the stored responses of authorized requests that a
+  /// sign-out (or the removal after a [clear] that failed) could not
+  /// remove, with their keys: they are not returned while the app runs,
+  /// and their removal is tried again at the next [flush],
+  /// [clearAuthorized], [clear] and [close]. At most [_leftoverLimit],
+  /// with [_leftoverPartials].
+  final _leftovers = <String, String>{};
+
+  /// The keys of the parts of interrupted downloads of authorized requests
+  /// that could not be removed: not continued, and removed again like
+  /// [_leftovers].
+  final _leftoverPartials = <String>{};
+
+  /// Whether what to remove could not be listed, or more removals failed
+  /// than [_leftoverLimit] ([_leftoversOverflowed]): then no stored
+  /// response of an authorized request is returned, and no part of one is
+  /// continued, until a removal of all of them works (after an overflow:
+  /// until a [clear] works). The removals that failed are still kept in
+  /// [_leftovers] (up to the limit), and tried again: a store may no longer
+  /// list them.
+  bool _authorizedUnreliable = false;
+
+  /// Whether more removals failed at once than [_leftoverLimit]: the cache
+  /// no longer knows each of them, so [_authorizedUnreliable] lasts until
+  /// a [clear] works.
+  bool _leftoversOverflowed = false;
+
+  /// How many responses and parts [_leftovers] and [_leftoverPartials]
+  /// hold at most.
+  static const _leftoverLimit = 1000;
+
+  /// Whether a removal of the stored responses of authorized requests left
+  /// something (see [_leftovers]).
+  bool get _hasLeftovers =>
+      _authorizedUnreliable ||
+      _leftovers.isNotEmpty ||
+      _leftoverPartials.isNotEmpty;
+
+  /// Whether [entry] is a stored response that a sign-out could not
+  /// remove, and that is not returned (see [_leftovers]).
+  bool _isLeftover(CacheEntry entry) =>
+      _isLeftoverId(entry.id, authorized: entry.authorized);
+
+  /// [_isLeftover] for the entry with [id].
+  bool _isLeftoverId(String id, {required bool authorized}) =>
+      (_authorizedUnreliable && authorized) || _leftovers.containsKey(id);
+
+  /// [entries] without those that are not returned (see [_leftovers]).
+  List<CacheEntry> _withoutLeftovers(List<CacheEntry> entries) =>
+      !_hasLeftovers || entries.isEmpty
+      ? entries
+      : [
+          for (final entry in entries)
+            if (!_isLeftover(entry)) entry,
+        ];
+
   final LogHandler? _onLog;
   final DateTime Function() _clock;
   final Random _random;
@@ -880,10 +936,12 @@ class NetCache {
 
     CacheEntry? entry;
     if (readAllowed) {
-      final variants = await _guardStore(
-        () => _store.variants(r.key),
-        const <CacheEntry>[],
-        'read the cache',
+      final variants = _withoutLeftovers(
+        await _guardStore(
+          () => _store.variants(r.key),
+          const <CacheEntry>[],
+          'read the cache',
+        ),
       );
       entry = _select(variants, headers, post);
       if (entry == null &&
@@ -1358,6 +1416,11 @@ class NetCache {
       'read the cache',
     );
     if (partial == null) return null;
+    // One that a sign-out could not remove is not continued.
+    if ((_authorizedUnreliable && partial.authorized) ||
+        _leftoverPartials.contains(partial.key)) {
+      return null;
+    }
     // An authorized partial body (kept with AuthorizedStorage.store, before
     // the setting changed) is not continued into an entry kept otherwise.
     if (partial.authorized &&
@@ -2300,6 +2363,8 @@ class NetCache {
       write.underLock = true;
       try {
         if (await _store.keepPartial(writer, partial)) {
+          // It replaced the part that a sign-out could not remove, if any.
+          _leftoverPartials.remove(partial.key);
           _log(
             LogLevel.debug,
             'Kept ${partial.size} B of ${partial.key} to continue later',
@@ -2387,13 +2452,18 @@ class NetCache {
       }
       write.underLock = true;
       try {
-        final previous = await _store.get(entry.id);
+        final stored = await _store.get(entry.id);
+        // One that a sign-out could not remove is replaced, not updated.
+        final previous = stored == null || _isLeftover(stored) ? null : stored;
         final siblings = await _store.variants(entry.key);
         final committed = await writer.commit(_withEvictionTime(entry));
+        _leftovers.remove(committed.id);
         // Remove other variants that this request would have selected:
         // the new response supersedes them.
         for (final sibling in siblings) {
+          // Not one that a sign-out could not remove (see removeWhere).
           if (sibling.id != committed.id &&
+              !_isLeftover(sibling) &&
               _matches(sibling, r.networkHeaders, r.post?.marker)) {
             await _store.remove(sibling.id);
           }
@@ -2855,10 +2925,12 @@ class NetCache {
     // waited) is not stored: its validators may be other ones.
     await _afterCommitsOf(r.key, 'The HEAD response for ${r.key}');
     await _afterSuperseding(_supersede(r.key));
-    final variants = await _guardStore(
-      () => _store.variants(r.key),
-      const <CacheEntry>[],
-      'read the cache',
+    final variants = _withoutLeftovers(
+      await _guardStore(
+        () => _store.variants(r.key),
+        const <CacheEntry>[],
+        'read the cache',
+      ),
     );
     final entry = _select(variants, r.headers);
     if (entry == null) return;
@@ -2898,7 +2970,8 @@ class NetCache {
       'read the cache',
     );
     var removed = false;
-    for (final variant in variants) {
+    // Not one that a sign-out could not remove (see removeWhere).
+    for (final variant in _withoutLeftovers(variants)) {
       if (!_matches(variant, headers, marker)) continue;
       await _guardStore(
         () => _store.remove(variant.id),
@@ -2980,6 +3053,7 @@ class NetCache {
       'read the cache',
     );
     if (current == null ||
+        _isLeftover(current) ||
         current.storedAt.millisecondsSinceEpoch !=
             entry.storedAt.millisecondsSinceEpoch) {
       return null;
@@ -3020,14 +3094,15 @@ class NetCache {
     await _afterCommits('entries');
     // The cache may have closed meanwhile.
     _checkOpen();
-    return _store.entries();
+    return _withoutLeftovers(await _store.entries());
   }
 
   /// The cache metadata of a stored [entry].
   CacheInfo infoFor(CacheEntry entry) =>
       _infoFor(entry, _freshnessOf(entry, now()), CacheSource.cache);
 
-  /// The total size of the stored bodies in bytes.
+  /// The total size of the stored bodies in bytes. With those of the
+  /// responses that a sign-out could not remove (see [clearAuthorized]).
   Future<int> totalBytes() async {
     _checkOpen();
     await _afterCommits('totalBytes');
@@ -3036,7 +3111,8 @@ class NetCache {
     return _store.totalBytes();
   }
 
-  /// The number of stored entries.
+  /// The number of stored entries. With the responses that a sign-out could
+  /// not remove (see [clearAuthorized]), which [entries] leaves out.
   Future<int> count() async {
     _checkOpen();
     await _afterCommits('count');
@@ -3106,6 +3182,10 @@ class NetCache {
   /// Removes every entry for which [test] returns true. Returns how many
   /// were removed.
   ///
+  /// It leaves out, and does not give [test], a stored response that a
+  /// sign-out could not remove: such a response is not returned, and its
+  /// removal is tried again at the next [flush] (see [clearAuthorized]).
+  ///
   /// The entries are tested a slice at a time, returning to the event loop
   /// between slices.
   Future<int> removeWhere(bool Function(CacheEntry entry) test) async {
@@ -3135,7 +3215,9 @@ class NetCache {
         null,
         'read the cache',
       );
-      if (entry == null || !test(entry)) continue;
+      // Not one that a sign-out could not remove: it is not returned, and
+      // its removal is tried again at the next flush (see _leftovers).
+      if (entry == null || _isLeftover(entry) || !test(entry)) continue;
       await _removeEntry(entry.id, entry.key, emit: true);
       removed++;
     }
@@ -3152,7 +3234,11 @@ class NetCache {
     final keys = <String, String>{};
     final ids = await _guardStore(
       () => _store.findIds((entry) {
-        if (!test(entry)) return false;
+        // Not one that a sign-out could not remove (see removeWhere).
+        if (_isLeftoverId(entry.id, authorized: entry.authorized) ||
+            !test(entry)) {
+          return false;
+        }
         keys[entry.id] = entry.key;
         return true;
       }),
@@ -3177,10 +3263,10 @@ class NetCache {
   }
 
   /// Removes the responses stored from authorized requests (see
-  /// [isAuthorized]). Returns how many entries it asked the store to
-  /// remove (one whose removal failed is counted too: the error goes to
-  /// [onError]), with the responses of authorized requests that were read
-  /// and are not stored yet (see [clearAuthorizedKeys]). [updates]
+  /// [isAuthorized]). Returns how many entries it removed (not one that
+  /// the store could not remove: see below), with the responses of
+  /// authorized requests that were read and are not stored yet (see
+  /// [clearAuthorizedKeys]). [updates]
   /// receives one [CacheChangeType.cleared] change with
   /// [CacheClearScope.authorized].
   ///
@@ -3220,6 +3306,31 @@ class NetCache {
   /// returns (see "A sign-out while the store works in memory" in the
   /// README).
   ///
+  /// When the store cannot remove some of these responses (a store of
+  /// your own whose `remove` throws, or an `IndexedDbStore` whose database
+  /// refuses), or the parts of their interrupted downloads, or cannot list
+  /// them, the call does not throw either: those responses are not
+  /// returned, and those parts are not continued, while the app runs (on
+  /// the web: in this tab); their removal is tried again at the next
+  /// [flush], call of this method, [clear] and [close]; and [onError] gets
+  /// one [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear], with their number (the
+  /// same error as a failure of `CacheStore.beforeClear` in the call, when
+  /// there is one). Each [flush] and [close] at which some are still there
+  /// tells it again ([close], also when it did not wait longer than its 5
+  /// seconds for their removal, or when more than 1,000 could not be
+  /// removed at once and no [clear] worked since), and [entries],
+  /// [removeWhere] and [remove] leave them out ([count] and [totalBytes]
+  /// do not). A response that the
+  /// cache stores for the same request (for the next user), or a [put] for
+  /// its key, takes the place of one of them. When they cannot be listed,
+  /// no stored response of an authorized request is returned until a
+  /// removal of all of them worked; when more than 1,000 cannot be removed
+  /// at once, until a [clear] worked (the cache then removes the stored
+  /// responses of authorized requests at each [flush]). Meanwhile,
+  /// [entries], [removeWhere] and [remove] leave out every stored response
+  /// of an authorized request.
+  ///
   /// Before it returns, it has the store write what is pending
   /// (`CacheStore.flush`): a `DiskStore` writes its index and waits for
   /// the files of the removed entries to be deleted, so that an app that
@@ -3228,8 +3339,8 @@ class NetCache {
   /// cannot be read, for example), the error goes to [onError] like other
   /// failures of the store (when a flush that the store had started by
   /// itself met the failure first, the `onError` of the store gets it
-  /// instead, and this call returns without it), and the entries are
-  /// removed for the running app all the same. A `DiskStore` then still
+  /// instead, and this call returns without it), and the responses are
+  /// not returned while the app runs all the same. A `DiskStore` then still
   /// deletes, by their names,
   /// the files of those entries and the files of the versions that were
   /// replaced and not yet deleted (those that those entries replaced, and
@@ -3258,16 +3369,27 @@ class NetCache {
   ///
   /// Does nothing in a [shared] cache, which stores only responses that
   /// may be returned to anyone.
-  Future<int> clearAuthorized() async => (await clearAuthorizedKeys()).length;
+  Future<int> clearAuthorized() async {
+    final (_, count) = await _clearAuthorized();
+    return count;
+  }
 
-  /// Like [clearAuthorized], but returns the keys of the removed entries
-  /// (one per entry), for layers that keep their own data by key, such as
-  /// decoded images. A response of an authorized request that was read
-  /// and is not stored yet (see [flush]) counts as an entry: its key is
-  /// returned, and it is not stored.
-  Future<List<String>> clearAuthorizedKeys() async {
+  /// Like [clearAuthorized], but returns the keys of the entries that it
+  /// tried to remove (one per entry), those that the store could not
+  /// remove included, for layers that keep their own data by key, such as
+  /// decoded images. Not the keys of what an earlier call could not remove
+  /// and that the store no longer lists (this call removes it if it can):
+  /// the earlier call returned them. A response of an authorized request
+  /// that was read and is not stored yet (see [flush]) counts as an entry:
+  /// its key is returned, and it is not stored.
+  Future<List<String>> clearAuthorizedKeys() async =>
+      (await _clearAuthorized()).$1;
+
+  /// What [clearAuthorizedKeys] does: returns the keys, and what
+  /// [clearAuthorized] returns.
+  Future<(List<String>, int)> _clearAuthorized() async {
     _checkOpen();
-    if (shared) return const [];
+    if (shared) return (const <String>[], 0);
     _authorizedGeneration++;
     _negative.removeWhere((_, e) => e.authorized);
     // The responses of authorized requests that were read and are not
@@ -3278,19 +3400,26 @@ class NetCache {
     // requests that arrived and are not stored yet are not stored (see
     // _signedOutSince), and the removal comes after those that are being
     // stored, under the lock.
+    final left = _Leftovers();
+    var count = 0;
     final removed = await _afterStoppingWrites(() async {
-      await _beforeClear(CacheClearScope.authorized);
-      for (final partial in await _guardStore(
-        _store.partialBodies,
-        const <CacheEntry>[],
-        'read the cache',
-      )) {
-        if (partial.authorized) await _removePartial(partial.key);
+      final before = await _beforeClear(CacheClearScope.authorized);
+      final tried = await _removeAuthorized(left);
+      final removed = tried.values.toList();
+      // The entries removed, and the responses not stored yet of the keys
+      // that have none of them (one per key, as in the keys returned).
+      final removedKeys = <String>{};
+      for (final MapEntry(key: id, value: key) in tried.entries) {
+        if (left.ids.containsKey(id)) continue;
+        removedKeys.add(key);
+        count++;
       }
-      final removed = await _removeMatching(
-        (entry) => entry.authorized,
-        emitEach: false,
-      );
+      count += notStored.where((key) => !removedKeys.contains(key)).length;
+      // What is left replaces what earlier removals left: this one tried
+      // those again, and all that the store still lists.
+      _keepLeftovers(left);
+      // One error for the call, with the failure before the removal.
+      _tellLeftovers(left, closing: false, before: before);
       // And the responses of authorized requests that were read and
       // were not stored yet: they are not stored (see _signedOutSince),
       // and their callers have them all the same.
@@ -3314,7 +3443,261 @@ class NetCache {
     // goes to onError, like that of flush: the keys are still returned,
     // for the layers that remove their own data by key.
     await _guardStore(_store.flush, null, 'write the cache');
-    return removed;
+    return (removed, count);
+  }
+
+  /// Removes the stored responses of authorized requests, and the parts of
+  /// their interrupted downloads, under the write lock: unless
+  /// [onlyLeftovers], those that the store lists, then those that earlier
+  /// removals left (see [_leftovers]) and that it did not list (it
+  /// removed them meanwhile, or it is a store that no longer lists one
+  /// whose removal failed). Returns the keys of the listed responses that
+  /// it tried to remove, by their ids, also of those that the store could
+  /// not remove: these, and the parts and the leftovers that it could not
+  /// remove, are noted in [left], with the first failure, instead of going
+  /// to [onError].
+  Future<Map<String, String>> _removeAuthorized(
+    _Leftovers left, {
+    bool onlyLeftovers = false,
+  }) async {
+    final tried = <String, String>{};
+    final triedParts = <String>{};
+    // Not after the store closed (a close that did not wait longer for
+    // this): here, and before each call of the store below.
+    if (_storeClosing) return tried;
+    if (!onlyLeftovers) {
+      List<CacheEntry> partials;
+      try {
+        partials = await _store.partialBodies();
+      } on Object catch (error, stack) {
+        if (!_failedRemoval(left, error, stack)) return tried;
+        left.unlisted = true;
+        partials = const [];
+      }
+      for (final partial in partials) {
+        if (_storeClosing) return tried;
+        if (partial.authorized && triedParts.add(partial.key)) {
+          await _removeLeftoverPartial(partial.key, left);
+        }
+      }
+      if (_storeClosing) return tried;
+      final keys = <String, String>{};
+      var ids = const <String>[];
+      try {
+        ids = await _store.findIds((entry) {
+          if (!entry.authorized) return false;
+          keys[entry.id] = entry.key;
+          return true;
+        });
+      } on Object catch (error, stack) {
+        if (!_failedRemoval(left, error, stack)) return tried;
+        left.unlisted = true;
+      }
+      for (final id in ids) {
+        if (_storeClosing) return tried;
+        final key = keys[id]!;
+        await _removeLeftover(id, key, left);
+        tried[id] = key;
+      }
+    }
+    // Those that the store did not list: not counted, their keys not
+    // returned (an earlier removal returned them).
+    for (final MapEntry<String, String>(key: id, value: key)
+        in _leftovers.entries.toList()) {
+      if (tried.containsKey(id)) continue;
+      if (_storeClosing) return tried;
+      await _removeLeftover(id, key, left);
+      if (left.ids.containsKey(id)) left.unlistedIds.add(id);
+    }
+    for (final key in _leftoverPartials.toList()) {
+      if (triedParts.contains(key)) continue;
+      if (_storeClosing) return tried;
+      await _removeLeftoverPartial(key, left);
+      if (left.partialKeys.contains(key)) left.unlistedPartialKeys.add(key);
+    }
+    return tried;
+  }
+
+  /// Notes the failure of a removal in [left], and returns true; after
+  /// the store closed, only logs it, and returns false.
+  bool _failedRemoval(_Leftovers left, Object error, StackTrace stack) {
+    if (_storeClosing) {
+      // Work that ends after close finds the store closed: expected.
+      _log(LogLevel.debug, 'After close: could not update the cache ($error)');
+      return false;
+    }
+    left.firstError ??= error;
+    left.firstStack ??= stack;
+    return true;
+  }
+
+  /// Removes the entry with [id] and [key]. When the store fails to, notes
+  /// it in [left]; when it does, it is no longer a leftover (see
+  /// [_leftovers]).
+  Future<void> _removeLeftover(String id, String key, _Leftovers left) async {
+    _negative.remove(key);
+    try {
+      await _store.remove(id);
+    } on Object catch (error, stack) {
+      if (_failedRemoval(left, error, stack)) left.ids[id] = key;
+      return;
+    }
+    _leftovers.remove(id);
+  }
+
+  /// Removes the part of an interrupted download for [key], like
+  /// [_removeLeftover].
+  Future<void> _removeLeftoverPartial(String key, _Leftovers left) async {
+    try {
+      await _store.removePartial(key);
+    } on Object catch (error, stack) {
+      if (_failedRemoval(left, error, stack)) {
+        left.partialKeys.add(key);
+      }
+      return;
+    }
+    _leftoverPartials.remove(key);
+  }
+
+  /// Makes [left] what the removals of the stored responses of authorized
+  /// requests left (see [_leftovers]).
+  void _keepLeftovers(_Leftovers left) {
+    _leftovers.clear();
+    _leftoverPartials.clear();
+    if (left.ids.length + left.partialKeys.length > _leftoverLimit) {
+      _leftoversOverflowed = true;
+    }
+    _authorizedUnreliable = _leftoversOverflowed || left.unlisted;
+    // Those known, up to the limit, in that case too: a store may no
+    // longer list them, and they are tried again by their ids. First
+    // those that the store did not list: the others are found again
+    // while the store still lists them.
+    bool room() =>
+        _leftovers.length + _leftoverPartials.length < _leftoverLimit;
+    for (final id in left.unlistedIds) {
+      if (!room()) return;
+      _leftovers[id] = left.ids[id]!;
+    }
+    for (final key in left.unlistedPartialKeys) {
+      if (!room()) return;
+      _leftoverPartials.add(key);
+    }
+    for (final MapEntry(key: id, value: key) in left.ids.entries) {
+      if (!room()) return;
+      _leftovers[id] = key;
+    }
+    for (final key in left.partialKeys) {
+      if (!room()) return;
+      _leftoverPartials.add(key);
+    }
+  }
+
+  /// Forgets what sign-outs could not remove, once a [clear] emptied the
+  /// store.
+  void _forgetLeftovers() {
+    _leftovers.clear();
+    _leftoverPartials.clear();
+    _leftoversOverflowed = false;
+    _authorizedUnreliable = false;
+  }
+
+  /// Tells [onError] what [left] holds, in one error: a
+  /// [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to
+  /// [CacheClearScope.authorized], whose cause is the first failure. With
+  /// [before], the failure of the store before the removal (see
+  /// [_beforeClear]), in the same error, first; or alone, when nothing is
+  /// left.
+  void _tellLeftovers(
+    _Leftovers left, {
+    required bool closing,
+    (NetCacheStoreException, StackTrace)? before,
+  }) {
+    // After close, by a removal that went on past its limit: close told
+    // what was left (see close).
+    if (_storeClosing) return;
+    // At close after an overflow, the store may still keep some that the
+    // cache no longer knows: told also when nothing that it knows is left.
+    final unknown = closing && _leftoversOverflowed;
+    if (!left.any && !unknown) {
+      if (before case (final error, final stack)?) _reportError(error, stack);
+      return;
+    }
+    final count = left.ids.length + left.partialKeys.length;
+    final what = [
+      if (unknown)
+        'more than 1,000 stored responses of authorized requests could not '
+            'be removed at a sign-out, and no clear of the cache worked since',
+      if (left.unlisted)
+        'the stored responses of authorized requests could not be listed',
+      if (count == 1)
+        '1 stored response (or part of a download) of an authorized request '
+            'could not be removed'
+      else if (count > 1)
+        '$count stored responses (or parts of downloads) of authorized '
+            'requests could not be removed',
+    ].join(', and ');
+    final String then;
+    if (closing) {
+      then =
+          'before the cache closed: the store may return them when it is '
+          'opened next (call clearAuthorized then, before anything reads '
+          'the cache)';
+    } else if (_leftoversOverflowed) {
+      then =
+          'no stored response of an authorized request is returned until a '
+          'clear of the cache works (more than 1,000 could not be removed at '
+          'once), and their removal is tried again at each flush, '
+          'clearAuthorized and close';
+    } else if (_authorizedUnreliable) {
+      then =
+          'no stored response of an authorized request is returned until '
+          'they can be listed and removed, which is tried again at the next '
+          'flush, clearAuthorized, clear and close';
+    } else {
+      then =
+          'they are not returned while the app runs, and their removal is '
+          'tried again at the next flush, clearAuthorized, clear and close';
+    }
+    final message = '${what[0].toUpperCase()}${what.substring(1)}; $then';
+    if (before case (final error, final stack)?) {
+      // The first failure of the removal, which the error does not carry.
+      _log(
+        LogLevel.debug,
+        'The first removal that failed at the sign-out',
+        error: left.firstError,
+        stackTrace: left.firstStack,
+      );
+      _reportError(
+        NetCacheStoreException.incompleteClear(
+          '${error.message}. Also: $message',
+          CacheClearScope.authorized,
+          error.cause ?? error,
+        ),
+        stack,
+      );
+      return;
+    }
+    _reportError(
+      NetCacheStoreException.incompleteClear(
+        message,
+        CacheClearScope.authorized,
+        left.firstError,
+      ),
+      left.firstStack ?? StackTrace.current,
+    );
+  }
+
+  /// Tries again to remove what earlier removals left (see [_leftovers]),
+  /// under the write lock: at a [flush], or when the cache closes
+  /// ([closing]). What is still left is told to [onError].
+  Future<void> _removeLeftoversAgain({required bool closing}) async {
+    if (shared || !_hasLeftovers) return;
+    final left = _Leftovers();
+    // When they are not known one by one, all of them.
+    await _removeAuthorized(left, onlyLeftovers: !_authorizedUnreliable);
+    _keepLeftovers(left);
+    _tellLeftovers(left, closing: closing);
   }
 
   /// The writes in progress of the bodies of authorized requests.
@@ -3420,6 +3803,12 @@ class NetCache {
   @internal
   @visibleForTesting
   int get debugWrites => _writes.length;
+
+  /// How many responses and parts of downloads that a sign-out could not
+  /// remove the cache knows one by one (see [_leftovers]).
+  @internal
+  @visibleForTesting
+  int get debugLeftovers => _leftovers.length + _leftoverPartials.length;
 
   /// How many of [_pendingCommits] are bodies of authorized requests, by
   /// cache key: [clearAuthorizedKeys] returns these keys too.
@@ -3659,9 +4048,13 @@ class NetCache {
     _negative.clear();
     _protected.clear();
     await _afterStoppingWrites(() async {
-      await _beforeClear(CacheClearScope.all);
+      if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
+        _reportError(e, s);
+      }
       try {
         await _store.clear();
+        // Nothing is left of what a sign-out could not remove.
+        _forgetLeftovers();
       } on Object {
         // In the same turn of the lock: a close that was called meanwhile
         // closes the store after this, as it does after the clear.
@@ -3680,10 +4073,13 @@ class NetCache {
 
   /// Lets the store remove, before the removal of [scope] and under the
   /// write lock, what it keeps that the removal does not reach (see
-  /// [CacheStore.beforeClear]). A failure goes to [onError], as a
+  /// [CacheStore.beforeClear]). Returns a failure as a
   /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear],
-  /// and the removal goes on.
-  Future<void> _beforeClear(CacheClearScope scope) async {
+  /// with its stack, for the caller to tell [onError] (null when it
+  /// worked, or when the cache closes), and the removal goes on.
+  Future<(NetCacheStoreException, StackTrace)?> _beforeClear(
+    CacheClearScope scope,
+  ) async {
     try {
       await _store.beforeClear(scope);
     } on Object catch (error, stack) {
@@ -3692,9 +4088,9 @@ class NetCache {
           LogLevel.debug,
           'After close: could not prepare a removal ($error)',
         );
-        return;
+        return null;
       }
-      _reportError(
+      return (
         error is NetCacheStoreException && error.incompleteClear != null
             ? error
             : NetCacheStoreException.incompleteClear(
@@ -3706,6 +4102,7 @@ class NetCache {
         stack,
       );
     }
+    return null;
   }
 
   /// What [clear] does when the store could not be emptied, under the
@@ -3733,17 +4130,16 @@ class NetCache {
       }
     }
 
-    final partials = await attempt(_store.partialBodies) ?? const [];
-    for (final partial in partials) {
-      if (partial.authorized) {
-        await attempt(() => _store.removePartial(partial.key));
-      }
-    }
-    final ids =
-        await attempt(() => _store.findIds((entry) => entry.authorized)) ??
-        const [];
-    for (final id in ids) {
-      await attempt(() => _store.remove(id));
+    // What the store cannot remove is not returned, as after a sign-out
+    // (see _leftovers), and not told to onError: the caller gets the
+    // failure of the clear.
+    final left = _Leftovers();
+    await _removeAuthorized(left);
+    _keepLeftovers(left);
+    if (left.any) {
+      failures += left.unlisted ? 1 : left.ids.length + left.partialKeys.length;
+      firstError ??= left.firstError;
+      firstStack ??= left.firstStack;
     }
     _emit(
       const CacheChange(
@@ -3878,8 +4274,11 @@ class NetCache {
         // yet does not replace this one later. Under the lock: a commit
         // before this one has ended, and the next one compares.
         _supersede(key);
-        previous = await _store.get(entry.id);
+        final stored = await _store.get(entry.id);
+        // One that a sign-out could not remove is replaced, not updated.
+        previous = stored == null || _isLeftover(stored) ? null : stored;
         committed = await writer.commit(_withEvictionTime(entry));
+        _leftovers.remove(committed.id);
       } on Object {
         await _abortWriter(writer);
         rethrow;
@@ -4213,11 +4612,19 @@ class NetCache {
   /// [clearAuthorized], one of an authorized request); call this before
   /// using [store] directly. It waits for about [responseTimeout] +
   /// [idleTimeout] at most.
+  ///
+  /// It also tries again to remove what a sign-out could not remove (see
+  /// [clearAuthorized]): what is still there is told to [onError] again,
+  /// as a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear].
   Future<void> flush() async {
     if (_closed) return;
     await _afterCommits('flush', gaveUp: LogLevel.warning);
     // The cache may have closed meanwhile.
     if (_closed) return;
+    if (_hasLeftovers) {
+      await _writeLock.run(() => _removeLeftoversAgain(closing: false));
+    }
     await _guardStore(_store.flush, null, 'write the cache');
   }
 
@@ -4286,7 +4693,15 @@ class NetCache {
   /// test that no longer runs, for example), the store closes with a
   /// warning in the log, and responses of authorized requests may still
   /// be stored: call [clearAuthorized] again when the cache is opened
-  /// next.
+  /// next. What a sign-out could not remove (see [clearAuthorized]) is
+  /// tried once more, within the same 5 seconds; when some of it is still
+  /// there, or that removal did not end (the store is then asked nothing
+  /// more once it closes), or more than 1,000 could not be removed at
+  /// once and no [clear] worked since, [onError] gets a
+  /// [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] that says so: call
+  /// [clearAuthorized] when the cache is opened next, before anything
+  /// reads it.
   ///
   /// What is not covered: a discard that started under the cache's write
   /// lock before the close holds that lock while it lasts, so a store
@@ -4311,6 +4726,8 @@ class NetCache {
   }
 
   Future<void> _closeWithin(Future<void> limit) async {
+    var expired = false;
+    unawaited(limit.then((_) => expired = true));
     for (final ref in _aborts) {
       final completer = ref.target;
       if (completer != null && !completer.isCompleted) completer.complete();
@@ -4374,6 +4791,52 @@ class NetCache {
       }
     }
     await _writeLock.run(() async {
+      // What sign-outs could not remove, once more before the store
+      // closes (it may write the removal when it closes). Within the
+      // limit: a store whose removal does not end does not keep the cache
+      // open (it is asked nothing more once it closes, and what ends
+      // later is not told: see _removeAuthorized and _tellLeftovers), and
+      // the removal is not started once the limit is over.
+      if (_hasLeftovers) {
+        final retried = expired
+            ? null
+            : _removeLeftoversAgain(closing: true).then(
+                (_) {},
+                onError: (Object error, StackTrace stack) {
+                  if (_storeClosing) {
+                    _log(
+                      LogLevel.debug,
+                      'After close: could not update the cache ($error)',
+                    );
+                    return;
+                  }
+                  _reportError(
+                    NetCacheStoreException.incompleteClear(
+                      'Removing what a sign-out could not remove failed '
+                      'before the cache closed: the store may return those '
+                      'responses when it is opened next (call '
+                      'clearAuthorized then, before anything reads the '
+                      'cache)',
+                      CacheClearScope.authorized,
+                      error,
+                    ),
+                    stack,
+                  );
+                },
+              );
+        if (retried == null || !await _within(limit, retried)) {
+          _reportError(
+            NetCacheStoreException.incompleteClear(
+              'close did not wait longer than 5 s for the removal of what a '
+              'sign-out could not remove: the store may return those '
+              'responses when it is opened next (call clearAuthorized then, '
+              'before anything reads the cache)',
+              CacheClearScope.authorized,
+            ),
+            StackTrace.current,
+          );
+        }
+      }
       _storeClosing = true;
       try {
         await _store.close();
@@ -4403,10 +4866,12 @@ class NetCache {
 
   Future<CacheEntry?> _lookup(Object target) async {
     final key = keyFor(target);
-    final variants = await _guardStore(
-      () => _store.variants(key),
-      const <CacheEntry>[],
-      'read the cache',
+    final variants = _withoutLeftovers(
+      await _guardStore(
+        () => _store.variants(key),
+        const <CacheEntry>[],
+        'read the cache',
+      ),
     );
     if (variants.isEmpty) return null;
     final headers = target is http.BaseRequest
@@ -4613,10 +5078,13 @@ class NetCache {
     // A response for the key that was read and is not stored yet is not
     // stored after this ([superseded]: the caller saw to it).
     if (!superseded) await _afterSuperseding(_supersede(key));
-    final variants = await _guardStore(
-      () => _store.variants(key),
-      const <CacheEntry>[],
-      'read the cache',
+    // Not one that a sign-out could not remove (see removeWhere).
+    final variants = _withoutLeftovers(
+      await _guardStore(
+        () => _store.variants(key),
+        const <CacheEntry>[],
+        'read the cache',
+      ),
     );
     for (final variant in variants) {
       await _guardStore(
@@ -4625,7 +5093,7 @@ class NetCache {
         'update the cache',
       );
     }
-    await _removePartial(key);
+    if (!_leftoverPartials.contains(key)) await _removePartial(key);
     if (variants.isNotEmpty) _emit(CacheChange(key: key, type: type));
     return variants.length;
   }
@@ -5611,4 +6079,27 @@ final class _ListenedOnce<T> extends StreamView<T> {
       cancelOnError: cancelOnError,
     );
   }
+}
+
+/// What a removal of the stored responses of authorized requests could
+/// not remove (see `NetCache._leftovers`).
+final class _Leftovers {
+  /// The responses, by id, with their keys.
+  final ids = <String, String>{};
+
+  /// The keys of the parts of interrupted downloads.
+  final partialKeys = <String>{};
+
+  /// Whether the responses or the parts to remove could not be listed.
+  bool unlisted = false;
+
+  /// Those of [ids] and of [partialKeys] that the store did not list
+  /// (what an earlier removal left, tried again by its id or key).
+  final unlistedIds = <String>{};
+  final unlistedPartialKeys = <String>{};
+
+  Object? firstError;
+  StackTrace? firstStack;
+
+  bool get any => unlisted || ids.isNotEmpty || partialKeys.isNotEmpty;
 }

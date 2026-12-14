@@ -119,7 +119,8 @@ void main() {
     });
 
     test('one response that cannot be removed does not keep the others: '
-        'each is tried, and the log has the failures once', () async {
+        'each is tried, the one left is not returned, and the log has the '
+        'failures once', () async {
       final more = [
         for (var i = 0; i < 3; i++) Uri.parse('https://example.com/more$i'),
       ];
@@ -132,11 +133,16 @@ void main() {
       failing.failRemovals = {'first'};
       await expectLater(cache.clear(), throwsA(isA<StateError>()));
       expect(failing.removals, 4);
+      // The store keeps one; the cache does not return it.
+      expect(
+        (await failing.entries()).where((entry) => entry.authorized),
+        hasLength(1),
+      );
       final left = [
         for (final url in [mine, ...more])
           if (await stored(url)) url,
       ];
-      expect(left, hasLength(1));
+      expect(left, isEmpty);
       expect(changes.map((c) => (c.type, c.scope)), [
         (CacheChangeType.cleared, CacheClearScope.authorized),
       ]);

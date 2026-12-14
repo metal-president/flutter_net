@@ -76,8 +76,14 @@ final class _GatedStore extends CacheStore {
   @override
   Future<void> touch(String id, DateTime time) => inner.touch(id, time);
 
+  /// Whether removals fail.
+  var refuseRemovals = false;
+
   @override
-  Future<void> remove(String id) => inner.remove(id);
+  Future<void> remove(String id) async {
+    if (refuseRemovals) throw StateError('removal refused');
+    await inner.remove(id);
+  }
 
   /// When set, runs in place of each clear of [inner].
   Future<void> Function()? onClear;
@@ -359,6 +365,26 @@ void main() {
       store.prepareGate!.complete();
       await clearing.timeout(const Duration(seconds: 5));
       expect(await cache.count(), 0);
+    });
+
+    test('clearAuthorized counts an authorized body that was read and is '
+        'not stored yet, also when the store cannot remove the response '
+        'stored before for its key', () async {
+      store.prepareGate = null;
+      const auth = {'authorization': 'Bearer 1'};
+      await cache.get(url, headers: auth).timeout(const Duration(seconds: 5));
+      await cache.flush();
+      expect(store.committed, 1);
+      store.prepareGate = Completer<void>();
+      final response = await cache
+          .get(url, headers: auth, policy: CachePolicy.reload)
+          .timeout(const Duration(seconds: 5));
+      await store.preparing.future.timeout(const Duration(seconds: 5));
+      store.refuseRemovals = true;
+      final cleared = cache.clearAuthorized();
+      expect(await cleared.timeout(const Duration(seconds: 5)), 1);
+      store.prepareGate!.complete();
+      expect(response.cacheInfo.cacheKey, isNotNull);
     });
 
     test('clearAuthorizedKeys returns the key of an authorized body that '

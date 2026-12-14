@@ -156,6 +156,29 @@ What the call does:
 
 - Authorized requests still in progress do not store their responses
   after it.
+- When the store cannot remove some of these responses (a store of your
+  own whose `remove` throws, or an `IndexedDbStore` whose database
+  refuses), or the parts of their interrupted downloads, or cannot list
+  them, the call does not throw. Those responses are not returned, and
+  those parts are not continued, while the app runs (on the web: in this
+  tab); their removal is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`; and `onError` gets one
+  `NetCacheStoreException` whose `incompleteClear` is set, with their
+  number, at the call and at each `flush` at which some are still there.
+  The count that the call returns leaves them out, and so do `entries()`,
+  `removeWhere` and `remove` (`count()` and `totalBytes()` do not). A
+  response that the cache stores for the same request (for the next
+  user), or a `put` for its key, takes the place of one of them. When
+  they cannot be listed, no stored response of an authorized request is
+  returned until a removal of all of them worked; when more than 1,000
+  cannot be removed at once, until a `clear` worked (meanwhile, the cache
+  removes the stored responses of authorized requests at each `flush`).
+  If they are still there when the cache closes, or `close` did not wait
+  longer than its 5 seconds for their removal, or more than 1,000 could
+  not be removed at once and no `clear` worked since, `onError` gets one
+  more such error, which says so: the store may return them when it is
+  opened next, so call `clearAuthorized` then, before anything reads the
+  cache.
 - It returns once the store wrote the removal (a `DiskStore` its index,
   with the files deleted), so that an app that ends or is killed right
   afterwards does not find those responses when it starts again. This
@@ -185,7 +208,8 @@ Give a `DiskStore` an `onError` of its own as well: the failure of a
 flush that the store had started by itself goes to that one, and not to
 the `onError` of the cache. Treat an error that either of the two gets
 during the call as a sign-out that is not done: call `clearAuthorized`
-again, or `clear`, which throws when the clear of the store fails.
+again (once the call has returned, not from `onError`), or `clear`,
+which throws when the clear of the store fails.
 During a sign-out, call `flush()` of the cache, not of the store: a
 failure then reaches the `onError` of the cache. For a store that could
 not open its directory, see
@@ -1120,7 +1144,8 @@ directory meanwhile waits for that deletion; a store of another process
 that opens it then cannot take it, and works in memory (or throws) as
 when another store holds it. A `DiskStore` without `fallbackToMemory`
 (the default) that cannot open its directory does the same at those
-calls; its other operations throw what opening threw (a
+calls; it keeps no entries (a removal finds none), and its other
+operations throw what opening threw (a
 `NetCacheStoreLockedException` when another store holds the directory),
 so `onError` gets those errors during the call too, and `clear` throws
 what the clear of the store throws, as it does for any store.

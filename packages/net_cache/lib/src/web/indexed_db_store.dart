@@ -523,6 +523,13 @@ final class IndexedDbStore extends CacheStore {
 
   /// Deletes the records (index and body) with [keys].
   Future<void> _deleteKeys(Iterable<String> keys) async {
+    if (debugDeleteFailures > 0) {
+      debugDeleteFailures--;
+      throw NetCacheStoreException(
+        'The browser refused the deletion',
+        'debugDeleteFailures',
+      );
+    }
     final tx = await _transaction([_indexStore, _bodyStore], 'readwrite');
     final index = tx.objectStore(_indexStore);
     final bodies = tx.objectStore(_bodyStore);
@@ -533,11 +540,25 @@ final class IndexedDbStore extends CacheStore {
     await _complete(tx, 'delete');
   }
 
-  /// Removes the entry with [id], in memory and in the database.
+  /// The number of deletions from the database to refuse, for tests.
+  @visibleForTesting
+  static int debugDeleteFailures = 0;
+
+  /// Removes the entry with [id], in memory and in the database. When the
+  /// database refuses, the entry stays, in memory too (unless it was
+  /// stored again meanwhile), and this throws: a later removal tries
+  /// again. (`NetCache` does not return such an entry of a sign-out
+  /// meanwhile.)
   Future<void> _drop(String id) async {
     _pendingTouches.remove(id);
-    if (_unindex(id) == null) return;
-    await _deleteKeys([_keyOf(id)]);
+    final record = _unindex(id);
+    if (record == null) return;
+    try {
+      await _deleteKeys([_keyOf(id)]);
+    } on Object {
+      if (!_entries.containsKey(id)) _index(record);
+      rethrow;
+    }
   }
 
   void _warn(String message, [Object? error, StackTrace? stack]) =>
@@ -794,7 +815,8 @@ final class IndexedDbStore extends CacheStore {
 
   /// Removes the least recently used entries (except [except]) until
   /// [needed] bytes, and at least a tenth of the store, are free. Returns
-  /// how many it removed.
+  /// how many it removed. When the database refuses, they all stay, and
+  /// this throws (see [_drop]).
   Future<int> _makeRoom(int needed, {required String except}) async {
     final candidates = [
       for (final record in _entries.values)
@@ -808,11 +830,21 @@ final class IndexedDbStore extends CacheStore {
       removed.add(record.entry.id);
       freed += record.storedSize;
     }
+    final records = <_Record>[];
     for (final id in removed) {
-      _unindex(id);
+      if (_unindex(id) case final record?) records.add(record);
       _pendingTouches.remove(id);
     }
-    if (removed.isNotEmpty) await _deleteKeys(removed.map(_keyOf));
+    if (removed.isEmpty) return 0;
+    try {
+      await _deleteKeys(removed.map(_keyOf));
+    } on Object {
+      // They stay, in memory too, as in _drop: the database still has them.
+      for (final record in records) {
+        if (!_entries.containsKey(record.entry.id)) _index(record);
+      }
+      rethrow;
+    }
     return removed.length;
   }
 

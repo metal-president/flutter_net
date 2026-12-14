@@ -6811,7 +6811,11 @@ void main() {
       expect(releases, 1);
       var closed = false;
       final closing = s.close().then((_) => closed = true);
-      // Time enough for the close to end, if it did not wait.
+      // Time enough for the close to end, if it did not wait. In real
+      // time, because the close works with real files, which a fake clock
+      // does not move on. A slow machine cannot make this fail: a close
+      // that waits has not ended however long this takes; a wait that is
+      // too short only lets a close that does not wait pass.
       await Future.any([
         closing,
         Future<void>.delayed(const Duration(milliseconds: 200)),

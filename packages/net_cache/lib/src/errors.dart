@@ -170,7 +170,11 @@ final class NetCacheStoreException implements NetCacheException {
   /// that scope (of a user who signed out), for the next start of the app
   /// at least. The call returns all the same, and the store tries again
   /// at the next of these calls (and, for some stores, when it closes).
-  /// Null for the other failures of the store.
+  /// Also set, with [CacheClearScope.authorized], on the error that
+  /// `NetCache.flush` and `NetCache.close` report while responses that a
+  /// sign-out could not remove are still there (see
+  /// `NetCache.clearAuthorized`). Null for the other failures of the
+  /// store.
   final CacheClearScope? incompleteClear;
 
   @override

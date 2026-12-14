@@ -102,7 +102,10 @@ final class DiskStore extends CacheStore {
   ///   used (locked by another instance, not writable), with a warning in the
   ///   log and a call to [onError]. False by default: the operations throw the
   ///   error (such as [NetCacheStoreLockedException]) instead, so that the
-  ///   problem is not hidden. [isDiskAvailable] tells which happened.
+  ///   problem is not hidden (except [findIds] and [partialBodies], which
+  ///   return none: such a store keeps nothing, so that the cache's
+  ///   `removeWhere` removes nothing from it, without an error).
+  ///   [isDiskAvailable] tells which happened.
   ///   Either way, a store that could not open its directory deletes what
   ///   earlier runs stored there at a sign-out or a clear of the cache,
   ///   when it can take the directory then (see [beforeClear]). A
@@ -2221,10 +2224,13 @@ final class DiskStore extends CacheStore {
     return out;
   }
 
-  /// Reads the entries from the packed index, without building them.
+  /// Reads the entries from the packed index, without building them. A
+  /// store that could not open its directory and throws (without
+  /// [fallbackToMemory]) returns none: it keeps none (see
+  /// [_keepsNothing]).
   @override
   Future<List<String>> findIds(bool Function(EntrySummary entry) test) async {
-    await _ensureReady();
+    if (await _keepsNothing()) return const [];
     final fallback = _fallback;
     if (fallback != null) return fallback.findIds(test);
     final watch = Stopwatch()..start();
@@ -2799,11 +2805,31 @@ final class DiskStore extends CacheStore {
     return _partials[key];
   }
 
+  /// None in a store that could not open its directory (see
+  /// [_keepsNothing]).
   @override
   Future<List<CacheEntry>> partialBodies() async {
-    await _ensureReady();
+    if (await _keepsNothing()) return const [];
     if (_fallback != null) return const [];
     return [..._partials.values];
+  }
+
+  /// Opens the store if needed, and returns whether it could not open its
+  /// directory and throws what opening threw (without [fallbackToMemory]).
+  /// Such a store keeps no entries and no partial bodies, so that what a
+  /// removal lists ([findIds], [partialBodies]) is none: a sign-out has
+  /// nothing of it to remove, and does not report a failure for it. What
+  /// earlier runs stored in the directory is for [beforeClear]. Throws
+  /// what opening the store throws otherwise (a [StateError] once it is
+  /// closed).
+  Future<bool> _keepsNothing() async {
+    try {
+      await _ensureReady();
+      return false;
+    } on Object {
+      if (!_closed && _directoryNotOpened && _fallback == null) return true;
+      rethrow;
+    }
   }
 
   @override
@@ -3250,7 +3276,9 @@ final class DiskStore extends CacheStore {
   /// another store, of this isolate or of another process, holds it),
   /// deletes the index file, the partial bodies, the bodies and the
   /// temporary files there, and gives the directory up again. It goes on
-  /// as before: in memory, or throwing. (A store that throws keeps the
+  /// as before: in memory, or throwing (except [findIds] and
+  /// [partialBodies], which return none: such a store keeps none). (A
+  /// store that throws keeps the
   /// directory of [transientDirectory], which it may use while it runs:
   /// it is emptied when a store opens the directory.) A store of this
   /// isolate that opens the directory meanwhile waits for the deletion; a

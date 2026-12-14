@@ -17,6 +17,25 @@
   those calls and when it closes, to delete the files of its own that it
   could not delete when it left (with `incompleteClear` while some are
   left).
+- When the store cannot remove some of the responses of authorized
+  requests at `clearAuthorized` (a store of your own whose `remove`
+  throws, or an `IndexedDbStore` whose database refuses), or the parts
+  of their interrupted downloads, or cannot list them, those responses
+  are no longer returned, and those parts no longer continued, while the
+  app runs. Their removal is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`, and `onError` gets one
+  `NetCacheStoreException` with `incompleteClear` and their number. When
+  more than 1,000 cannot be removed, or they cannot be listed, no stored
+  response of an authorized request is returned until a removal of all
+  of them worked (after more than 1,000, until a `clear` worked). A
+  `clear` whose store cannot be emptied keeps them in the same way, and
+  its caller gets the failure (as before, `onError` gets nothing then).
+  Before, a request of the next user for the same URL could get such a
+  response.
+- An `IndexedDbStore` whose database refuses the removal of an entry
+  (also one that it removes to make room) keeps the entry, and throws.
+  Before, it no longer listed the entry while the database still had it,
+  so that later removals left it there for the next page load.
 - A `NetCacheProxy.start` that fails (when it cannot listen on a port)
   leaves nothing that listens to the cache's `updates`.
 
@@ -34,6 +53,19 @@
 
 ### Behaviour changes
 
+- `clearAuthorized` returns how many entries it removed: one that the
+  store could not remove is no longer counted. `clearAuthorizedKeys`
+  still returns the key of each entry, those too. The failures of those
+  removals reach `onError` in one error with `incompleteClear` (see
+  Fixes), instead of one error for each, together with a failure of
+  `CacheStore.beforeClear` in the same call. `flush` and `close` report
+  such an error too while those responses are still there; `entries()`,
+  `removeWhere` and `remove` leave them out.
+- `DiskStore.findIds` and `DiskStore.partialBodies` return none, instead
+  of throwing what opening threw, for a store without `fallbackToMemory`
+  that could not open its directory: it keeps nothing. So a sign-out with
+  such a store reports only what `beforeClear` could not delete, and the
+  cache's `removeWhere` removes nothing from it without an error.
 - `DiskStore.isDiskAvailable()` returns false, and no longer throws what
   opening threw, for a store without `fallbackToMemory` that could not
   open its directory. It still throws a `StateError` once the store is
