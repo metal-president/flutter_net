@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'cache_entry.dart';
+import 'cache_info.dart';
 import 'staged_writer.dart' as staged;
 import 'staged_writer.dart' show StagedCacheWriter;
 import 'store.dart';
@@ -203,6 +204,9 @@ final class MemoryFrontStore extends CacheStore {
     _bytes = 0;
     await inner.clear();
   }
+
+  @override
+  Future<void> beforeClear(CacheClearScope scope) => inner.beforeClear(scope);
 
   @override
   bool get keepsEvictionOrder => inner.keepsEvictionOrder;

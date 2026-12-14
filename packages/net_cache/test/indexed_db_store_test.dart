@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:net_cache/net_cache.dart';
@@ -279,6 +280,146 @@ void main() {
     h.respond(200, body: 'in memory', headers: cacheable);
     await h.get();
     expect((await h.get()).cacheInfo.source, CacheSource.cache);
+  });
+
+  group('a store that works in memory since it opened', () {
+    Iterable<NetCacheStoreException> incomplete(List<Object> errors) => errors
+        .whereType<NetCacheStoreException>()
+        .where((e) => e.incompleteClear != null);
+
+    /// Stores, as an earlier page load did, the response of an authorized
+    /// request and one of a request without credentials.
+    Future<void> earlierPageLoad() async {
+      final h = Harness(store: store());
+      h.respond(200, body: 'private', headers: cacheable, path: '${url}1');
+      h.respond(200, body: 'public', headers: cacheable, path: '${url}2');
+      await h.get(path: '${url}1', headers: {'authorization': 'Bearer one'});
+      await h.get(path: '${url}2');
+      await h.close();
+    }
+
+    Future<int> nextPageLoadFinds() async {
+      final next = store();
+      try {
+        return await next.entryCount();
+      } finally {
+        await next.close();
+      }
+    }
+
+    for (final scope in CacheClearScope.values) {
+      final call = scope == CacheClearScope.all ? 'clear' : 'clearAuthorized';
+      test('empties the database at $call, once it can be opened', () async {
+        await earlierPageLoad();
+        IndexedDbStore.debugFailOpen = true;
+        final s = store();
+        final h = Harness(store: s);
+        addTearDown(h.close);
+        expect(await s.isAvailable(), isFalse);
+        IndexedDbStore.debugFailOpen = false;
+        if (scope == CacheClearScope.all) {
+          await h.cache.clear();
+        } else {
+          await h.cache.clearAuthorized();
+        }
+        expect(incomplete(h.errors), isEmpty);
+        // Still in memory, until the page reloads.
+        expect(s.isUsingMemoryFallback, isTrue);
+        await h.close();
+        expect(await nextPageLoadFinds(), 0);
+      });
+    }
+
+    test('tells a sign-out while the database cannot be opened, and empties '
+        'it when it closes', () async {
+      await earlierPageLoad();
+      IndexedDbStore.debugFailOpen = true;
+      final errors = <Object>[];
+      final s = IndexedDbStore(
+        name: name,
+        flushDelay: Duration.zero,
+        onError: (e, _) => errors.add(e),
+        logLevel: LogLevel.none,
+      );
+      final h = Harness(store: s);
+      addTearDown(h.close);
+      await h.cache.clearAuthorized();
+      expect(
+        incomplete(h.errors).single.incompleteClear,
+        CacheClearScope.authorized,
+      );
+      IndexedDbStore.debugFailOpen = false;
+      expect(await nextPageLoadFinds(), 2);
+      await h.close();
+      expect(incomplete(errors), isEmpty);
+      expect(await nextPageLoadFinds(), 0);
+    });
+
+    test('tells it when it closes while the database still cannot be '
+        'opened', () async {
+      await earlierPageLoad();
+      IndexedDbStore.debugFailOpen = true;
+      final errors = <Object>[];
+      final s = IndexedDbStore(
+        name: name,
+        flushDelay: Duration.zero,
+        onError: (e, _) => errors.add(e),
+        logLevel: LogLevel.none,
+      );
+      final h = Harness(store: s);
+      await h.cache.clearAuthorized();
+      await h.close();
+      expect(incomplete(errors), hasLength(1));
+      IndexedDbStore.debugFailOpen = false;
+      expect(await nextPageLoadFinds(), 2);
+    });
+
+    test('tells nothing where the browser gives no IndexedDB', () async {
+      final object = globalContext.getProperty<JSObject>('Object'.toJS);
+      // A property of the global object itself (it is the global).
+      final original = object.callMethodVarArgs<JSAny?>(
+        'getOwnPropertyDescriptor'.toJS,
+        [globalContext, 'indexedDB'.toJS],
+      );
+      expect(original, isNotNull);
+      object.callMethodVarArgs<JSAny?>('defineProperty'.toJS, [
+        globalContext,
+        'indexedDB'.toJS,
+        {'value': null, 'configurable': true}.jsify(),
+      ]);
+      final h = Harness(
+        store: IndexedDbStore(
+          name: name,
+          flushDelay: Duration.zero,
+          logLevel: LogLevel.none,
+        ),
+      );
+      try {
+        expect(await (h.cache.store as IndexedDbStore).isAvailable(), isFalse);
+        await h.cache.clearAuthorized();
+        await h.cache.clear();
+        await h.close();
+      } finally {
+        // Before the tear-down, which deletes the databases.
+        object.callMethodVarArgs<JSAny?>('defineProperty'.toJS, [
+          globalContext,
+          'indexedDB'.toJS,
+          original,
+        ]);
+      }
+      expect(incomplete(h.errors), isEmpty);
+    });
+
+    test(
+      'a store that uses its database empties nothing before a removal',
+      () async {
+        await earlierPageLoad();
+        final s = store();
+        addTearDown(s.close);
+        await s.beforeClear(CacheClearScope.all);
+        expect(await s.entryCount(), 2);
+      },
+    );
   });
 
   test('opens again after another tab upgrades the database', () async {

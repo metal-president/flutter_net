@@ -1,3 +1,19 @@
+## 0.2.1
+
+- Requires `net_cache` 0.2.1.
+- The default disk cache, first used before a binding of Flutter exists
+  and without a `cacheDirectory` from `NetImage.configure`, works in
+  memory only until a binding exists, where the lookup of its directory
+  needs one: then it uses the disk. When `NetImage.clearAuthorized` or
+  `NetImage.clearAll` came meanwhile, it first empties the directory, so
+  that the images that earlier runs stored there for the user who signed
+  out are not shown. Before, it worked in memory for the rest of the run,
+  and left those images on the disk.
+- When the disk cache could not be used since the app started,
+  `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
+  runs stored on the disk if the directory can be used at that moment
+  (see `net_cache` 0.2.1).
+
 ## 0.2.0
 
 - This version fixes cases in which an image of a user who had signed out

@@ -143,15 +143,35 @@ final class NetCacheStoreCorruptedException implements NetCacheException {
 
 /// Reading or writing the store failed. The request still got its response
 /// from the network; the response was not stored.
+///
+/// With [incompleteClear], a `NetCache.clearAuthorized` or a
+/// `NetCache.clear` could not remove everything that it removes.
 final class NetCacheStoreException implements NetCacheException {
   /// Creates a store error.
-  NetCacheStoreException(this.message, [this.cause]);
+  NetCacheStoreException(this.message, [this.cause]) : incompleteClear = null;
+
+  /// Creates the error of a removal of [incompleteClear] that could not
+  /// remove everything (see [incompleteClear]).
+  NetCacheStoreException.incompleteClear(
+    this.message,
+    CacheClearScope this.incompleteClear, [
+    this.cause,
+  ]);
 
   @override
   final String message;
 
   /// The underlying error.
   final Object? cause;
+
+  /// Set when a `NetCache.clearAuthorized` ([CacheClearScope.authorized])
+  /// or a `NetCache.clear` ([CacheClearScope.all]) could not remove
+  /// everything that it removes: the store may still keep responses of
+  /// that scope (of a user who signed out), for the next start of the app
+  /// at least. The call returns all the same, and the store tries again
+  /// at the next of these calls (and, for some stores, when it closes).
+  /// Null for the other failures of the store.
+  final CacheClearScope? incompleteClear;
 
   @override
   String toString() =>

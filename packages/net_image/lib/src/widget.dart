@@ -704,12 +704,11 @@ class NetImage extends StatefulWidget {
   /// nothing decoded or shown to forget. The default disk cache may not
   /// find its directory there unless [configure] gave it one
   /// (`cacheDirectory`): the lookup of the platform can need the binding,
-  /// as it does in a test. It then works in memory from then on, and what
-  /// an earlier run stored on the disk is not removed. [isDiskAvailable]
-  /// is false then: an app that checks it after a sign-out (see "Notes"
-  /// in the README) learns so that what is on the disk is still to be
-  /// removed. So call this once the binding exists, or with a [cache]
-  /// whose store needs none.
+  /// as it does in a test. It then works in memory until a binding
+  /// exists, and when it finds its directory then, it empties it before
+  /// it uses it: what an earlier run stored on the disk is removed then,
+  /// and not by this call. [isDiskAvailable] is false until then (see
+  /// "Notes" in the README).
   static Future<void> clearAll({NetCache? cache}) => _signOut(
     cache,
     first: (caches) async {
@@ -852,12 +851,11 @@ class NetImage extends StatefulWidget {
   /// nothing decoded or shown to forget. The default disk cache may not
   /// find its directory there unless [configure] gave it one
   /// (`cacheDirectory`): the lookup of the platform can need the binding,
-  /// as it does in a test. It then works in memory from then on, and what
-  /// an earlier run stored on the disk is not removed. [isDiskAvailable]
-  /// is false then: an app that checks it after a sign-out (see "Notes"
-  /// in the README) learns so that what is on the disk is still to be
-  /// removed. So call this once the binding exists, or with a [cache]
-  /// whose store needs none.
+  /// as it does in a test. It then works in memory until a binding
+  /// exists, and when it finds its directory then, it empties it before
+  /// it uses it: what an earlier run stored on the disk is removed then,
+  /// and not by this call. [isDiskAvailable] is false until then (see
+  /// "Notes" in the README).
   static Future<int> clearAuthorized({NetCache? cache}) => _signOut(cache);
 
   /// What a sign-out does about the images of authorized requests: the

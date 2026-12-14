@@ -11,6 +11,7 @@ import 'package:meta/meta.dart';
 
 import '../byte_range.dart';
 import '../cache_entry.dart';
+import '../cache_info.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
@@ -101,7 +102,10 @@ final class DiskStore extends CacheStore {
   ///   used (locked by another instance, not writable), with a warning in the
   ///   log and a call to [onError]. False by default: the operations throw the
   ///   error (such as [NetCacheStoreLockedException]) instead, so that the
-  ///   problem is not hidden. [isDiskAvailable] tells which happened. A
+  ///   problem is not hidden. [isDiskAvailable] tells which happened.
+  ///   Either way, a store that could not open its directory deletes what
+  ///   earlier runs stored there at a sign-out or a clear of the cache,
+  ///   when it can take the directory then (see [beforeClear]). A
   ///   store whose directory was deleted while it runs, and that finds the
   ///   directory locked by a store of another process when it makes it
   ///   again (or cannot write its owner file there, or cannot lock it
@@ -153,6 +157,11 @@ final class DiskStore extends CacheStore {
   @visibleForTesting
   static Future<void> Function(String operation, String path)?
   debugBeforeFileOperation;
+
+  /// Called when a store releases its directory, before it closes the
+  /// lock file, for tests: the release waits for the future it returns.
+  @visibleForTesting
+  static Future<void> Function()? debugBeforeLockRelease;
 
   /// What the store holds now (file slots, files in use, writers), to tell
   /// why something waits. For tests.
@@ -248,8 +257,25 @@ final class DiskStore extends CacheStore {
   RandomAccessFile? _lockHandle;
   String? _canonicalPath;
 
+  /// Whether the store could not open its directory: it works in memory
+  /// since it opened, or (without [fallbackToMemory]) its operations throw
+  /// what opening threw. [beforeClear] then deletes what earlier runs
+  /// stored there.
+  bool _directoryNotOpened = false;
+
+  /// The widest scope of a [beforeClear] that could not delete all that it
+  /// deletes, which [close] tries again; null when none is owed.
+  CacheClearScope? _clearOwed;
+
+  /// The deletion of [_sweepDirectory] in progress, if any.
+  Future<void>? _sweeping;
+
   /// The directories of the stores open in this isolate.
   static final _openDirectories = <String>{};
+
+  /// The deletions of [beforeClear] in progress in this isolate, by
+  /// directory: a store that opens a directory waits for its deletion.
+  static final _sweeps = <String, Completer<void>>{};
   RandomAccessFile? _journal;
   final _journalLock = _Lock();
   final _pendingRecords = <Uint8List>[];
@@ -332,11 +358,19 @@ final class DiskStore extends CacheStore {
   /// then); see [isDiskAvailable].
   bool get isUsingMemoryFallback => _fallback != null;
 
-  /// Opens the store if needed, and returns whether it uses its directory
-  /// (false when it fell back to memory, see [fallbackToMemory]). Throws
-  /// what opening threw when the store does not fall back.
+  /// Opens the store if needed, and returns whether it uses its directory:
+  /// false when it could not open it (it works in memory, see
+  /// [fallbackToMemory], or, without that, its operations throw what
+  /// opening threw), and when it left it while it ran. Throws only a
+  /// [StateError], once the store is closed.
   Future<bool> isDiskAvailable() async {
-    await _ensureReady();
+    _checkOpen();
+    try {
+      await _ensureReady();
+    } on Object {
+      // Opening failed, and the store does not fall back to memory.
+      return false;
+    }
     return _fallback == null;
   }
 
@@ -683,9 +717,10 @@ final class DiskStore extends CacheStore {
   /// The rule for the file `lock`: on Android, iOS, macOS and Linux a file
   /// lock belongs to the process, and closing any handle of the file in
   /// the process releases it, silently. So the file is opened only where
-  /// the lock is taken ([_open], [_restoreLock]), its handles are closed
-  /// only where the lock is given up ([_releaseLock]; or at once, for a
-  /// handle that did not get the lock), and nothing else opens it: not to
+  /// the lock is taken ([_open], [_restoreLock], [_sweepDirectory]), its
+  /// handles are closed only where the lock is given up ([_releaseLock],
+  /// the end of [_sweepDirectory]; or at once, for a handle that did not
+  /// get the lock), and nothing else opens it: not to
   /// read it, to take its length or to copy it. Who owns the directory is
   /// read from the file `owner` instead, and the code that lists and
   /// deletes files works in the directories below (`data`, `headers`,
@@ -705,6 +740,9 @@ final class DiskStore extends CacheStore {
     try {
       await directory.create(recursive: true);
       final canonical = await directory.resolveSymbolicLinks();
+      // A store that deletes what earlier runs stored there (one that
+      // could not open the directory) holds it for that time only.
+      await _sweeps[canonical]?.future;
       // File locks do not exclude a second store in the same process.
       if (!_openDirectories.add(canonical)) {
         throw NetCacheStoreLockedException(directory.path);
@@ -731,6 +769,7 @@ final class DiskStore extends CacheStore {
       _background = _removeOrphans();
     } on Object catch (error, stack) {
       await _releaseLock();
+      _directoryNotOpened = true;
       if (!fallbackToMemory) rethrow;
       final hint = error is NetCacheStoreLockedException && Platform.isWindows
           ? ' On Windows, a hot restart can leave the lock held by the old '
@@ -868,30 +907,47 @@ final class DiskStore extends CacheStore {
       path.startsWith('${_path('partial')}${Platform.pathSeparator}') &&
       (path.endsWith('.json') || path.endsWith('.json.tmp'));
 
-  Future<void> _releaseLock() async {
-    for (final former in _formerLockHandles) {
+  /// Releases the directory: closes the lock file. Calls that come while
+  /// a release is in progress wait for it.
+  Future<void> _releaseLock() =>
+      _releasing ??= _releaseLockOnce().whenComplete(() => _releasing = null);
+
+  /// The release of the directory in progress (see [_releaseLock]).
+  Future<void>? _releasing;
+
+  Future<void> _releaseLockOnce() async {
+    final formers = [..._formerLockHandles];
+    _formerLockHandles.clear();
+    for (final former in formers) {
       try {
         await former.close();
       } on Object {
         // Ignore: the handle is being discarded.
       }
     }
-    _formerLockHandles.clear();
     final canonical = _canonicalPath;
     _canonicalPath = null;
-    if (canonical != null) _openDirectories.remove(canonical);
     final handle = _lockHandle;
     _lockHandle = null;
-    if (handle == null) return;
     try {
-      await handle.unlock();
-    } on Object {
-      // Closing releases the lock as well.
-    }
-    try {
-      await handle.close();
-    } on Object {
-      // Ignore: the handle is being discarded.
+      if (handle == null) return;
+      final hook = debugBeforeLockRelease;
+      if (hook != null) await hook();
+      try {
+        await handle.unlock();
+      } on Object {
+        // Closing releases the lock as well.
+      }
+      try {
+        await handle.close();
+      } on Object {
+        // Ignore: the handle is being discarded.
+      }
+    } finally {
+      // Only once the handle is closed: a store of this isolate that
+      // opened the directory while it was closing would have its lock
+      // released by that close (a lock belongs to the process).
+      if (canonical != null) _openDirectories.remove(canonical);
     }
   }
 
@@ -3182,6 +3238,295 @@ final class DiskStore extends CacheStore {
     }
   }
 
+  /// Before the cache removes the entries of [scope] (at a sign-out, or a
+  /// `clear` of the cache).
+  ///
+  /// A store that could not open its directory (it works in memory since
+  /// it opened, or its operations throw, see [fallbackToMemory]) never
+  /// read what earlier runs stored there, and its removals do not reach
+  /// it. Here it deletes all of it, whatever [scope], the responses that
+  /// are not of authorized requests too: it takes the directory as
+  /// opening it does, for the time of the deletion (it cannot while
+  /// another store, of this isolate or of another process, holds it),
+  /// deletes the index file, the partial bodies, the bodies and the
+  /// temporary files there, and gives the directory up again. It goes on
+  /// as before: in memory, or throwing. (A store that throws keeps the
+  /// directory of [transientDirectory], which it may use while it runs:
+  /// it is emptied when a store opens the directory.) A store of this
+  /// isolate that opens the directory meanwhile waits for the deletion; a
+  /// store of another process cannot take the directory then, and works
+  /// in memory (or throws) as when another store holds it. Body files
+  /// that cannot be deleted are told, with their number, to [onError] and
+  /// to the log, at each such deletion: no entry names them any more, and
+  /// the next store that opens the directory deletes them in the
+  /// background.
+  ///
+  /// A store that left its directory while it ran deleted its own files
+  /// there then (see [fallbackToMemory]): here it tries once more to
+  /// delete those that it could not delete then, and no other file. It
+  /// tries once more when it closes as well.
+  ///
+  /// When the directory cannot be taken, or the index file, the metadata
+  /// file of a partial body or an own file cannot be deleted, this throws
+  /// a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to [scope]: those
+  /// responses can be found again by a later run. The store tries again at
+  /// the next call of this method and when it closes. A store that uses
+  /// its directory does nothing here.
+  @override
+  Future<void> beforeClear(CacheClearScope scope) async {
+    _checkOpen();
+    try {
+      await _ensureReady();
+    } on Object {
+      // Opening failed, and the store does not fall back to memory.
+    }
+    if (_directoryNotOpened) {
+      await _deleteEarlierRuns(scope);
+    } else if (_fallback != null) {
+      await _deleteOwnFilesLeft(scope);
+    }
+  }
+
+  /// Deletes what earlier runs stored in the directory, which this store
+  /// could not open (see [beforeClear]). Throws the error of the
+  /// removal of [scope] when it cannot.
+  Future<void> _deleteEarlierRuns(CacheClearScope scope) async {
+    try {
+      await (_sweeping ??= _sweepDirectory().whenComplete(
+        () => _sweeping = null,
+      ));
+    } on Object catch (error, stack) {
+      _clearOwed = _wider(_clearOwed, scope);
+      Error.throwWithStackTrace(
+        NetCacheStoreException.incompleteClear(
+          error is NetCacheStoreLockedException
+              ? 'The disk cache in ${directory.path} is in use by another '
+                    'instance: what earlier runs stored there is not deleted'
+              : 'What earlier runs stored in the disk cache in '
+                    '${directory.path} could not all be deleted',
+          scope,
+          error,
+        ),
+        stack,
+      );
+    }
+    _clearOwed = null;
+  }
+
+  /// Takes the directory, which this store could not open, as [_open]
+  /// does, deletes the files of the store there ([_deleteStoredFiles]),
+  /// and gives the directory up. Throws a [NetCacheStoreLockedException]
+  /// when another store holds the directory.
+  Future<void> _sweepDirectory() async {
+    // Nothing is stored where there is no directory (and none is made).
+    if (!await directory.exists()) return;
+    final canonical = await directory.resolveSymbolicLinks();
+    // File locks do not exclude a second store in the same process.
+    if (!_openDirectories.add(canonical)) {
+      throw NetCacheStoreLockedException(directory.path);
+    }
+    final done = _sweeps[canonical] = Completer<void>();
+    RandomAccessFile? handle;
+    try {
+      final opened = await File(_path('lock')).open(mode: FileMode.append);
+      try {
+        await opened.lock(FileLock.exclusive);
+      } on FileSystemException catch (e) {
+        await opened.close();
+        throw NetCacheStoreLockedException(directory.path, e);
+      }
+      handle = opened;
+      await _deleteStoredFiles();
+    } finally {
+      if (handle != null) {
+        try {
+          await handle.unlock();
+        } on Object {
+          // Closing releases the lock as well.
+        }
+        try {
+          await handle.close();
+        } on Object {
+          // Ignore: the handle is being discarded.
+        }
+      }
+      // Only once the handle is closed (see _releaseLock).
+      _openDirectories.remove(canonical);
+      _sweeps.remove(canonical);
+      done.complete();
+    }
+  }
+
+  /// Under the lock of [_sweepDirectory]: deletes the files that the store
+  /// keeps in its directory. First the index file and the metadata files
+  /// of partial bodies, which a later run would read: when one of them
+  /// cannot be deleted, this throws that error, once it has tried the
+  /// others. Then the bodies, the files of headers, the temporary files
+  /// and the files of new indexes that runs left, which nothing names
+  /// once those are gone: those that cannot be deleted are told, in one
+  /// report.
+  Future<void> _deleteStoredFiles() async {
+    Object? failure;
+    StackTrace? failureStack;
+    Future<void> deleteRead(String path) async {
+      try {
+        await _retry('delete', path, () => File(path).delete());
+      } on PathNotFoundException {
+        // Not there.
+      } on FileSystemException catch (error, stack) {
+        failure ??= error;
+        failureStack ??= stack;
+      }
+    }
+
+    await deleteRead(_path('index'));
+    try {
+      await for (final item in Directory(_path('partial')).list()) {
+        if (item is File && _isFixedName(item.path)) {
+          await deleteRead(item.path);
+        }
+      }
+    } on PathNotFoundException {
+      // No partial body.
+    } on FileSystemException catch (error, stack) {
+      failure ??= error;
+      failureStack ??= stack;
+    }
+    var left = 0;
+    for (final name in [
+      'data',
+      'headers',
+      'partial',
+      'tmp',
+      // Not those of a store that throws, which it may use while it runs.
+      if (_fallback != null) 'files',
+    ]) {
+      final dir = Directory(_path(name));
+      try {
+        await _retry('delete', dir.path, () => dir.delete(recursive: true));
+      } on PathNotFoundException {
+        // Not there.
+      } on FileSystemException {
+        left += await _countFiles(dir);
+      }
+    }
+    final newIndex = RegExp(r'^index\.(?:[0-9a-f]+\.tmp|tmp|restored)$');
+    try {
+      await for (final item in directory.list()) {
+        if (item is! File || !newIndex.hasMatch(item.uri.pathSegments.last)) {
+          continue;
+        }
+        try {
+          await _retry('delete', item.path, item.delete);
+        } on PathNotFoundException {
+          // Gone meanwhile.
+        } on FileSystemException {
+          left++;
+        }
+      }
+    } on FileSystemException {
+      // Not listed: those files are deleted when a store opens the
+      // directory.
+    }
+    final error = failure;
+    if (error != null) Error.throwWithStackTrace(error, failureStack!);
+    if (left == 0) return;
+    final leftError = NetCacheStoreException(
+      '$left files that earlier runs stored in the disk cache in '
+      '${directory.path} could not be deleted. No entry names them any '
+      'more: the next store that opens the directory deletes them',
+    );
+    logMessage(
+      enabled: logLevel,
+      handler: onLog,
+      package: 'net_cache',
+      level: LogLevel.warning,
+      message: leftError.message,
+      time: DateTime.now(),
+    );
+    _report(leftError, StackTrace.current);
+  }
+
+  /// The number of files in [dir] and below, as far as it can be listed.
+  static Future<int> _countFiles(Directory dir) async {
+    var count = 0;
+    try {
+      await for (final item in dir.list(recursive: true)) {
+        if (item is File) count++;
+      }
+    } on FileSystemException {
+      // Not counted.
+    }
+    return count;
+  }
+
+  /// After a fallback to memory while the store ran (see
+  /// [_fallBackToMemory]): deletes again, by their names, the files that
+  /// this store wrote in the directory that it left and could not delete
+  /// then. Those that reads or writers still use are not counted: they go
+  /// when those end. Throws the error of the removal of [scope] when
+  /// files are left; without a [scope] (at a close with no failed removal
+  /// owed), each file that cannot be deleted is logged only.
+  Future<void> _deleteOwnFilesLeft(CacheClearScope? scope) async {
+    // Those of the fallback that are still being deleted.
+    await _deleting;
+    final own = _ownFiles;
+    if (own == null) return;
+    bool inUse(String path) =>
+        _pins.containsKey(path) || _writing.contains(path);
+    for (final path in own.toList()) {
+      if (!inUse(path)) await _delete(File(path));
+    }
+    final left = own.where((path) => !inUse(path)).length;
+    if (left == 0) {
+      _clearOwed = null;
+      return;
+    }
+    if (scope == null) return;
+    _clearOwed = _wider(_clearOwed, scope);
+    throw NetCacheStoreException.incompleteClear(
+      '$left files that this store wrote in the disk cache in '
+      '${directory.path}, which it left, could not be deleted',
+      scope,
+    );
+  }
+
+  /// What [close] does when a [beforeClear] could not delete everything:
+  /// tries once more, and tells a failure to [onError] and the log. A
+  /// store that left its directory while it ran also tries once more to
+  /// delete its own files there without that (see [_deleteOwnFilesLeft]).
+  Future<void> _retryOwedClear() async {
+    try {
+      await _sweeping;
+    } on Object {
+      // Told by its beforeClear.
+    }
+    final scope = _clearOwed;
+    try {
+      if (_directoryNotOpened) {
+        if (scope != null) await _deleteEarlierRuns(scope);
+      } else if (_fallback != null) {
+        await _deleteOwnFilesLeft(scope);
+      }
+    } on Object catch (error, stack) {
+      logMessage(
+        enabled: logLevel,
+        handler: onLog,
+        package: 'net_cache',
+        level: LogLevel.warning,
+        message: 'When the store closed: $error',
+        time: DateTime.now(),
+        error: error,
+        stackTrace: stack,
+      );
+      _report(error, stack);
+    }
+  }
+
+  static CacheClearScope _wider(CacheClearScope? a, CacheClearScope b) =>
+      a == CacheClearScope.all ? a! : b;
+
   Future<void> _clearUnlessTaken() async {
     // Queued at once under the index lock, before a close that comes
     // after it. When the directory is not this store's (see
@@ -3432,8 +3777,7 @@ final class DiskStore extends CacheStore {
   ///
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;
-  /// if `close` is called during that, the lock file can still be open
-  /// for a moment after `close` returned.
+  /// a `close` called during that returns once the lock file is closed.
   @override
   Future<void> close() async {
     if (_closed) return;
@@ -3452,6 +3796,7 @@ final class DiskStore extends CacheStore {
     }
     _flushTimer?.cancel();
     _flushTimer = null;
+    await _retryOwedClear();
     final fallback = _fallback;
     if (fallback != null) {
       _closed = true;

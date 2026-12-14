@@ -2,8 +2,42 @@
 
 ### Fixes
 
+- A `DiskStore` that could not open its directory (it works in memory
+  since it opened, or, without `fallbackToMemory`, its operations throw)
+  now deletes what earlier runs stored there at `clearAuthorized` and
+  `clear` of the cache, when it can take the directory at that moment:
+  the responses of the user who signed out, and every other response
+  there. When it cannot, that does not make the call throw: the cache's
+  `onError` gets a `NetCacheStoreException` with `incompleteClear`, and
+  the store tries again at the next of these calls and when it closes. An
+  `IndexedDbStore` that could not open its database empties it in the
+  same way. Before, those responses were found by the next run that
+  could use the directory or the database.
+- A `DiskStore` that left its directory while it ran tries again, at
+  those calls and when it closes, to delete the files of its own that it
+  could not delete when it left (with `incompleteClear` while some are
+  left).
 - A `NetCacheProxy.start` that fails (when it cannot listen on a port)
   leaves nothing that listens to the cache's `updates`.
+
+### New
+
+- `CacheStore.beforeClear`, which the cache calls at the start of
+  `clearAuthorized` and `clear`, before it removes entries. It does
+  nothing by default. A store of your own that wraps another store has
+  to pass it on (see "A sign-out while the store works in memory" in the
+  README). A store written with `implements CacheStore` (instead of
+  `extends`, as the class asks) has to add it.
+- `NetCacheStoreException.incompleteClear` (and the constructor of the
+  same name): set on the error of a `clearAuthorized` or a `clear` that
+  could not remove everything it removes.
+
+### Behaviour changes
+
+- `DiskStore.isDiskAvailable()` returns false, and no longer throws what
+  opening threw, for a store without `fallbackToMemory` that could not
+  open its directory. It still throws a `StateError` once the store is
+  closed.
 
 ### Changes
 

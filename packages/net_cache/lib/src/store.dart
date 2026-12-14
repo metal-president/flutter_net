@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'byte_range.dart';
 import 'cache_entry.dart';
+import 'cache_info.dart';
+import 'errors.dart';
 import 'slices.dart';
 
 /// Where a `NetCache` keeps responses: their metadata ([CacheEntry]) and
@@ -130,6 +132,23 @@ abstract class CacheStore {
 
   /// Removes every entry and body, and every partial body.
   Future<void> clear();
+
+  /// Called by the cache before it removes the entries of [scope]: at the
+  /// start of `NetCache.clearAuthorized` ([CacheClearScope.authorized])
+  /// and of `NetCache.clear` ([CacheClearScope.all]), before their calls
+  /// of [findIds], [remove] or [clear], under the lock that the commits
+  /// and the removals of the cache take.
+  ///
+  /// For a store that keeps what those calls do not reach, such as what
+  /// earlier runs stored in a directory that the store could not open
+  /// (see `DiskStore`): the store removes it here, or throws. The cache
+  /// then goes on with the removal, and its `onError` gets a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
+  /// (the error that the store threw, when it is one already). A store
+  /// that wraps another one passes the call on.
+  ///
+  /// Does nothing by default.
+  Future<void> beforeClear(CacheClearScope scope) async {}
 
   /// The bytes that the stored bodies take: the sum of their sizes, or
   /// more for a store that keeps them encoded (such as `DiskStore` with a

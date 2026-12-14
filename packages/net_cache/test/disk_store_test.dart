@@ -34,6 +34,7 @@ void main() {
 
   tearDown(() async {
     DiskStore.debugBeforeFileOperation = null;
+    DiskStore.debugBeforeLockRelease = null;
     DiskStore.debugRetryOnAllPlatforms = false;
     DiskStore.debugRetryOnNoPlatform = false;
     try {
@@ -6791,6 +6792,40 @@ void main() {
 
     tearDown(() => DiskStore.compactionSlack = 1000);
 
+    test('a close during the release of the directory returns once the '
+        'lock file is closed: a store of this isolate opened then uses the '
+        'disk', () async {
+      final s = store(errors: []);
+      addTearDown(s.close);
+      expect(await s.entries(), isEmpty);
+      final release = Completer<void>();
+      var releases = 0;
+      DiskStore.debugBeforeLockRelease = () {
+        releases++;
+        return release.future;
+      };
+      unawaited(s.debugTakenByAnotherStore());
+      for (var i = 0; i < 500 && releases == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(releases, 1);
+      var closed = false;
+      final closing = s.close().then((_) => closed = true);
+      // Time enough for the close to end, if it did not wait.
+      await Future.any([
+        closing,
+        Future<void>.delayed(const Duration(milliseconds: 200)),
+      ]);
+      expect(closed, isFalse);
+      release.complete();
+      await closing;
+      expect(releases, 1);
+      DiskStore.debugBeforeLockRelease = null;
+      final next = store();
+      addTearDown(next.close);
+      expect(await next.isDiskAvailable(), isTrue);
+    });
+
     test('the store no longer writes to the index', () async {
       final s = DiskStore(
         dir(),
@@ -7742,14 +7777,16 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
     );
 
-    test('without fallbackToMemory, isDiskAvailable throws', () async {
+    test('without fallbackToMemory, isDiskAvailable returns false, and the '
+        'operations throw', () async {
       final first = store();
       addTearDown(first.close);
       await first.entries();
       final second = store();
       addTearDown(second.close);
+      expect(await second.isDiskAvailable(), isFalse);
       await expectLater(
-        second.isDiskAvailable(),
+        second.entries(),
         throwsA(isA<NetCacheStoreLockedException>()),
       );
     });

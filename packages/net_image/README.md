@@ -690,19 +690,24 @@ stays stored, since another download would give the same result.
   tells whether the disk is in use.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized()` and `NetImage.clearAll()` remove the images
-  of this run: those that earlier runs stored on the disk stay, and a
-  start that can use the disk finds them. A default disk cache that is
-  first used before a binding of Flutter exists, without a
-  `cacheDirectory` from `NetImage.configure`, can be such a cache: where
-  the lookup of its directory needs the binding (in a test, for example),
-  it does not find it, and works in memory for the rest of the run.
-  `NetImage.isDiskAvailable()`
-  tells. When it is false at a sign-out, the app has to note that in
-  storage of its own that outlasts a restart, and to call
-  `NetImage.clearAuthorized()` at the next start where it is true, before
-  it shows an image. This is for an app whose images are stored on a
-  disk: on the web without `webPersistentCache`, nothing is, and
-  `NetImage.isDiskAvailable()` is false.
+  of this run, and delete those that earlier runs stored on the disk when
+  the directory can be used at that moment (the cache keeps working in
+  memory). Otherwise those stay, a warning is logged, and the cache
+  tries again at the next of these calls and when it closes; a start
+  that can use the disk finds them. A default disk cache that is first
+  used before a binding of Flutter exists, without a `cacheDirectory`
+  from `NetImage.configure`, does not find its directory where the lookup
+  needs the binding (in a test, for example): it works in memory until a
+  binding exists, and then (from an operation at most 0.1 s later) uses
+  the disk. When one of these calls came meanwhile, it first empties the
+  directory, also when it closes before it used the disk.
+  `NetImage.isDiskAvailable()` tells whether the disk is in use. When it
+  is false at a sign-out, the app has to note that in storage of its own
+  that outlasts a restart, and to call `NetImage.clearAuthorized()` at
+  the next start where it is true, before it shows an image. This is for
+  an app whose images are stored on a disk: on the web without
+  `webPersistentCache`, nothing is, and `NetImage.isDiskAvailable()` is
+  false.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock of the disk cache, so the default cache works in memory
   until the app is restarted.

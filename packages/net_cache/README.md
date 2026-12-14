@@ -173,7 +173,8 @@ What the call does:
     worked, `entries()` can list those responses at its next start, with
     their URLs, until each is first read; none of them is returned.
   - A store that works in memory since it opened, or that could not open
-    its directory, removes nothing from it: see
+    its directory, deletes there what earlier runs stored only when it
+    can take the directory during the call, or when it closes: see
     [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
   - The store does not ask the operating system to write to the device
     at once: after a power loss, or a crash of the operating system,
@@ -186,8 +187,8 @@ the `onError` of the cache. Treat an error that either of the two gets
 during the call as a sign-out that is not done: call `clearAuthorized`
 again, or `clear`, which throws when the clear of the store fails.
 During a sign-out, call `flush()` of the cache, not of the store: a
-failure then reaches the `onError` of the cache. A store that could not
-open its directory needs more than that: see
+failure then reaches the `onError` of the cache. For a store that could
+not open its directory, see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
@@ -1004,7 +1005,8 @@ rules of RFC 9111 for shared caches:
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
-    page loads stored in the database stays there: see
+    page loads stored in the database is emptied at a sign-out only when
+    the database can be opened then: see
     [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
   - It takes a `cipher` like `DiskStore` (see [Encryption](#encryption)).
 
@@ -1108,38 +1110,65 @@ rules of RFC 9111 for shared caches:
 A `DiskStore` that works in memory since it opened (with
 `fallbackToMemory: true`, its directory held by another store or not
 usable at that moment) did not read what earlier runs stored in the
-directory, and does not change it: `clear`, `clearAuthorized`, `remove`
-and `removeWhere` remove nothing there, and return as usual. The
-responses of authorized requests that earlier runs stored are found again
-by the next run that can use the directory. An `IndexedDbStore` that
-could not open its database is in the same case, for what earlier page
-loads stored in it.
+directory, and its removals do not reach it. So at `clearAuthorized` and
+`clear` of the cache, the store tries to take the directory, as opening it
+does, and deletes all that earlier runs stored there, whatever the call:
+the responses of requests that were not authorized too. It then gives the
+directory up, and works in memory until the app restarts. `remove` and
+`removeWhere` do not do this. A store of this isolate that opens the
+directory meanwhile waits for that deletion; a store of another process
+that opens it then cannot take it, and works in memory (or throws) as
+when another store holds it. A `DiskStore` without `fallbackToMemory`
+(the default) that cannot open its directory does the same at those
+calls; its other operations throw what opening threw (a
+`NetCacheStoreLockedException` when another store holds the directory),
+so `onError` gets those errors during the call too, and `clear` throws
+what the clear of the store throws, as it does for any store.
 
-A `DiskStore` without `fallbackToMemory` (the default) that cannot open
-its directory removes nothing there either, and tells it in another way:
-its operations throw, so `clearAuthorized` removes nothing there and
-`onError` gets the error (a `NetCacheStoreLockedException` when another
-store holds the directory), and `isDiskAvailable()` throws instead of
-returning false.
+When the store cannot take the directory (another store still holds it),
+or cannot delete its index file or the file that describes the part of an
+interrupted download, that does not make the call throw: the `onError` of
+the cache gets a `NetCacheStoreException` whose `incompleteClear` is set.
+The store tries again at the next `clearAuthorized` or `clear`, and when
+it closes (the `onError` of the store gets a failure then). If the app
+ends before one of them worked, the next run that can use the directory
+finds those responses. The other files there (bodies, headers) are no
+longer named by anything once those two kinds are gone: those that cannot
+be deleted are told to the `onError` of the store, with their number, at
+each such deletion, and the next store that opens the directory deletes
+them in the background.
 
-After a sign-out, check `await store.isDiskAvailable()` (`isAvailable()`
-of an `IndexedDbStore`). When it is false, or throws, the cache cannot do
-the rest:
-the app has to note, in storage of its own that outlasts a restart, that
-the sign-out did not reach what earlier runs stored, and to call
-`clearAuthorized` at the next start where it is true, before it sends a
-request.
+An `IndexedDbStore` that could not open its database does the same with
+the database: at those calls it opens it, if it can at that moment, and
+empties it (for every tab of the site), and it works in memory until the
+page reloads.
 
 A store that left its directory while it ran deletes the files of its
-entries there, those of earlier runs included, once each. Files that
-could not be deleted then stay (a warning in the log of the store tells
-of each; the store of the default disk cache of `net_image` has its log
-turned off), and when both files of an entry stay, a later run that can
-use the directory may find that response. A body file that a reader
-still reads is deleted when the reader has read it or let go of it, with
-no warning. If the app ends before that, the file stays, and a later run
-does not find it as a response. The check above is for such a store too:
-`isDiskAvailable()` is false for it as well.
+entries there, those of earlier runs included, once each, and no other
+file (the directory may be another store's now). Those that could not be
+deleted then are tried again at each `clearAuthorized` and `clear`, and
+when it closes; while some are left, the `onError` of the cache gets an
+error with `incompleteClear` at those calls (a warning in the log of the
+store tells of each file; the store of the default disk cache of
+`net_image` has its log turned off). When both files of an entry stay, a
+later run that can use the directory may find that response. A body file
+that a reader still reads is deleted when the reader has read it or let
+go of it, with no warning. If the app ends before that, the file stays,
+and a later run does not find it as a response.
+
+`isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns
+false for all of these stores, and does not throw. When the `onError` of
+the cache gets an error with `incompleteClear` during a sign-out, the app
+has to note, in storage of its own that outlasts a restart, that the
+sign-out did not reach what earlier runs stored, and to call
+`clearAuthorized` at the next start, before it sends a request.
+
+All of this goes through `CacheStore.beforeClear`, which the cache calls
+on its store. A store of your own that wraps a `DiskStore` or an
+`IndexedDbStore` has to pass that call on: one written for an earlier
+version does not, and then neither deletes nor tells anything. With
+such a store, treat `isDiskAvailable()` that is false after a sign-out
+as a sign-out that did not reach what earlier runs stored, as above.
 
 ### Encryption
 

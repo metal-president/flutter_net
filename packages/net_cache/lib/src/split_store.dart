@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'cache_entry.dart';
+import 'cache_info.dart';
 import 'memory_store.dart';
 import 'staged_writer.dart' as staged;
 import 'staged_writer.dart' show StagedCacheWriter;
@@ -263,6 +264,10 @@ final class SplitStore extends CacheStore {
     await _memory.clear();
     await main.clear();
   }
+
+  // The memory part keeps nothing beyond its entries.
+  @override
+  Future<void> beforeClear(CacheClearScope scope) => main.beforeClear(scope);
 
   @override
   bool get keepsEvictionOrder => main.keepsEvictionOrder;

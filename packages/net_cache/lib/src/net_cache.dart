@@ -3211,6 +3211,15 @@ class NetCache {
   /// [close] that comes meanwhile ends this wait at once, and waits for
   /// that write itself before it closes the store.
   ///
+  /// First, it lets the store remove what it keeps that the removal of
+  /// entries does not reach (`CacheStore.beforeClear`): a `DiskStore` that
+  /// could not open its directory, or an `IndexedDbStore` that could not
+  /// open its database, deletes there what earlier runs stored. When that
+  /// fails, [onError] gets a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear], and the call goes on and
+  /// returns (see "A sign-out while the store works in memory" in the
+  /// README).
+  ///
   /// Before it returns, it has the store write what is pending
   /// (`CacheStore.flush`): a `DiskStore` writes its index and waits for
   /// the files of the removed entries to be deleted, so that an app that
@@ -3270,6 +3279,7 @@ class NetCache {
     // _signedOutSince), and the removal comes after those that are being
     // stored, under the lock.
     final removed = await _afterStoppingWrites(() async {
+      await _beforeClear(CacheClearScope.authorized);
       for (final partial in await _guardStore(
         _store.partialBodies,
         const <CacheEntry>[],
@@ -3599,7 +3609,12 @@ class NetCache {
   /// still arriving: its response is stored when it ends.
   /// When this signs a user out, the order of [clearAuthorized] holds:
   /// the credentials cleared or replaced before the call, the requests of
-  /// the next user started when it has returned.
+  /// the next user started when it has returned. As [clearAuthorized]
+  /// does, it first lets the store remove what it keeps that its clear
+  /// does not reach (`CacheStore.beforeClear`); when that fails, [onError]
+  /// gets a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
+  /// and this goes on: that failure does not make it throw.
   ///
   /// When the store cannot be emptied (whatever the store and the reason:
   /// a `DiskStore` that cannot tell whose its directory is or cannot write
@@ -3644,6 +3659,7 @@ class NetCache {
     _negative.clear();
     _protected.clear();
     await _afterStoppingWrites(() async {
+      await _beforeClear(CacheClearScope.all);
       try {
         await _store.clear();
       } on Object {
@@ -3660,6 +3676,36 @@ class NetCache {
         scope: CacheClearScope.all,
       ),
     );
+  }
+
+  /// Lets the store remove, before the removal of [scope] and under the
+  /// write lock, what it keeps that the removal does not reach (see
+  /// [CacheStore.beforeClear]). A failure goes to [onError], as a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear],
+  /// and the removal goes on.
+  Future<void> _beforeClear(CacheClearScope scope) async {
+    try {
+      await _store.beforeClear(scope);
+    } on Object catch (error, stack) {
+      if (_storeClosing) {
+        _log(
+          LogLevel.debug,
+          'After close: could not prepare a removal ($error)',
+        );
+        return;
+      }
+      _reportError(
+        error is NetCacheStoreException && error.incompleteClear != null
+            ? error
+            : NetCacheStoreException.incompleteClear(
+                'The store failed before a removal: what it keeps may not '
+                'all be removed',
+                scope,
+                error,
+              ),
+        stack,
+      );
+    }
   }
 
   /// What [clear] does when the store could not be emptied, under the

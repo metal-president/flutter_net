@@ -10,6 +10,7 @@ import 'package:meta/meta.dart';
 import 'package:web/web.dart' as web;
 
 import '../cache_entry.dart';
+import '../cache_info.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
@@ -64,7 +65,9 @@ const _minimumBytes = 1024 * 1024;
 ///
 /// The store works in windows and in workers. When IndexedDB cannot be
 /// used (disabled, blocked, or in some private windows), the store works in memory instead, with a warning in the log
-/// and a call to [onError]; [isUsingMemoryFallback] tells.
+/// and a call to [onError]; [isUsingMemoryFallback] tells. At a sign-out or
+/// a clear of the cache, it then empties the database, when it can open it
+/// at that moment (see [beforeClear]).
 ///
 /// With a [cipher], the store encrypts the bodies and the index records,
 /// and the keys of both object stores are an HMAC of the entry ids (see
@@ -129,6 +132,10 @@ final class IndexedDbStore extends CacheStore {
   MemoryStore? _fallback;
   Future<web.IDBDatabase>? _database;
   bool _closed = false;
+
+  /// The widest scope of a [beforeClear] that could not empty the
+  /// database, which [close] tries again; null when none is owed.
+  CacheClearScope? _clearOwed;
 
   final _entries = <String, _Record>{};
   final _byKey = <String, Set<String>>{};
@@ -920,6 +927,71 @@ final class IndexedDbStore extends CacheStore {
     await _reset();
   }
 
+  /// Before the cache removes the entries of [scope] (at a sign-out, or a
+  /// `clear` of the cache).
+  ///
+  /// A store that could not open its database works in memory (see
+  /// [isUsingMemoryFallback]): it never read what earlier page loads
+  /// stored there, and its removals do not reach it. Here it opens the
+  /// database, if it can now, and empties it, whatever [scope], as `clear`
+  /// of a store that uses it does (for every tab of the site). It goes on
+  /// working in memory until the page reloads.
+  ///
+  /// When the database cannot be opened or emptied, this throws a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
+  /// set to [scope], and the store tries again at the next call of this
+  /// method and when it closes. Where the browser gives no IndexedDB at
+  /// all, nothing was stored, and this returns. A store that uses its
+  /// database does nothing here.
+  @override
+  Future<void> beforeClear(CacheClearScope scope) async {
+    await _ensureReady();
+    if (_fallback == null) return;
+    await _emptyDatabase(scope);
+  }
+
+  /// Empties the database, which this store could not open (see
+  /// [beforeClear]), and closes it again. Throws the error of the removal
+  /// of [scope] when it cannot.
+  Future<void> _emptyDatabase(CacheClearScope scope) async {
+    // Where the browser gives no IndexedDB, nothing was stored in it.
+    if (globalContext.getProperty<web.IDBFactory?>('indexedDB'.toJS) == null) {
+      _clearOwed = null;
+      return;
+    }
+    try {
+      final tx = await _transaction([_indexStore, _bodyStore], 'readwrite');
+      tx.objectStore(_bodyStore).clear();
+      tx.objectStore(_indexStore)
+        ..clear()
+        ..put(_buffer(_header()), _headerKey.toJS);
+      await _complete(tx, 'clear');
+    } on Object catch (error, stack) {
+      _clearOwed = _clearOwed == CacheClearScope.all ? _clearOwed : scope;
+      Error.throwWithStackTrace(
+        NetCacheStoreException.incompleteClear(
+          'The IndexedDB database $name could not be emptied: what earlier '
+          'page loads stored in it is not removed',
+          scope,
+          error,
+        ),
+        stack,
+      );
+    } finally {
+      // Not kept open: the store works in memory.
+      final database = _database;
+      _database = null;
+      if (database != null) {
+        try {
+          (await database).close();
+        } on Object {
+          // Not opened.
+        }
+      }
+    }
+    _clearOwed = null;
+  }
+
   @override
   Future<int> totalBytes() async {
     await _ensureReady();
@@ -961,6 +1033,16 @@ final class IndexedDbStore extends CacheStore {
     _flushTimer = null;
     final fallback = _fallback;
     if (fallback != null) {
+      final owed = _clearOwed;
+      if (owed != null) {
+        // What a beforeClear could not empty, tried once more.
+        try {
+          await _emptyDatabase(owed);
+        } on Object catch (error, stack) {
+          _warn('When the store closed: $error', error, stack);
+          _report(error, stack);
+        }
+      }
       _closed = true;
       await fallback.close();
       return;

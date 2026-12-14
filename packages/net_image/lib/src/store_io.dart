@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show ServicesBinding;
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:path_provider/path_provider.dart';
@@ -10,6 +12,14 @@ import 'package:path_provider/path_provider.dart';
 /// on first use. Falls back to memory when the directory cannot be found or
 /// used. [onError] receives what the store reports, and whether the store
 /// works in memory then.
+///
+/// Where the application cache directory cannot be found because no
+/// binding of Flutter exists yet (its lookup can need one), the store
+/// works in memory until one exists, and then looks again (at an
+/// operation at most 0.1 s later): it uses the disk from then on, when it
+/// finds the directory. When a sign-out or a clear came meanwhile, it
+/// first empties the directory (see [CacheStore.beforeClear]), also when
+/// it closes before that.
 CacheStore createDiskStore({
   required int maxBytes,
   required int memoryBytes,
@@ -29,10 +39,16 @@ typedef DiskStoreErrorHandler = void Function(
 /// Whether disk stores are available.
 const bool diskStoresAvailable = true;
 
+/// Replaces the lookup of the application cache directory, for tests.
+@visibleForTesting
+Future<Directory> Function()? debugApplicationCacheDirectory;
+
 /// Whether [store] keeps its entries on disk: false for a memory store, or
 /// for a disk store that fell back to memory.
 Future<bool> storeUsesDisk(CacheStore store) async {
-  final resolved = store is _LazyDiskStore ? await store._ready : store;
+  final resolved = store is _LazyDiskStore
+      ? await store._readyLookingAgain
+      : store;
   if (resolved is! DiskStore) return false;
   try {
     return await resolved.isDiskAvailable();
@@ -53,7 +69,40 @@ final class _LazyDiskStore extends CacheStore {
   final int _maxBytes;
   final int _memoryBytes;
   final DiskStoreErrorHandler _onError;
-  Future<CacheStore>? _store;
+
+  /// The disk store, once its directory is known.
+  Future<CacheStore>? _disk;
+
+  /// The store while the directory cannot be found. After the switch to
+  /// [_disk] nothing reads it: it is emptied then, and at each sign-out
+  /// or clear (a body that was being written into it at the switch is
+  /// stored there, and not found: it is downloaded again).
+  MemoryStore? _memory;
+
+  /// The lookup of the directory in progress.
+  Future<CacheStore>? _lookingUp;
+
+  /// Whether the last lookup failed where no binding of Flutter existed:
+  /// the store looks again once one exists.
+  bool _waitingForBinding = false;
+
+  /// Whether a sign-out or a clear came while the directory could not be
+  /// found: the directory is emptied before the disk store is used.
+  bool _clearOwed = false;
+
+  /// Why the last switch to the disk store failed, when the directory was
+  /// found and could not be emptied: kept until a switch works, also when
+  /// a later lookup fails.
+  Object? _switchFailure;
+
+  /// The calls that wait for a lookup and tell its failure themselves
+  /// ([beforeClear], [close]).
+  int _telling = 0;
+
+  /// Since the last check of [_bindingExists] by [_ready].
+  final _sinceBindingCheck = Stopwatch();
+
+  bool _closed = false;
   CacheStore? _resolved;
 
   @override
@@ -66,35 +115,189 @@ final class _LazyDiskStore extends CacheStore {
   Duration? get maxUnusedAge =>
       _resolved?.maxUnusedAge ?? const Duration(days: 30);
 
-  Future<CacheStore> get _ready =>
-      _store ??= _open().then((store) => _resolved = store);
+  Future<CacheStore> get _ready {
+    final disk = _disk;
+    if (disk != null) return disk;
+    final memory = _memory;
+    if (memory != null &&
+        (_closed || !_waitingForBinding || !_bindingAppeared())) {
+      return Future.value(memory);
+    }
+    return _lookUp();
+  }
 
-  Future<CacheStore> _open() async {
+  /// Like [_ready], but asks at once whether a binding exists, for a call
+  /// that tells whether the disk is used.
+  Future<CacheStore> get _readyLookingAgain {
+    final memory = _memory;
+    if (_disk == null &&
+        memory != null &&
+        !_closed &&
+        _waitingForBinding &&
+        _bindingExists()) {
+      return _lookUp();
+    }
+    return _ready;
+  }
+
+  /// Whether a binding exists now, asked by the operations at most every
+  /// 100 ms: while none exists, asking throws, which costs more than an
+  /// operation of the memory store. An operation that comes sooner uses
+  /// the memory store.
+  bool _bindingAppeared() {
+    if (_sinceBindingCheck.isRunning &&
+        _sinceBindingCheck.elapsedMilliseconds < 100) {
+      return false;
+    }
+    _sinceBindingCheck
+      ..reset()
+      ..start();
+    return _bindingExists();
+  }
+
+  /// Looks for the directory (once at a time), and returns the store to
+  /// use: the disk store when the directory is known, the memory store
+  /// otherwise.
+  Future<CacheStore> _lookUp() =>
+      _lookingUp ??= _openDisk().whenComplete(() => _lookingUp = null);
+
+  Future<CacheStore> _openDisk() async {
+    final Directory directory;
     try {
       final path = _directory;
-      final Directory directory;
       if (path != null) {
         directory = Directory(path);
       } else {
-        final base = await getApplicationCacheDirectory();
+        final base =
+            await (debugApplicationCacheDirectory ??
+                getApplicationCacheDirectory)();
         directory = Directory('${base.path}${Platform.pathSeparator}net_image');
       }
-      late final DiskStore store;
-      return store = DiskStore(
-        directory,
-        maxBytes: _maxBytes,
-        fallbackToMemory: true,
-        // A store that falls back has done so when it reports that.
-        onError: (error, stack) =>
-            _onError(error, stack, usingMemory: store.isUsingMemoryFallback),
-        // onError logs what the store reports, with the settings of
-        // net_image.
-        logLevel: LogLevel.none,
-      );
     } on Object catch (error, stack) {
-      _onError(error, stack, usingMemory: true);
-      return MemoryStore(maxBytes: _memoryBytes);
+      final withBinding = _bindingExists();
+      // Told once while it waits for a binding, and once when it fails
+      // with one.
+      if (_memory == null || (withBinding && _waitingForBinding)) {
+        _onError(error, stack, usingMemory: true);
+      }
+      _waitingForBinding = !withBinding;
+      return _resolved = _memory ??= MemoryStore(maxBytes: _memoryBytes);
     }
+    _waitingForBinding = false;
+    late final DiskStore store;
+    store = DiskStore(
+      directory,
+      maxBytes: _maxBytes,
+      fallbackToMemory: true,
+      // A store that falls back has done so when it reports that.
+      onError: (error, stack) =>
+          _onError(error, stack, usingMemory: store.isUsingMemoryFallback),
+      // onError logs what the store reports, with the settings of
+      // net_image.
+      logLevel: LogLevel.none,
+    );
+    if (_clearOwed) {
+      // What earlier runs stored, of the user who signed out meanwhile
+      // too: removed before anything of it can be read.
+      var swept = true;
+      try {
+        await store.beforeClear(CacheClearScope.all);
+      } on Object catch (error, stack) {
+        // The store could not open its directory either, and works in
+        // memory: it deletes that at the next sign-out or clear, or when
+        // it closes, by itself. Nothing of the disk is read meanwhile.
+        swept = false;
+        if (_telling == 0) _onError(error, stack, usingMemory: true);
+      }
+      if (swept) {
+        try {
+          await store.clear();
+        } on Object catch (error, stack) {
+          try {
+            await store.close();
+          } on Object {
+            // Not used.
+          }
+          _switchFailure = error;
+          if (_telling == 0) {
+            _onError(
+              NetCacheStoreException.incompleteClear(
+                'The image disk cache could not be emptied after a '
+                'sign-out; using memory',
+                CacheClearScope.all,
+                error,
+              ),
+              stack,
+              usingMemory: true,
+            );
+          }
+          // Tried again at the next sign-out or clear, and at close.
+          return _resolved = _memory!;
+        }
+      }
+      _clearOwed = false;
+    }
+    _switchFailure = null;
+    _disk = Future.value(store);
+    // Its entries are no longer read.
+    await _memory?.clear();
+    return _resolved = store;
+  }
+
+  /// Whether a binding of Flutter exists, which the lookup of the
+  /// directory can need.
+  static bool _bindingExists() {
+    try {
+      // Without a binding this throws (a `FlutterError` in debug mode, a
+      // `TypeError` otherwise), and the framework has no other way to
+      // ask. Nothing else stands in this `try`.
+      ServicesBinding.instance;
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// When the directory could not be found, looks for it once more (the
+  /// binding may exist now): a disk store found then is used from now
+  /// on. When it is not found where no binding exists, or is found and
+  /// cannot be emptied (also when a later lookup fails), what earlier runs
+  /// stored there is not removed: this throws, and the directory is
+  /// emptied once the disk store can be used. Where a binding exists and
+  /// the platform gives no such directory (and gave none before), nothing
+  /// was stored there, and this returns. Once the disk store is used,
+  /// this empties the memory store too, which nothing reads then.
+  @override
+  Future<void> beforeClear(CacheClearScope scope) async {
+    final CacheStore store;
+    final disk = _disk;
+    if (disk != null) {
+      store = await disk;
+    } else {
+      _telling++;
+      try {
+        store = await (_closed ? _ready : _lookUp());
+      } finally {
+        _telling--;
+      }
+    }
+    if (identical(store, _memory)) {
+      final failure = _switchFailure;
+      if (failure == null && !_waitingForBinding) return;
+      _clearOwed = true;
+      throw NetCacheStoreException.incompleteClear(
+        failure != null
+            ? 'The image disk cache could not be emptied: what earlier runs '
+                  'stored there is not removed'
+            : 'The directory of the image disk cache cannot be found yet: '
+                  'what earlier runs stored there is not removed',
+        scope,
+        failure,
+      );
+    }
+    // What a body that was being written at the switch left there.
+    if (!_closed) await _memory?.clear();
+    await store.beforeClear(scope);
   }
 
   @override
@@ -134,10 +337,20 @@ final class _LazyDiskStore extends CacheStore {
       (await _ready).touch(id, time);
 
   @override
-  Future<void> remove(String id) async => (await _ready).remove(id);
+  Future<void> remove(String id) async {
+    final store = await _ready;
+    final memory = _memory;
+    if (memory != null && !identical(store, memory)) await memory.remove(id);
+    await store.remove(id);
+  }
 
   @override
-  Future<void> clear() async => (await _ready).clear();
+  Future<void> clear() async {
+    final store = await _ready;
+    final memory = _memory;
+    if (memory != null && !identical(store, memory)) await memory.clear();
+    await store.clear();
+  }
 
   @override
   Future<int> totalBytes() async => (await _ready).totalBytes();
@@ -197,7 +410,39 @@ final class _LazyDiskStore extends CacheStore {
 
   @override
   Future<void> close() async {
-    final store = _store;
-    if (store != null) await (await store).close();
+    _closed = true;
+    try {
+      await _lookingUp;
+    } on Object {
+      // Never throws: a store is returned.
+    }
+    if (_clearOwed && _disk == null) {
+      // A sign-out that the directory was not found for (or could not be
+      // emptied after): tried once more, the binding may exist now.
+      _telling++;
+      try {
+        await _lookUp();
+      } finally {
+        _telling--;
+      }
+      // Where a binding exists and the platform gives no such directory,
+      // nothing was stored there (as in beforeClear).
+      if (_disk == null && (_switchFailure != null || _waitingForBinding)) {
+        _onError(
+          NetCacheStoreException.incompleteClear(
+            'The image disk cache closed before it could empty its '
+            'directory after a sign-out: what earlier runs stored there is '
+            'not removed',
+            CacheClearScope.all,
+            _switchFailure,
+          ),
+          StackTrace.current,
+          usingMemory: true,
+        );
+      }
+    }
+    final disk = _disk;
+    if (disk != null) await (await disk).close();
+    await _memory?.close();
   }
 }
