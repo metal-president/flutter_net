@@ -2788,8 +2788,12 @@ void main() {
         store: lazy(),
         client: client,
         memoryMaxBytes: 0,
-        responseTimeout: const Duration(milliseconds: 100),
-        idleTimeout: const Duration(milliseconds: 100),
+        // One second each: the flush below waits for the response that the
+        // remove gave up on for at most responseTimeout + idleTimeout. With
+        // 100 ms each, a slower runner (Windows on CI) had not yet made its
+        // files ready and discarded them when the flush returned.
+        responseTimeout: const Duration(seconds: 1),
+        idleTimeout: const Duration(seconds: 1),
         logLevel: LogLevel.debug,
         onLog: logs.add,
       );

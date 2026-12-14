@@ -903,7 +903,10 @@ void main() {
       expect(await cache.totalBytes(), 0);
       for (final method in ['count', 'peek', 'entries', 'totalBytes']) {
         expect(
-          logged(LogLevel.info, '$method did not wait longer than 0 s'),
+          logged(
+            LogLevel.info,
+            '$method did not wait longer than ${limit.inMilliseconds} ms',
+          ),
           hasLength(1),
           reason: method,
         );

@@ -114,8 +114,11 @@ final class NetCacheProxy {
       onRestart: onRestart,
       onError: onError,
     );
-    proxy._changes = cache.updates.listen(proxy._forgetSignedOut);
     await proxy._listen(0);
+    // Once it listens: a start that fails leaves nothing that listens to
+    // the cache. No URL is made before start returns, so no change
+    // meanwhile has anything to forget.
+    proxy._changes = cache.updates.listen(proxy._forgetSignedOut);
     return proxy;
   }
 

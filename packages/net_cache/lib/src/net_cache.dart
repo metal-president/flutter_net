@@ -413,6 +413,11 @@ class NetCache {
   /// wait for it, for example before subscribing in a test).
   Stream<CacheChange> get updates => _changes.stream;
 
+  /// Whether something listens to [updates].
+  @internal
+  @visibleForTesting
+  bool get debugListensToUpdates => _changes.hasListener;
+
   /// Counters of cache use since the cache was created or [resetStats] was
   /// called.
   CacheStats get stats => _stats;
@@ -3351,7 +3356,7 @@ class NetCache {
       _log(
         LogLevel.warning,
         'A write of the body of an authorized request did not stop within '
-        '${(responseTimeout + idleTimeout).inSeconds} s; what it wrote is '
+        '${_limitText(responseTimeout + idleTimeout)}; what it wrote is '
         'discarded when it ends',
       );
     }
@@ -3470,7 +3475,7 @@ class NetCache {
       _log(
         gaveUp,
         '$what did not wait longer than '
-        '${(responseTimeout + idleTimeout).inSeconds} s for the responses '
+        '${_limitText(responseTimeout + idleTimeout)} for the responses '
         'that were read and are not stored yet',
       );
     }
@@ -5523,6 +5528,14 @@ List<int> encodeUtf8(String value) => utf8.encode(value);
 
 /// An `Age` header value: whole seconds, never negative.
 int _ageSeconds(Duration age) => age.isNegative ? 0 : age.inSeconds;
+
+/// [limit] for a log message: in seconds when it is a whole number of
+/// them, else in milliseconds, so that a limit under a second does not
+/// read as 0 s.
+String _limitText(Duration limit) =>
+    limit.inMicroseconds % Duration.microsecondsPerSecond == 0
+    ? '${limit.inSeconds} s'
+    : '${limit.inMilliseconds} ms';
 
 /// Whether two body digests match: every store keeps the same value.
 bool _sameDigest(String? a, String? b) => a != null && a == b;

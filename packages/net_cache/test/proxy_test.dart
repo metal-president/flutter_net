@@ -1051,6 +1051,43 @@ void main() {
     });
   });
 
+  group('start', () {
+    test(
+      'that cannot listen leaves nothing that listens to the cache',
+      () async {
+        final other = NetCache(memoryMaxBytes: 0, logLevel: LogLevel.none);
+        addTearDown(other.close);
+        await expectLater(
+          IOOverrides.runZoned(
+            () => NetCacheProxy.start(cache: other),
+            serverSocketBind: (
+              address,
+              port, {
+              backlog = 0,
+              v6Only = false,
+              shared = false,
+            }) async => throw const SocketException('No port for the test'),
+          ),
+          throwsA(isA<SocketException>()),
+        );
+        expect(other.debugListensToUpdates, isFalse);
+      },
+    );
+
+    test(
+      'that listens follows the changes of the cache until it closes',
+      () async {
+        final other = NetCache(memoryMaxBytes: 0, logLevel: LogLevel.none);
+        addTearDown(other.close);
+        final started = await NetCacheProxy.start(cache: other);
+        expect(other.debugListensToUpdates, isTrue);
+        await started.close();
+        await pumpEventQueue();
+        expect(other.debugListensToUpdates, isFalse);
+      },
+    );
+  });
+
   group('ensureRunning', () {
     test('does nothing while the proxy listens', () async {
       final port = proxy.port;

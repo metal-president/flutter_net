@@ -1,3 +1,16 @@
+## 0.2.1
+
+### Fixes
+
+- A `NetCacheProxy.start` that fails (when it cannot listen on a port)
+  leaves nothing that listens to the cache's `updates`.
+
+### Changes
+
+- The log messages that say that a wait gave up ("did not wait longer
+  than", "did not stop within") give a limit under a second in
+  milliseconds. They said `0 s`.
+
 ## 0.2.0
 
 This version fixes cases in which a response of a user who had signed out
