@@ -300,6 +300,13 @@ abstract class CacheStore {
   Future<void> removePartial(String key) async {}
 
   /// Writes pending metadata, such as access times.
+  ///
+  /// A store that cannot write a removal of the cache since [beforeClear]
+  /// here, so that a later run of the app may find what was removed,
+  /// throws a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear]: the cache gives it to its
+  /// `onError` as it is, as a sign-out that is not done (see
+  /// `NetCache.clearAuthorized`).
   Future<void> flush();
 
   /// Writes pending metadata and releases the store's resources. The store

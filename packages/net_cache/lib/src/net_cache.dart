@@ -3508,14 +3508,13 @@ class NetCache {
   /// [NetCacheStoreException.incompleteClear], with their number (see
   /// `CacheStore.clearsDone`): no entry names them, and the store deletes
   /// them when it opens next. When the flush fails (a full disk, or a
-  /// directory whose owner file
-  /// cannot be read, for example), the error goes to [onError] like other
-  /// failures of the store (when a flush that the store had started by
-  /// itself met the failure first, the `onError` of the store gets it
-  /// instead, and this call returns without it), and the responses are
-  /// not returned while the app runs all the same. A `DiskStore` then still
-  /// deletes, by their names,
-  /// the files of those entries and the files of the versions that were
+  /// directory whose owner file cannot be read, for example), the error
+  /// goes to [onError] like other failures of the store, also when any
+  /// other flush met the failure first: a `DiskStore` then writes its
+  /// index anew before this returns, and the failure of that write is the
+  /// one told. The responses are not returned while the app runs all the
+  /// same. A `DiskStore` then still deletes, by their names, the files of
+  /// those entries and the files of the versions that were
   /// replaced and not yet deleted (those that those entries replaced, and
   /// a response of an authorized request that another response replaced),
   /// unless these cannot be deleted either. In that case (neither the

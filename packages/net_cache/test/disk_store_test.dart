@@ -4317,15 +4317,36 @@ void main() {
           expect(await next.count(), here);
         });
 
-        /// The index file cannot be opened to add to it, once.
-        void refuseOpeningOnce() {
-          var refused = false;
+        /// The index file cannot be opened to add to it, [times] times.
+        void refuseOpening({int times = 1}) {
+          var refused = 0;
           DiskStore.debugBeforeIndexOpens = () async {
-            if (refused) return;
-            refused = true;
+            if (refused >= times) return;
+            refused++;
             throw FileSystemException('Too many open files', index().path);
           };
           addTearDown(() => DiskStore.debugBeforeIndexOpens = null);
+        }
+
+        /// The index file cannot be opened to add to it, once.
+        void refuseOpeningOnce() => refuseOpening();
+
+        /// The index file cannot be opened to add to it after the
+        /// compaction of a flush of the app, nor when that flush writes it
+        /// anew (once more, see DiskStore.flush): the flush throws, and
+        /// the index stays marked.
+        Future<void> flushThatLeavesItMarked(DiskStore store) async {
+          refuseOpening(times: 2);
+          await expectLater(
+            store.flush(),
+            throwsA(
+              isA<NetCacheStoreException>().having(
+                (e) => e.message,
+                'message',
+                contains('could not be written again'),
+              ),
+            ),
+          );
         }
 
         test('an index file that could not be opened again to add to it, '
@@ -4344,8 +4365,7 @@ void main() {
           for (var i = 0; i < 30; i++) {
             await cache.remove('https://example.com/n$i');
           }
-          refuseOpeningOnce();
-          await disk.flush();
+          await flushThatLeavesItMarked(disk);
           expect(errors, [isA<FileSystemException>()]);
           expect(disk.debugIndexOpenForAppend, isFalse);
           errors.clear();
@@ -4857,9 +4877,8 @@ void main() {
               } else {
                 // A compaction, after which the file cannot be opened.
                 DiskStore.compactionSlack = -100;
-                refuseOpeningOnce();
                 await cache.getBytes(Uri.parse('https://example.com/m0'));
-                await disk.flush();
+                await flushThatLeavesItMarked(disk);
                 DiskStore.compactionSlack = slack;
               }
               expect(disk.debugIndexOpenForAppend, isFalse);
@@ -5454,7 +5473,8 @@ void main() {
             if (operation == 'append' && appends++ == 0) {
               // The records are being added to the index file, and the
               // compaction starts after them: what is stored and removed
-              // now waits for the next flush.
+              // now waits, and the flush adds it after the compaction (see
+              // DiskStore.flush).
               for (final url in late) {
                 await cache.getBytes(url);
               }
@@ -5468,10 +5488,12 @@ void main() {
           };
           addTearDown(() => _fileOperationHook = null);
           await disk.flush();
+          // The flush writes once more what reached the store while it
+          // wrote (see DiskStore.flush), and does not compact again.
           expect(refused, 1);
           expect(disk.debugIndexOpenForAppend, isTrue);
           // The index file is the one from before: the records that
-          // waited are added to it.
+          // waited were added to it.
           await disk.flush();
           final here = await cache.count();
           final next = nextStart();
@@ -5632,8 +5654,7 @@ void main() {
           // No flush of the store itself is waiting.
           await Future<void>.delayed(const Duration(milliseconds: 100));
           DiskStore.compactionSlack = -100;
-          refuseOpeningOnce();
-          await store.flush();
+          await flushThatLeavesItMarked(store);
           DiskStore.compactionSlack = slack;
           expect(store.debugIndexOpenForAppend, isFalse);
           await writtenAnew(store);
@@ -5787,7 +5808,9 @@ void main() {
           await store.flush();
           DiskStore.compactionSlack = slack;
           expect(inProgress, isTrue);
-          expect(store.debugIndexOpenForAppend, isFalse);
+          // The flush wrote the index anew once more, after the file was
+          // marked (see DiskStore.flush).
+          expect(store.debugIndexOpenForAppend, isTrue);
           final ids = {for (final entry in await listing!) entry.id};
           expect(ids.intersection(removed), isEmpty);
           expect(ids, hasLength(count - removed.length));
@@ -5973,18 +5996,20 @@ void main() {
               await settled();
               expect(timersAndWrites(), (2, 2));
               // A flush of the app takes over the one that waits. What is
-              // stored during it is written by a flush of the store.
+              // stored during it, it writes too, once more (see
+              // DiskStore.flush): the flush of the store that it started
+              // finds nothing to write.
               await store.touch('id1', DateTime.utc(2030));
               during = () => _putSmallEntries(store, 1);
               await store.flush();
-              expect(timersAndWrites(), (4, 3));
+              expect(timersAndWrites(), (4, 4));
               await settled();
               expect(timersAndWrites(), (4, 4));
               // The same with a read alone during it.
               await store.touch('id1', DateTime.utc(2031));
               during = () => store.touch('id2', DateTime.utc(2031));
               await store.flush();
-              expect(timersAndWrites(), (6, 5));
+              expect(timersAndWrites(), (6, 6));
               await settled();
               expect(timersAndWrites(), (6, 6));
               // With nothing during it: no flush of the store afterwards.
@@ -6303,10 +6328,9 @@ void main() {
           });
         }
 
-        test('no compaction starts while the index cannot be relied on: a '
-            'flush that waited for the index while the write of another '
-            'failed starts none, and a sign-out afterwards leaves nothing '
-            'for the next start', () async {
+        test('a flush that waited for the index while the write of another '
+            'failed writes it anew, and a sign-out between two steps of that '
+            'write leaves nothing for the next start', () async {
           final slack = DiskStore.compactionSlack;
           addTearDown(() => DiskStore.compactionSlack = slack);
           final cache = await withResponsesOfA();
@@ -6327,37 +6351,98 @@ void main() {
             DiskStore.debugBeforeIndexAppend = null;
             // A second flush starts while the first one writes, and waits
             // for the index. Then the write fails.
+            final waits = Completer<void>();
+            DiskStore.debugFlushWaitsForIndexLock = () async {
+              DiskStore.debugFlushWaitsForIndexLock = null;
+              waits.complete();
+            };
             second = store.flush();
-            await Future<void>.delayed(const Duration(milliseconds: 50));
+            await waits.future;
             throw FileSystemException('No space left on device', path);
           };
-          addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
+          addTearDown(() {
+            DiskStore.debugBeforeIndexAppend = null;
+            DiskStore.debugFlushWaitsForIndexLock = null;
+          });
           var steps = 0;
-          int? signedOut;
+          Future<int>? signedOut;
           DiskStore.debugBetweenCompactionSteps = () async {
             if (steps++ > 0) return;
-            // (A compaction that the second flush started would be here,
-            // between two steps, when the user signs out: the flush of
-            // the sign-out writes the index anew, and the compaction
-            // would put the entries of before in its place.)
+            // The second flush writes the index anew. The user signs out
+            // between two of its steps: the flush of the sign-out waits
+            // for that write, and adds the removal to the index after it.
             DiskStore.compactionSlack = slack;
-            signedOut = await cache.clearAuthorized();
+            signedOut = cache.clearAuthorized();
           };
           addTearDown(() => DiskStore.debugBetweenCompactionSteps = null);
           // Many records for the entries: a flush would compact.
           DiskStore.compactionSlack = -100000;
           await expectLater(store.flush(), throwsA(isA<FileSystemException>()));
           await second;
-          // No compaction has started.
+          expect(steps, greaterThan(0));
+          expect(store.debugIndexOpenForAppend, isTrue);
+          DiskStore.debugBetweenCompactionSteps = null;
+          DiskStore.compactionSlack = slack;
+          expect(await signedOut, 3);
+          expect(await forB(cache), everyElement(504));
+          expect(await forB(nextStart(withoutMark: true)), everyElement(504));
+        });
+
+        test('no compaction starts while the index cannot be relied on: a '
+            'flush that the store started by itself, and that waited for the '
+            'index while the write of another failed, starts none', () async {
+          final slack = DiskStore.compactionSlack;
+          addTearDown(() => DiskStore.compactionSlack = slack);
+          // (The flush that the store starts once the index is marked
+          // comes after flushDelay: after the checks below.)
+          final cache = open(dir(), flushDelay: const Duration(seconds: 1));
+          final store = disk;
+          for (var i = 0; i < 600; i++) {
+            await cache.getBytes(Uri.parse('https://example.com/n$i'));
+          }
+          await cache.count();
+          await cache.flush();
+          // Something waits to be written.
+          await cache.getBytes(Uri.parse('https://example.com/more'));
+          await cache.count();
+          final read = (await store.entries()).first.id;
+          DiskStore.debugBeforeIndexAppend = (path) async {
+            DiskStore.debugBeforeIndexAppend = null;
+            // A read while the flush of the app writes: the store starts
+            // a flush for it, which waits for the index. Then the write
+            // fails.
+            final waits = Completer<void>();
+            DiskStore.debugFlushWaitsForIndexLock = () async {
+              DiskStore.debugFlushWaitsForIndexLock = null;
+              waits.complete();
+            };
+            await store.touch(read, DateTime.utc(2030));
+            await waits.future;
+            throw FileSystemException('No space left on device', path);
+          };
+          var steps = 0;
+          DiskStore.debugBetweenCompactionSteps = () async => steps++;
+          addTearDown(() {
+            DiskStore.debugBeforeIndexAppend = null;
+            DiskStore.debugFlushWaitsForIndexLock = null;
+            DiskStore.debugBetweenCompactionSteps = null;
+          });
+          // Many records for the entries: a flush would compact.
+          DiskStore.compactionSlack = -100000;
+          await expectLater(store.flush(), throwsA(isA<FileSystemException>()));
+          // The flush of the store has the index lock after the failure,
+          // and ends without touching a file: a few turns.
+          await pumpEventQueue();
+          // That flush started no compaction (it would have put the
+          // entries of this moment in place of the index written anew
+          // later), and the index stays marked.
           expect(steps, 0);
           expect(store.debugIndexOpenForAppend, isFalse);
           DiskStore.debugBetweenCompactionSteps = null;
           DiskStore.compactionSlack = slack;
-          signedOut ??= await cache.clearAuthorized();
-          expect(signedOut, 3);
+          await cache.flush();
           expect(store.debugIndexOpenForAppend, isTrue);
-          expect(await forB(cache), everyElement(504));
-          expect(await forB(nextStart()), everyElement(504));
+          expect(await nextStart().count(), 601);
         });
 
         test('an index that is written anew and cannot be opened again to '
@@ -6494,12 +6579,23 @@ void main() {
             };
             addTearDown(() => DiskStore.debugBeforeIndexOpens = null);
             DiskStore.compactionSlack = -100000;
-            await store.flush();
+            // A change: the flush that the store starts for it compacts.
+            // (Not a flush of the app, which would write the index anew at
+            // once: see DiskStore.flush.)
+            await store.touch('id1', DateTime.utc(2030));
+            final watch = Stopwatch()..start();
+            while (!refused && watch.elapsed < const Duration(seconds: 5)) {
+              await Future<void>.delayed(const Duration(milliseconds: 1));
+            }
             DiskStore.compactionSlack = slack;
             expect(refused, isTrue);
+            // The hook throws after the read that it awaits: the store
+            // marks the index once that failure reaches it, a turn later.
+            await Future<void>.delayed(Duration.zero);
             expect(store.debugIndexOpenForAppend, isFalse);
-            // The one flush that the read started: not started again.
-            expect(ofTheStore(), [25]);
+            // The flush of the change, and the one flush that the read
+            // started: not started again.
+            expect(ofTheStore(), [25, 25]);
             await writtenAnew(store);
             await store.close();
           });

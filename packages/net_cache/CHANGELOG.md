@@ -65,7 +65,11 @@
   what it removed, with a warning in the log.
 - Removals at the same time count each entry once: two `remove` calls
   for a URL, two `removeWhere` calls, or one of them and
-  `clearAuthorized`. Before, both could count it.
+  `clearAuthorized`; `updates` gets the change of that entry from the
+  one that counts it. `remove` and `removeWhere` no longer count an entry
+  that the store could not remove, and send no change for a URL of which
+  they removed nothing. Before, both could count it, and a removal that
+  the store refused counted too.
 - An `IndexedDbStore` whose database refuses the removal of an entry
   (also one that it removes to make room) keeps the entry, and throws.
   Before, it no longer listed the entry while the database still had it,
@@ -137,6 +141,15 @@
   same. Before, the next start could find those responses (and continue
   those parts), for the next user too. Right after a power loss, the
   file may be gone (see Signing out in the README).
+- A `flush` of a `DiskStore` that waited for another flush whose write
+  of the index failed (whoever had started it) writes the index anew
+  before it returns, or throws when it cannot. Like `close`, it also flushes once more when
+  something reached the store while it wrote. Before, it returned
+  without the index written and without the failure: a `clearAuthorized`
+  whose write waited so returned without telling it, and an app killed
+  before the store tried again by itself found what was removed listed by
+  `entries()` at its next start (none of it was returned, and after a
+  sign-out the file `pending-clear` had that start remove it again).
 - While a `DiskStore` cannot write its index anew (after a full disk,
   for example), a flush that the store started by itself before an
   attempt failed leaves the next attempt to the interval after that

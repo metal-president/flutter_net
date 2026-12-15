@@ -65,11 +65,13 @@ const _maxReadChunk = 1024 * 1024;
 /// itself: first after [flushDelay], then at intervals that double, of 1
 /// second at least and 60 seconds at most, and after that when the store
 /// changes next. [flush] and [close] (and a sign-out of the cache) try at
-/// once; an attempt of theirs that fails widens the interval too, and
-/// the store goes on from there. The store flushes again by itself in
-/// the same way after a flush that could not tell whose the directory is
-/// (its owner file could not be read), while something waits to be
-/// written. Once these flushes of the store itself have ended, the next
+/// once, also a [flush] that waited for another flush whose write failed;
+/// an attempt of theirs that fails widens the interval too, and the store
+/// goes on from there. Like [close], a [flush] flushes once more when
+/// something reached the store while it wrote. The store flushes again by
+/// itself in the same way after a flush that could not tell whose the
+/// directory is (its owner file could not be read), while something waits
+/// to be written. Once these flushes of the store itself have ended, the next
 /// change is flushed after the longest interval, once; a flush that
 /// worked makes the interval [flushDelay] again. A program does not end
 /// while such a flush waits (about two minutes in all; with a
@@ -332,11 +334,12 @@ final class DiskStore extends CacheStore {
   final _journalLock = _Lock();
 
   /// Whether records were added to the index file since it was last
-  /// synced (see [_sync]), or put in place. A flush that the app calls
-  /// ([flush], which a sign-out of the cache calls) and [close] sync it
-  /// then, once they added what waits: the removals of a sign-out stay
-  /// after a power loss. The flushes that the store starts by itself do
-  /// not: a sync for each response stored would make storing slower.
+  /// synced (see [_sync]), or put in place, or are being added. A flush
+  /// that the app calls ([flush], which a sign-out of the cache calls) and
+  /// [close] sync it then, once they added what waits: the removals of a
+  /// sign-out stay after a power loss. The flushes that the store starts
+  /// by itself do not: a sync for each response stored would make storing
+  /// slower.
   bool _indexUnsynced = false;
   final _pendingRecords = <Uint8List>[];
   final _pendingTouches = <String, int>{};
@@ -1290,6 +1293,14 @@ final class DiskStore extends CacheStore {
   @visibleForTesting
   static Future<void> Function(String path)? debugBeforeIndexAppend;
 
+  /// Awaited by a flush right before it waits for the lock under which it
+  /// adds what waits to the index file, for tests: a flush that holds the
+  /// lock (see [debugBeforeIndexAppend]) goes first, and so does one that
+  /// takes the lock meanwhile.
+  @internal
+  @visibleForTesting
+  static Future<void> Function()? debugFlushWaitsForIndexLock;
+
   /// Awaited before the store closes the handle that it added records to
   /// the index file with, for tests: throwing a [FileSystemException]
   /// simulates a closing that fails.
@@ -1608,6 +1619,11 @@ final class DiskStore extends CacheStore {
   ) async {
     final builder = BytesBuilder(copy: false);
     records.forEach(builder.add);
+    // From the first byte on: what this adds may not be on the disk until
+    // it is synced, and the mark of a removal does not go while it is
+    // written (see _unmarkIfDone), when the records of that removal are no
+    // longer among those that wait.
+    _indexUnsynced = true;
     await debugBeforeIndexAppend?.call(journal.path);
     final bytes = builder.takeBytes();
     final part = debugAppendOnly;
@@ -1617,7 +1633,6 @@ final class DiskStore extends CacheStore {
       throw FileSystemException('No space left on device', journal.path);
     }
     await journal.writeFrom(bytes);
-    _indexUnsynced = true;
     _recordCount += records.length;
     _compactionTail?.addAll(records);
   }
@@ -1766,8 +1781,13 @@ final class DiskStore extends CacheStore {
   /// an interval: this flush makes no attempt then, and only deletes the
   /// files of the versions replaced so far, as a flush whose attempt
   /// failed does. Each failure is one attempt, and widens the interval
-  /// once.
-  Future<void> _flushPending({bool sync = false, int? ownAfter}) async {
+  /// once. Without [compact], it starts no compaction (see
+  /// [_flushRestoring]).
+  Future<void> _flushPending({
+    bool sync = false,
+    int? ownAfter,
+    bool compact = true,
+  }) async {
     // A store that could not open its directory writes nothing to it, at
     // close too: the index there may be another store's now, and what it
     // read of it before it failed may be what a sign-out removed since
@@ -1814,6 +1834,8 @@ final class DiskStore extends CacheStore {
         rethrow;
       }
     }
+    final beforeLock = debugFlushWaitsForIndexLock;
+    if (beforeLock != null) await beforeLock();
     await _journalLock.run(() async {
       final journal = _journal;
       if (journal == null || _fallback != null) return;
@@ -1879,7 +1901,8 @@ final class DiskStore extends CacheStore {
     // index is only marked under the index lock, with an advance of the
     // generation (see _markIndexStale), which stops a compaction that
     // began before the mark.
-    if (_compaction == null &&
+    if (compact &&
+        _compaction == null &&
         !_closed &&
         !_indexStale &&
         _fallback == null &&
@@ -3831,7 +3854,9 @@ final class DiskStore extends CacheStore {
       .then((_) async {
         if (_marked == null || !_markMayGo || _fallback != null) return;
         // Not while records wait to be added: those of the removal among
-        // them, when the flush could not tell whose the directory is.
+        // them, when the flush could not tell whose the directory is. Nor
+        // while a flush adds them, or they are not synced (see
+        // _indexUnsynced).
         if (_clearPending || _indexStale || _indexUnsynced) return;
         if (_pendingRecords.isNotEmpty) return;
         final partial = '${_path('partial')}${Platform.pathSeparator}';
@@ -4386,10 +4411,12 @@ final class DiskStore extends CacheStore {
   /// that failed, at longer and longer intervals: see [_flushDelayNow];
   /// after the attempt that followed the longest interval, the next
   /// change of the store starts the next one), and those of [flush] and
-  /// [close] that start once this is set. One that was already waiting
-  /// for the index lock when a write failed returns without trying (it
-  /// checked this before it waited); the flush that the store starts when
-  /// this is set tries after [flushDelay].
+  /// [close] that start once this is set, and a [flush] or a [close] that
+  /// was already waiting for the index lock when a write failed (see
+  /// [_flushRestoring]). A flush that the store started by itself and
+  /// that was already waiting then returns without trying (it checked
+  /// this before it waited); the flush that the store starts when this is
+  /// set tries after [flushDelay].
   bool _indexStale = false;
 
   /// The index file is still the one of the version before that the store
@@ -4400,8 +4427,8 @@ final class DiskStore extends CacheStore {
   bool _indexOfVersionBefore = false;
 
   /// How many times the index file was marked (see [_markIndexStale]):
-  /// tells [close] whether its flush marked the file, also when the file
-  /// was marked before and written anew during that flush.
+  /// tells [flush] and [close] whether their flush marked the file, also
+  /// when the file was marked before and written anew during that flush.
   int _indexMarks = 0;
 
   /// The [_replaceStaleIndex] in progress, if any.
@@ -4510,13 +4537,28 @@ final class DiskStore extends CacheStore {
   /// Flushes, and when the directory turned out to be gone (see
   /// [_ownsDirectory]), restores it first and flushes again: the records
   /// are written, as [flush] and [close] promise, unless the store falls
-  /// back to memory, or a write of the index that this flush waited for
-  /// failed (see [_indexStale]).
+  /// back to memory, or this throws.
+  ///
+  /// Flushes once more, as [close] does, when the index file was marked
+  /// during that flush (see [_markIndexStale]: a write of another flush
+  /// that this one waited for failed, or the file could not be opened
+  /// again), which writes the index anew or throws, and when something
+  /// waits to be written after it (what reached the store while it
+  /// wrote). Once: not a third time. That second flush starts no
+  /// compaction: one that the first one could not finish would fail
+  /// again, and be told twice; the next flush starts it.
   Future<void> _flushRestoring() async {
+    final marks = _indexMarks;
     await _flushPending(sync: true);
-    if (!_directoriesGone || _fallback != null) return;
-    await _ensureReady();
-    if (_fallback == null) await _flushPending(sync: true);
+    if (_fallback != null) return;
+    if (_directoriesGone) {
+      await _ensureReady();
+      if (_fallback == null) await _flushPending(sync: true);
+      return;
+    }
+    if ((_indexStale && _indexMarks != marks) || _somethingWaits) {
+      await _flushPending(sync: true, compact: false);
+    }
   }
 
   /// Returns the file of the body of [entry]. Returns null when the entry

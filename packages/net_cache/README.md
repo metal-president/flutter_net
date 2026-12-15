@@ -211,8 +211,10 @@ What the call does:
   the store cannot write its index then, the call returns all the same:
   the store tries again by itself, and `flush`, another
   `clearAuthorized` and `close` try at once. `onError` gets the failure,
-  unless a flush that the store had started by itself met it first: then
-  the `onError` of the store gets it, and this call returns without it.
+  also when any other flush met it first: a `DiskStore` then writes its
+  index anew before the call returns, and the failure of that write is
+  the one told. While the file `pending-clear` (below) is there, the
+  next start removes those responses again.
 - A `DiskStore` writes a file named `pending-clear` in its directory
   before the removal, with its scope (the responses of authorized
   requests; all of them for a `clear`), and deletes it once the removal
@@ -247,14 +249,12 @@ What the call does:
     remove the scope again.
 
 Give a `DiskStore` an `onError` of its own as well: the failure of a
-flush that the store had started by itself goes to that one, and not to
-the `onError` of the cache. Treat an error that either of the two gets
-during the call as a sign-out that is not done: call `clearAuthorized`
-again (once the call has returned, not from `onError`), or `clear`,
-which throws when the clear of the store fails.
-During a sign-out, call `flush()` of the cache, not of the store: a
-failure then reaches the `onError` of the cache. For a store that could
-not open its directory, see
+flush that the store starts by itself goes to that one, and not to the
+`onError` of the cache. Treat an error whose `incompleteClear` is set as
+a sign-out that is not done, when either of the two gets it during the
+call or afterwards: call `clearAuthorized` again (once the call has
+returned, not from `onError`), or `clear`, which throws when the clear of
+the store fails. For a store that could not open its directory, see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
@@ -1142,15 +1142,17 @@ rules of RFC 9111 for shared caches:
     changes next.
   - `flush`, a sign-out and `close` try at once; an attempt of theirs
     that fails widens the interval too, and the store goes on from there.
-    A flush that was waiting for a write of the index when that write
-    failed (the one of a sign-out too) returns without trying. The
-    failure goes where the failure of that write goes: to the `onError`
-    of the store when the store had started that flush by itself, to the
-    `onError` of the cache when `flush()` or `clearAuthorized()` of the
-    cache had, and only to the caller when the app had called `flush()`
-    of the store itself. The store's own flush writes the index anew
-    after `flushDelay`; when that fails, the `onError` of the store gets
-    it.
+    The failure of a flush goes to the `onError` of the store when the
+    store had started that flush by itself (or when it is the flush of
+    `close`), to the `onError` of the cache when `flush()` or
+    `clearAuthorized()` of the cache had, and only to the caller when the
+    app had called `flush()` of the store itself. A `flush`, a sign-out or
+    a `close` that was waiting for a write of the index when that write
+    failed writes the index anew before it returns; when that fails too,
+    its own failure goes the same way. A flush that the store had started
+    by itself and that was waiting returns without trying: the store's
+    own flush writes the index anew after `flushDelay`; when that fails,
+    the `onError` of the store gets it.
   - The store flushes again in the same way after a flush that could not
     tell whose the directory is (its owner file could not be read), while
     something waits to be written.

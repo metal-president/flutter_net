@@ -203,7 +203,10 @@ void main() {
       // fail as closed).
       store.removing!.complete();
       async.flushMicrotasks();
-      expect(returned, isTrue, reason: 'count $count');
+      expect(returned, isTrue);
+      // The store, closed by then, did not remove the entry: not counted.
+      expect(count, 0);
+      expect(store.events, ['close']);
     });
   });
 }
