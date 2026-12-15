@@ -1583,7 +1583,7 @@ final class DiskStore extends CacheStore {
     if (_flushTimer != null || _closed) return;
     _flushTimer = Timer(_flushDelayNow, () {
       _flushTimer = null;
-      _flushPending().catchError(_reportFlushFailure);
+      _flushPending(ownAfter: _rewritesFailed).catchError(_reportFlushFailure);
     });
   }
 
@@ -1632,8 +1632,11 @@ final class DiskStore extends CacheStore {
   /// Sets the interval of the store's own flushes (null: [flushDelay]). A
   /// flush that waits (after a change during the attempt that just ended)
   /// waits the new interval. A flush whose timer had already run out, and
-  /// that still waits for [_ownsDirectory] when an attempt fails, is not
-  /// held back: it makes one more attempt at once, without the interval.
+  /// that still waits for [_ownsDirectory] when an attempt fails: when the
+  /// attempt was one to write the index anew, it makes none at once, and
+  /// leaves it to the flush after the new interval (see [_flushPending]);
+  /// when the directory could not be checked, it is not held back, and
+  /// checks once more at once.
   void _setStaleIndexRetry(Duration? delay) {
     _staleIndexRetryDelay = delay;
     if (_flushTimer == null) return;
@@ -1676,7 +1679,10 @@ final class DiskStore extends CacheStore {
       // still to be written anew (a clear that failed before it emptied
       // anything stops what is in progress, and marks nothing): the store
       // tries again as after an attempt that failed.
-      if (_indexStale && _fallback == null) _flushAgainLater();
+      if (_indexStale && _fallback == null) {
+        _rewritesFailed++;
+        _flushAgainLater();
+      }
     } on Object catch (error, stack) {
       final failure = _staleIndexFailure = NetCacheStoreException(
         'The index of the disk cache in ${directory.path} could not be '
@@ -1699,6 +1705,7 @@ final class DiskStore extends CacheStore {
           stackTrace: stack,
         );
       }
+      _rewritesFailed++;
       _flushAgainLater();
       Error.throwWithStackTrace(failure, stack);
     } finally {
@@ -1709,7 +1716,15 @@ final class DiskStore extends CacheStore {
   /// Writes what waits to the index file. With [sync], syncs the file
   /// afterwards when anything was added to it since its last sync (see
   /// [_indexUnsynced]); a sync that fails is a failure of the write.
-  Future<void> _flushPending({bool sync = false}) async {
+  ///
+  /// [ownAfter] is given by a flush that the store started by itself (its
+  /// timer): [_rewritesFailed] when it started. When an attempt to write
+  /// the index anew failed since, that failure set the next attempt after
+  /// an interval: this flush makes no attempt then, and only deletes the
+  /// files of the versions replaced so far, as a flush whose attempt
+  /// failed does. Each failure is one attempt, and widens the interval
+  /// once.
+  Future<void> _flushPending({bool sync = false, int? ownAfter}) async {
     // A store that could not open its directory writes nothing to it, at
     // close too: the index there may be another store's now, and what it
     // read of it before it failed may be what a sign-out removed since
@@ -1740,6 +1755,13 @@ final class DiskStore extends CacheStore {
     // An index file that cannot be relied on is written anew first:
     // nothing is appended to it (see _indexStale).
     if (_indexStale && _fallback == null && !_closed) {
+      if (ownAfter != null && ownAfter != _rewritesFailed) {
+        _deleteReplacedFiles();
+        // (After the longest interval, none waits: this flush came from a
+        // change, which starts the next one.)
+        _scheduleFlush();
+        return;
+      }
       try {
         await _replaceStaleIndex();
       } on Object {
@@ -3950,6 +3972,11 @@ final class DiskStore extends CacheStore {
 
   /// The [_replaceStaleIndex] in progress, if any.
   Future<void>? _replacingIndex;
+
+  /// How many attempts of [_replaceStaleIndex] ended without the index in
+  /// place: tells a flush of the store itself whether one failed since it
+  /// started (see [_flushPending]).
+  int _rewritesFailed = 0;
 
   /// The last failure of [_replaceStaleIndex], and whether the log and
   /// [onError] were told of the failure since the index was last written:

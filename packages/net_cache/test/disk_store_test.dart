@@ -4456,6 +4456,96 @@ void main() {
           },
         );
 
+        _watched(
+          'a flush of the store itself that started before an attempt to '
+          'write the index anew failed makes no attempt at once: the next '
+          'attempt comes after the interval',
+          () async {
+            // Not on Windows: the store reads no owner file there, which
+            // is where this test holds that flush.
+            if (_skippedOnWindows()) return;
+            _withoutRetries();
+            // (The interval that the next attempt waits for; this test
+            // waits for no time of its own.)
+            const interval = Duration(milliseconds: 300);
+            shortestRetry(interval);
+            final ownerHeld = Completer<void>();
+            final ownerRead = Completer<void>();
+            addTearDown(() {
+              if (!ownerRead.isCompleted) ownerRead.complete();
+            });
+            var holdOwner = false;
+            await IOOverrides.runZoned(
+              () async {
+                final cache = open(dir(), lazily: false);
+                final store = disk;
+                await cache.getBytes(public);
+                await cache.flush();
+                final clock = Stopwatch()..start();
+                final attempts = <int>[];
+                var appendFails = true;
+                Future<void>? change;
+                addTearDown(() => printOnFailure(_told(store, errors)));
+                _fileOperationHook = (operation, path) async {
+                  if (operation == 'append' && appendFails) {
+                    appendFails = false;
+                    throw FileSystemException('No space left on device', path);
+                  }
+                  if (operation != 'rename' || !isIndex(path)) return;
+                  attempts.add(clock.elapsedMilliseconds);
+                  if (attempts.length == 1) {
+                    // A change during the attempt: the flush that it
+                    // starts (at once) waits in the check of the owner
+                    // file until this attempt has failed.
+                    holdOwner = true;
+                    change = cache.put('https://example.com/during', [
+                      1,
+                    ], freshFor: const Duration(hours: 1));
+                    await _withinHook(ownerHeld.future, store, errors);
+                  }
+                  throw FileSystemException('No space left on device', path);
+                };
+                addTearDown(() => _fileOperationHook = null);
+                // The write that fails, then a change: the store's own
+                // flush makes the first attempt.
+                await cache.getBytes(Uri.parse('https://example.com/a'));
+                await cache.getBytes(Uri.parse('https://example.com/b'));
+                Future<void> until(bool Function() done) async {
+                  final watch = Stopwatch()..start();
+                  while (!done() &&
+                      watch.elapsed < const Duration(seconds: 5)) {
+                    await Future<void>.delayed(Duration.zero);
+                  }
+                  expect(done(), isTrue);
+                }
+
+                // The first attempt failed (the store told it).
+                await until(
+                  () => errors.any(
+                    (e) =>
+                        e is NetCacheStoreException &&
+                        e.message.contains('could not be written again'),
+                  ),
+                );
+                expect(attempts, hasLength(1));
+                holdOwner = false;
+                ownerRead.complete();
+                await _ended(change);
+                await until(() => attempts.length >= 2);
+                expect(
+                  attempts[1] - attempts[0],
+                  greaterThanOrEqualTo(interval.inMilliseconds - 5),
+                );
+              },
+              createFile: (path) {
+                final file = Zone.root.run(() => File(path));
+                if (!holdOwner || !path.endsWith('owner')) return file;
+                return _OwnerReadWaits(file, ownerHeld, ownerRead.future);
+              },
+            );
+          },
+        );
+
         test('while the index cannot be written anew, the store tries by '
             'itself at intervals that double, up to a limit', () async {
           // Not on Windows (not known: on the machines of the tests there
@@ -11372,6 +11462,33 @@ final class _DeleteReturnsLater implements File {
       await returns;
     }
     return this;
+  }
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
+}
+
+/// An owner file whose reads wait for [read]: [held] completes when one
+/// starts.
+final class _OwnerReadWaits implements File {
+  _OwnerReadWaits(this._file, this.held, this.read);
+
+  final File _file;
+  final Completer<void> held;
+  final Future<void> read;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Uri get uri => _file.uri;
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) async {
+    if (!held.isCompleted) held.complete();
+    await read;
+    return _file.readAsString(encoding: encoding);
   }
 
   @override

@@ -73,6 +73,11 @@
   `clearAuthorized` told nothing, and a `clear` gave the `onError` of
   the store an error without `incompleteClear`; the next start of the
   app could continue that download, for the next user too.
+- While a `DiskStore` cannot write its index anew (after a full disk,
+  for example), a flush that the store started by itself before an
+  attempt failed leaves the next attempt to the interval after that
+  failure. Before, it made one more attempt at once, which writes the
+  whole index, and the interval doubled once more.
 
 ### New
 
