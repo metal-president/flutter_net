@@ -756,7 +756,14 @@ stays stored, since another download would give the same result.
   needs the binding (in a test, for example): it works in memory until a
   binding exists, and then (from an operation at most 0.1 s later) uses
   the disk. When one of these calls came meanwhile, it first empties the
-  directory, also when it closes before it used the disk.
+  directory, also when it closes before it used the disk. When the
+  lookup fails where a binding exists, for another reason than a
+  platform that gives no such directory (a `PlatformException`, for
+  example), the cache works in memory as well: each of these calls looks
+  for the directory again and removes the images there when it finds it,
+  and `onCacheError` gets an `incompleteClear` when it does not (the
+  directory is then emptied once it is found, also when the cache
+  closes).
   `NetImage.isDiskAvailable()` tells whether the disk is in use. When it
   is false after a sign-out that `onCacheError` got an `incompleteClear`
   for, the app has to note that in storage of its own that outlasts a

@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:flutter/services.dart' show ServicesBinding;
+import 'package:flutter/services.dart'
+    show MissingPluginException, ServicesBinding;
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:path_provider/path_provider.dart';
@@ -85,6 +86,13 @@ final class _LazyDiskStore extends CacheStore {
   /// Whether the last lookup failed where no binding of Flutter existed:
   /// the store looks again once one exists.
   bool _waitingForBinding = false;
+
+  /// Why the last lookup failed where a binding existed, when that does
+  /// not tell that the platform gives no such directory (see
+  /// [_noSuchDirectory]): a failure that may pass (a `PlatformException`,
+  /// for example), after which earlier runs may have stored there. Null
+  /// after a lookup that worked, or that failed for that reason.
+  Object? _lookupFailure;
 
   /// Whether a sign-out or a clear came while the directory could not be
   /// found: the directory is emptied before the disk store is used.
@@ -181,9 +189,11 @@ final class _LazyDiskStore extends CacheStore {
         _onError(error, stack, usingMemory: true);
       }
       _waitingForBinding = !withBinding;
+      _lookupFailure = withBinding && !_noSuchDirectory(error) ? error : null;
       return _resolved = _memory ??= MemoryStore(maxBytes: _memoryBytes);
     }
     _waitingForBinding = false;
+    _lookupFailure = null;
     late final DiskStore store;
     store = DiskStore(
       directory,
@@ -251,6 +261,13 @@ final class _LazyDiskStore extends CacheStore {
     return _resolved = store;
   }
 
+  /// Whether the lookup failed with [error] because the platform gives no
+  /// such directory (no plugin for it, or none of that kind): nothing can
+  /// have been stored there.
+  static bool _noSuchDirectory(Object error) =>
+      error is MissingPluginException ||
+      error is MissingPlatformDirectoryException;
+
   /// Whether a binding of Flutter exists, which the lookup of the
   /// directory can need.
   static bool _bindingExists() {
@@ -267,12 +284,14 @@ final class _LazyDiskStore extends CacheStore {
 
   /// When the directory could not be found, looks for it once more (the
   /// binding may exist now): a disk store found then is used from now
-  /// on. When it is not found where no binding exists, or is found and
+  /// on. When it is not found where no binding exists, or for a reason
+  /// that may pass (a `PlatformException`, for example), or is found and
   /// cannot be emptied (also when a later lookup fails), what earlier runs
   /// stored there is not removed: this throws, and the directory is
   /// emptied once the disk store can be used. Where a binding exists and
-  /// the platform gives no such directory (and gave none before), nothing
-  /// was stored there, and this returns. Once the disk store is used,
+  /// the platform gives no such directory (a `MissingPluginException` or
+  /// a `MissingPlatformDirectoryException`, and none before), nothing was
+  /// stored there, and this returns. Once the disk store is used,
   /// this empties the memory store too, which nothing reads then.
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
@@ -289,17 +308,25 @@ final class _LazyDiskStore extends CacheStore {
       }
     }
     if (identical(store, _memory)) {
-      final failure = _switchFailure;
-      if (failure == null && !_waitingForBinding) return;
+      final switchFailure = _switchFailure;
+      final lookupFailure = _lookupFailure;
+      if (switchFailure == null &&
+          lookupFailure == null &&
+          !_waitingForBinding) {
+        return;
+      }
       _clearOwed = true;
       throw NetCacheStoreException.incompleteClear(
-        failure != null
+        switchFailure != null
             ? 'The image disk cache could not be emptied: what earlier runs '
                   'stored there is not removed'
+            : lookupFailure != null
+            ? 'The directory of the image disk cache could not be found: '
+                  'what earlier runs stored there is not removed'
             : 'The directory of the image disk cache cannot be found yet: '
                   'what earlier runs stored there is not removed',
         scope,
-        failure,
+        switchFailure ?? lookupFailure,
       );
     }
     // What a body that was being written at the switch left there.
@@ -442,14 +469,17 @@ final class _LazyDiskStore extends CacheStore {
       }
       // Where a binding exists and the platform gives no such directory,
       // nothing was stored there (as in beforeClear).
-      if (_disk == null && (_switchFailure != null || _waitingForBinding)) {
+      if (_disk == null &&
+          (_switchFailure != null ||
+              _lookupFailure != null ||
+              _waitingForBinding)) {
         _onError(
           NetCacheStoreException.incompleteClear(
             'The image disk cache closed before it could empty its '
             'directory after a sign-out: what earlier runs stored there is '
             'not removed',
             CacheClearScope.all,
-            _switchFailure,
+            _switchFailure ?? _lookupFailure,
           ),
           StackTrace.current,
           usingMemory: true,

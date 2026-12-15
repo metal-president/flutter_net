@@ -9,6 +9,16 @@
   that the images that earlier runs stored there for the user who signed
   out are not shown. Before, it worked in memory for the rest of the run,
   and left those images on the disk.
+- When the lookup of the directory of the default disk cache fails
+  where a binding exists, only a failure that tells that the platform
+  gives no such directory (`MissingPluginException`,
+  `MissingPlatformDirectoryException`) means that nothing is stored
+  there. After another one (a `PlatformException`, for example),
+  `NetImage.clearAuthorized` and `NetImage.clearAll` look for the
+  directory again and remove the images there, and tell an
+  `incompleteClear` when they still cannot find it; the directory is then
+  emptied once it is found. Before, they removed nothing there and told
+  nothing.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
   runs stored on the disk if the directory can be used at that moment
