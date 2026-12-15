@@ -1,5 +1,5 @@
 name: net_image_benchmark
-description: Benchmarks of net_image (BlurHash), as a command line tool and a Flutter app.
+description: Benchmarks of net_image (BlurHash, and images shown after a restart), as a command line tool and a Flutter app.
 publish_to: none
 version: 1.0.0+1
 
@@ -13,6 +13,8 @@ dependencies:
   flutter:
     sdk: flutter
   material_ui: ^1.1.0
+  net_cache:
+    path: ../../net_cache
   net_image:
     path: ..
 

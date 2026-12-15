@@ -10,16 +10,19 @@ name: Benchmark
 # and the slices of entries(), which builds every entry at once, are shown
 # for reference only. The job
 # never fails for it, since shared runners vary. Each run on main becomes the next reference, and the weekly
-# run keeps it from expiring.
+# run keeps it from expiring. The time to show 12 images from the disk cache
+# after a restart (packages/net_image/benchmark) is compared the same way.
 on:
   push:
     branches: [main]
     paths:
       - packages/net_cache/**
+      - packages/net_image/**
       - .github/workflows/benchmark.yaml
   pull_request:
     paths:
       - packages/net_cache/**
+      - packages/net_image/**
       - .github/workflows/benchmark.yaml
   schedule:
     - cron: "41 0 * * 4"
@@ -91,3 +94,77 @@ jobs:
         with:
           path: benchmark-main
           key: benchmark-main-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # The time to show 12 images from the disk cache after a restart, with
+  # the Linux desktop app in profile mode under a virtual display (see the
+  # README of packages/net_image/benchmark): each result is the median of
+  # its runs, each a new process of the app.
+  net-image-restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev xvfb
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      # The Linux folder is not kept in the repository.
+      - name: Build the app
+        working-directory: packages/net_image/benchmark
+        run: |
+          flutter create --no-pub --platforms=linux \
+            --project-name net_image_benchmark --org io.github.metalpresident \
+            "$RUNNER_TEMP/linux-app"
+          cp -r "$RUNNER_TEMP/linux-app/linux" .
+          flutter build linux --profile
+      - name: Run the benchmark
+        working-directory: packages/net_image/benchmark
+        run: |
+          xvfb-run -a -s "-screen 0 1280x1024x24" dart run bin/restart.dart \
+            --app build/linux/x64/profile/bundle/net_image_benchmark \
+            --json "$RUNNER_TEMP/restart.json"
+      - name: Restore the previous results on main
+        if: github.run_attempt == 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: benchmark-net-image-main
+          key: benchmark-net-image-main-${{ github.run_id }}
+          restore-keys: benchmark-net-image-main-
+      - name: Compare with main
+        working-directory: packages/net_cache/benchmark
+        run: |
+          set -o pipefail
+          dart run bin/compare.dart \
+            --out "$RUNNER_TEMP/results.json" \
+            --previous "$GITHUB_WORKSPACE/benchmark-net-image-main/results.json" \
+            "$RUNNER_TEMP/restart.json" \
+            | tee "$RUNNER_TEMP/table.md"
+          {
+            echo "## net_image: images after a restart"
+            echo
+            echo "Each value is already the median over the runs of the app" \
+              "that bin/restart.dart made; the table counts its file as 1 run."
+            echo
+            grep -v '^::' "$RUNNER_TEMP/table.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-net-image-results
+          path: ${{ runner.temp }}/results.json
+      - name: Keep the results for the next comparison
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p benchmark-net-image-main
+          cp "$RUNNER_TEMP/results.json" benchmark-net-image-main/results.json
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: benchmark-net-image-main
+          key: benchmark-net-image-main-${{ github.run_id }}-${{ github.run_attempt }}

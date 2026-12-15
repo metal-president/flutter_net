@@ -244,18 +244,17 @@ step skipped, so that their checks still report.
 The benchmark workflow (`.github/workflows/benchmark.yaml`) runs the
 `net_cache` benchmarks (`packages/net_cache/benchmark`, see its README: the
 disk store, first fetches and the first byte of the proxy) on pull requests
-and pushes to `main` that change `packages/net_cache` or the workflow, and
-weekly on `main`. It runs the compiled benchmark three times, takes the
-median of each result, and
-compares them with the latest run on `main` (kept in the Actions cache). It
-adds a warning for each result 30% or more slower (and, for times, at least
-0.5 ms or 0.05 µs slower), and for each result over its limit (a 99th
-percentile of the slices of the cache's work over 2 ms, index memory over
-500 bytes per entry); the longest slices and event-loop pauses, which
-include garbage collection, and the slices of `entries()` are shown for
-reference only. It never fails for these, since shared runners vary. The table is in the run summary and the
-results are an artifact of the run. A run on `main` becomes the next
-reference.
+and pushes to `main` that change `packages/net_cache`, `packages/net_image` or
+the workflow, and weekly on `main`. It runs the compiled benchmark three
+times, takes the median of each result, and compares them with the latest run
+on `main` (kept in the Actions cache). It adds a warning for each result 30%
+or more slower (and, for times, at least 0.5 ms or 0.05 µs slower), and for
+each result over its limit (a 99th percentile of the slices of the cache's
+work over 2 ms, index memory over 500 bytes per entry); the longest slices and
+event-loop pauses, which include garbage collection, and the slices of
+`entries()` are shown for reference only. It never fails for these, since
+shared runners vary. The table is in the run summary and the results are an
+artifact of the run. A run on `main` becomes the next reference.
 
 The disk store benchmarks run on a phone in the Flutter app in
 `packages/net_cache/benchmark` (`flutter run --profile`), where the slice
@@ -268,7 +267,11 @@ in Chrome, as the paragraph says.
 `packages/net_image/benchmark` measures the BlurHash decoding and encoding
 the same way, from the command line (`dart build cli`, since a dependency
 has build hooks) or in its Flutter app; decoding to 32 × 32 has a limit of
-1 ms. It does not run in CI.
+1 ms; these do not run in CI. It also measures the time to show 12
+images from the disk cache after a restart, with its Linux desktop app in
+profile mode (each run a new process): the benchmark workflow runs that
+one on changes to `net_image` or `net_cache` too, and compares it with the
+latest run on `main` in the same way.
 
 The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis,
 the tests, the README code examples, the web tests and builds, and the
