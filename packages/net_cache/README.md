@@ -1226,12 +1226,14 @@ rules of RFC 9111 for shared caches:
   Linux the store locks the directory again, and works in memory until
   the app restarts if a store of another process holds it now (or it
   cannot write its owner file there, as on a full disk, or a `clear`
-  cannot lock it again, which then fails):
-  - It stores nothing more in the directory, tries once to delete each
-    file of its own entries and writes there (no file that the other
-    store wrote; an entry of this store that the other took from the
-    index is then downloaded again), and passes on the responses being
-    written without storing them.
+  cannot lock it again, which then fails, with `incompleteClear` when
+  files of its own could not be deleted):
+  - It stores nothing more in the directory, deletes each file of its
+    own entries and writes there (no file that the other store wrote; an
+    entry of this store that the other took from the index is then
+    downloaded again; those that cannot be deleted are tried again, see
+    [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory)),
+    and passes on the responses being written without storing them.
   - This starts once the store finds the directory gone or another
     store's: at an operation that fails on a missing file, or before it
     writes its index (within `flushDelay` after a change) or clears.
@@ -1285,17 +1287,19 @@ theirs, as a store that uses the database does (see
 [On the web](#on-the-web)).
 
 A store that left its directory while it ran deletes the files of its
-entries there, those of earlier runs included, once each, and no other
-file (the directory may be another store's now). Those that could not be
-deleted then are tried again at each `clearAuthorized` and `clear`, and
+entries there, those of earlier runs included, and no other file (the
+directory may be another store's now). Those that could not be deleted
+then are tried again at each `flush`, `clearAuthorized` and `clear`, and
 when it closes; while some are left, the `onError` of the cache gets an
-error with `incompleteClear` at those calls (a warning in the log of the
-store tells of each file; the store of the default disk cache of
-`net_image` has its log turned off). When both files of an entry stay, a
-later run that can use the directory may find that response. A body file
-that a reader still reads is deleted when the reader has read it or let
-go of it, with no warning. If the app ends before that, the file stays,
-and a later run does not find it as a response.
+error with `incompleteClear` at `clearAuthorized` and `clear` (a `flush`
+tells nothing; a warning in the log of the store tells of each file the
+first time, and of their number at a later `flush` or close; the store of
+the default disk cache of `net_image` has its log turned off). When both
+files of an entry stay, a later run that can use the directory may find
+that response. A body file that a reader still reads is deleted when the
+reader has read it or let go of it, with no warning. If the app ends
+before that, the file stays, and a later run does not find it as a
+response.
 
 `isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns
 false for all of these stores, and does not throw. When the `onError` of

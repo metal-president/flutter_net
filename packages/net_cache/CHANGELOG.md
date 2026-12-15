@@ -13,10 +13,20 @@
   `IndexedDbStore` that could not open its database empties it in the
   same way. Before, those responses were found by the next run that
   could use the directory or the database.
-- A `DiskStore` that left its directory while it ran tries again, at
-  those calls and when it closes, to delete the files of its own that it
-  could not delete when it left (with `incompleteClear` while some are
-  left).
+- A `DiskStore` that left its directory while it ran tries again, at those
+  calls, at `flush` and when it closes, to delete the files of its own
+  that it could not delete when it left (with `incompleteClear` at those
+  calls while some are left, and at the close after such a call that could
+  not delete them all; a `flush` tells nothing, and logs one warning with
+  their number).
+- A `clear` of a `DiskStore` that cannot lock its directory again (it then
+  works in memory, and deletes the files that it wrote there) throws once
+  those deletes ended, and says whether they all worked (a file that a
+  read or a write still uses goes when that ends, and is counted apart):
+  when some files could not be deleted, its error has `incompleteClear`
+  (all) and their number, and the store tries again as above. Before, it
+  threw at once, saying that the files were deleted, also when some were
+  not.
 - When the store cannot remove some of the responses of authorized
   requests at `clearAuthorized` (a store of your own whose `remove`
   throws, or an `IndexedDbStore` whose database refuses), or the parts

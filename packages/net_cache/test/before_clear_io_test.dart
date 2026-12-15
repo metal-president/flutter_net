@@ -631,6 +631,468 @@ void main() {
         expect(incomplete(errors), isEmpty);
       },
     );
+
+    test('deletes them at the next flush once it can, also without a '
+        'sign-out', () async {
+      final s = store(errors: []);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      final files = await bodyFiles();
+      expect(files, hasLength(2));
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      await s.debugTakenByAnotherStore();
+      await s.flush();
+      expect(await bodyFiles(), hasLength(2));
+      DiskStore.debugBeforeFileOperation = null;
+      // Before the app closes the store.
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+    });
+
+    test('deletes them at the next flush after a sign-out that could not, '
+        'and the flush tells nothing', () async {
+      final errors = <Object>[];
+      final s = store(errors: errors);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      final files = await bodyFiles();
+      expect(files, hasLength(2));
+      var failing = true;
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (failing && operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      await s.debugTakenByAnotherStore();
+      await h.cache.clearAuthorized();
+      expect(incomplete(h.errors), hasLength(1));
+      // The flush of the cache, as an app calls it.
+      await h.cache.flush();
+      expect(await bodyFiles(), hasLength(2));
+      expect(incomplete(h.errors), hasLength(1));
+      failing = false;
+      await h.cache.flush();
+      expect(await bodyFiles(), isEmpty);
+      // Nothing is left: the next sign-out and the close tell nothing.
+      await h.cache.clearAuthorized();
+      await h.close();
+      expect(incomplete(h.errors), hasLength(1));
+      expect(incomplete(errors), isEmpty);
+    });
+
+    test('tells the files that it cannot delete again in one warning at '
+        'each flush', () async {
+      final logs = <NetLogRecord>[];
+      final s = DiskStore(
+        dir(),
+        maxBytes: 1 << 20,
+        fallbackToMemory: true,
+        flushDelay: Duration.zero,
+        onError: (_, _) {},
+        logLevel: LogLevel.debug,
+        onLog: logs.add,
+      );
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      final files = await bodyFiles();
+      expect(files, hasLength(2));
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      await s.debugTakenByAnotherStore();
+      await s.flush();
+      logs.clear();
+      await s.flush();
+      final warnings = logs.where((r) => r.level == LogLevel.warning);
+      expect(warnings.map((r) => r.message), [
+        startsWith('2 files that this store wrote'),
+      ]);
+      // A sign-out tells their number in its error, and its flush in one
+      // warning: not one more for the try before the removal.
+      logs.clear();
+      await h.cache.clearAuthorized();
+      expect(
+        logs.where(
+          (r) => r.level == LogLevel.warning && r.message.contains('again'),
+        ),
+        hasLength(1),
+      );
+      DiskStore.debugBeforeFileOperation = null;
+      logs.clear();
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+      expect(logs.where((r) => r.level == LogLevel.warning), isEmpty);
+    });
+
+    test('deletes at the next flush a body file whose delete failed when '
+        'the read that used it ended', () async {
+      final s = store(errors: []);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      expect(await bodyFiles(), hasLength(2));
+      final entry = (await s.entries()).single;
+      final read = (await s.openRead(entry))!;
+      final body = StreamIterator(read.body);
+      await s.debugTakenByAnotherStore();
+      await s.flush();
+      // The body file stays for the read; the headers file went.
+      final files = await bodyFiles();
+      expect(files, hasLength(1));
+      var failing = true;
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (failing && operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      final bytes = <int>[];
+      while (await body.moveNext()) {
+        bytes.addAll(body.current);
+      }
+      expect(utf8.decode(bytes), 'private');
+      await s.flush();
+      expect(await bodyFiles(), files);
+      failing = false;
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+    });
+  });
+
+  group('a clear in a directory that cannot be locked again', () {
+    // The owner and lock files went, and the lock file cannot be made
+    // again (on a disk that became read-only, for example): the store
+    // cannot tell whether the directory is still its own, so it empties
+    // nothing there, works in memory, and deletes the files that it wrote.
+    // (On Windows the lock file cannot be deleted while it is open.)
+    Future<T> lockRefused<T>(Future<T> Function() body) => IOOverrides.runZoned(
+      body,
+      createFile: (path) {
+        final file = Zone.root.run(() => File(path));
+        return path == inDir('lock') ? _OpenRefused(file) : file;
+      },
+    );
+
+    Future<DiskStore> stored(List<Object> errors) async {
+      final s = store(fallbackToMemory: false, errors: errors);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      expect(await bodyFiles(), hasLength(2));
+      await File(inDir('owner')).delete();
+      await File(inDir('lock')).delete();
+      return s;
+    }
+
+    /// Two entries stored, as [stored] does.
+    Future<DiskStore> storedTwo(List<Object> errors) async {
+      final s = store(fallbackToMemory: false, errors: errors);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl)
+        ..respond(200, body: 'public', headers: _cacheable, path: _publicUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.get(path: _publicUrl);
+      await h.cache.flush();
+      expect(await bodyFiles(), hasLength(4));
+      await File(inDir('owner')).delete();
+      await File(inDir('lock')).delete();
+      return s;
+    }
+
+    Future<NetCacheStoreException?> clearRefused(DiskStore s) =>
+        lockRefused(() async {
+          try {
+            await s.clear();
+          } on NetCacheStoreException catch (error) {
+            return error;
+          }
+          return null;
+        });
+
+    test('says that the files it wrote are deleted once they are', () async {
+      final errors = <Object>[];
+      final s = await stored(errors);
+      addTearDown(s.close);
+      final thrown = await lockRefused(() async {
+        try {
+          await s.clear();
+        } on NetCacheStoreException catch (error) {
+          return error;
+        }
+        return null;
+      });
+      expect(thrown, isNotNull);
+      expect(thrown!.incompleteClear, isNull);
+      expect(thrown.message, contains('could not be locked again'));
+      expect(thrown.message, contains('deleted the files that it wrote'));
+      expect(s.isUsingMemoryFallback, isTrue);
+      expect(await bodyFiles(), isEmpty);
+      // What went to onError before the files were deleted says nothing of
+      // them.
+      for (final error in errors.whereType<NetCacheStoreException>()) {
+        if (identical(error, thrown)) continue;
+        expect(error.message, isNot(contains('are deleted')));
+      }
+    }, testOn: '!windows');
+
+    test('counts apart a file that a read still uses, which goes when the '
+        'read ends', () async {
+      final errors = <Object>[];
+      final s = await stored(errors);
+      addTearDown(s.close);
+      final entry = (await s.entries()).single;
+      final read = (await s.openRead(entry))!;
+      final body = StreamIterator(read.body);
+      final thrown = await lockRefused(() async {
+        try {
+          await s.clear();
+        } on NetCacheStoreException catch (error) {
+          return error;
+        }
+        return null;
+      });
+      expect(thrown, isNotNull);
+      expect(thrown!.incompleteClear, isNull);
+      expect(
+        thrown.message,
+        contains(
+          'deleted the files that it wrote there, except 1 that reads or '
+          'writes still use',
+        ),
+      );
+      expect(await bodyFiles(), hasLength(1));
+      while (await body.moveNext()) {}
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+    }, testOn: '!windows');
+
+    test('tells the files that it could not delete, as an incomplete clear '
+        'of all, and deletes them at the next flush', () async {
+      final errors = <Object>[];
+      final s = await stored(errors);
+      addTearDown(s.close);
+      final files = await bodyFiles();
+      var failing = true;
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (failing && operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      final thrown = await lockRefused(() async {
+        try {
+          await s.clear();
+        } on NetCacheStoreException catch (error) {
+          return error;
+        }
+        return null;
+      });
+      expect(thrown, isNotNull);
+      expect(thrown!.incompleteClear, CacheClearScope.all);
+      expect(thrown.message, contains('could not be locked again'));
+      expect(
+        thrown.message,
+        contains(
+          '2 files that it wrote there could '
+          'not be deleted',
+        ),
+      );
+      expect(await bodyFiles(), hasLength(2));
+      failing = false;
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+    }, testOn: '!windows');
+
+    test('counts a file that a read still uses apart from those that could '
+        'not be deleted', () async {
+      final s = await storedTwo([]);
+      addTearDown(s.close);
+      final entries = await s.entries();
+      final read = (await s.openRead(entries[0]))!;
+      final body = StreamIterator(read.body);
+      final other = s.fileOf(entries[1])!.path;
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && path == other) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      final thrown = await clearRefused(s);
+      expect(thrown?.incompleteClear, CacheClearScope.all);
+      expect(
+        thrown!.message,
+        allOf(
+          contains('1 files that it wrote there could not be deleted'),
+          contains('; 1 more that reads or writes still use go when'),
+        ),
+      );
+      while (await body.moveNext()) {}
+      DiskStore.debugBeforeFileOperation = null;
+      await s.flush();
+      expect(await bodyFiles(), isEmpty);
+    }, testOn: '!windows');
+
+    test('does not count a file of a read that ends while it tries again '
+        'as one that could not be deleted', () async {
+      final s = await storedTwo([]);
+      addTearDown(s.close);
+      final entries = await s.entries();
+      final pinnedBody = s.fileOf(entries[0])!.path;
+      final otherBody = s.fileOf(entries[1])!.path;
+      final read = (await s.openRead(entries[0]))!;
+      final body = StreamIterator(read.body);
+      var otherCalls = 0;
+      var pinnedCalls = 0;
+      final reached = Completer<void>();
+      final retrying = Completer<void>();
+      final pinnedDelete = Completer<void>();
+      addTearDown(() {
+        if (!retrying.isCompleted) retrying.complete();
+        if (!pinnedDelete.isCompleted) pinnedDelete.complete();
+      });
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation != 'delete') return;
+        if (path == otherBody) {
+          otherCalls++;
+          // Fails when the store falls back, and works when it tries
+          // again: held there until the read ended.
+          if (otherCalls == 1) throw FileSystemException('In use', path);
+          if (otherCalls == 2) {
+            reached.complete();
+            await retrying.future;
+          }
+        } else if (path == pinnedBody) {
+          pinnedCalls++;
+          // The delete that the end of the read starts, in the background.
+          if (pinnedCalls == 1) await pinnedDelete.future;
+        }
+      };
+      final clearing = clearRefused(s);
+      await reached.future;
+      while (await body.moveNext()) {}
+      retrying.complete();
+      // The clear waits for that delete before it counts. Ten turns of the
+      // event loop, and no more: without that wait, it would count (and
+      // throw) within them, since nothing else holds it.
+      var counted = false;
+      unawaited(clearing.whenComplete(() => counted = true));
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(counted, isFalse);
+      pinnedDelete.complete();
+      final thrown = await clearing;
+      expect(thrown?.incompleteClear, isNull);
+      expect(thrown!.message, contains('deleted the files that it wrote'));
+      expect(await bodyFiles(), isEmpty);
+    }, testOn: '!windows');
+
+    test('does not count a writer that has no file yet', () async {
+      final s = store(fallbackToMemory: false, errors: []);
+      addTearDown(s.close);
+      await s.entries();
+      final time = DateTime.utc(2026);
+      final entry = CacheEntry(
+        id: 'w',
+        key: _publicUrl,
+        url: Uri.parse(_publicUrl),
+        statusCode: 200,
+        headers: const {},
+        requestTime: time,
+        responseTime: time,
+        storedAt: time,
+        lastAccessedAt: time,
+        size: 1,
+      );
+      final writer = await s.openWrite(entry);
+      addTearDown(writer.abort);
+      await File(inDir('owner')).delete();
+      await File(inDir('lock')).delete();
+      final thrown = await clearRefused(s);
+      expect(thrown?.incompleteClear, isNull);
+      expect(
+        thrown!.message,
+        endsWith('deleted the files that it wrote there'),
+      );
+    }, testOn: '!windows');
+
+    test('tells them again when it closes while they are left', () async {
+      final errors = <Object>[];
+      final s = await stored(errors);
+      final files = await bodyFiles();
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      final thrown = await lockRefused(() async {
+        try {
+          await s.clear();
+        } on NetCacheStoreException catch (error) {
+          return error;
+        }
+        return null;
+      });
+      expect(thrown?.incompleteClear, CacheClearScope.all);
+      errors.clear();
+      await s.close();
+      expect(incomplete(errors).single.incompleteClear, CacheClearScope.all);
+      expect(await bodyFiles(), hasLength(2));
+    }, testOn: '!windows');
+
+    test('through the cache, onError gets that incomplete clear '
+        'once', () async {
+      final errors = <Object>[];
+      final s = store(fallbackToMemory: false, errors: []);
+      final h = Harness(store: s)
+        ..respond(200, body: 'private', headers: _cacheable, path: _privateUrl);
+      addTearDown(h.close);
+      await h.get(path: _privateUrl, headers: _signedIn);
+      await h.cache.flush();
+      final files = await bodyFiles();
+      await File(inDir('owner')).delete();
+      await File(inDir('lock')).delete();
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation == 'delete' && files.contains(path)) {
+          throw FileSystemException('In use', path);
+        }
+      };
+      await lockRefused(() async {
+        await expectLater(
+          h.cache.clear(),
+          throwsA(
+            isA<NetCacheStoreException>().having(
+              (e) => e.incompleteClear,
+              'incompleteClear',
+              CacheClearScope.all,
+            ),
+          ),
+        );
+      });
+      errors.addAll(incomplete(h.errors));
+      expect(errors, hasLength(1));
+      expect(
+        (errors.single as NetCacheStoreException).message,
+        contains('could not be deleted'),
+      );
+    }, testOn: '!windows');
   });
 
   test(
@@ -649,4 +1111,25 @@ void main() {
     await s.close();
     await expectLater(s.isDiskAvailable(), throwsStateError);
   });
+}
+
+/// A file whose [open] is refused, as on a disk that became read-only.
+final class _OpenRefused implements File {
+  _OpenRefused(this._file);
+
+  final File _file;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Uri get uri => _file.uri;
+
+  @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) async =>
+      throw FileSystemException('Read-only file system', path);
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
 }

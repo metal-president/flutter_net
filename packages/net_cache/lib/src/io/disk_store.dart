@@ -134,12 +134,13 @@ final class DiskStore extends CacheStore {
   ///   Android, iOS, macOS and Linux). When it does so, it deletes the
   ///   files it wrote in the directory, by their names, and no other file:
   ///   those of its entries (of authorized responses too), the bodies of
-  ///   its partial bodies and the temporary files of its writers. It
-  ///   tries each delete once: a file that cannot be deleted is logged (a
-  ///   warning), and stays. The small metadata file of a partial body,
-  ///   whose name is fixed, stays until a store opens the directory again
-  ///   (it holds the URL with its query, the response headers and whether
-  ///   the request was authorized, and no body).
+  ///   its partial bodies and the temporary files of its writers. A file
+  ///   that cannot be deleted then is logged (a warning), and tried again
+  ///   at each [flush], at a sign-out or a clear of the cache (see
+  ///   [beforeClear]) and when the store closes. The small metadata file
+  ///   of a partial body, whose name is fixed, stays until a store opens
+  ///   the directory again (it holds the URL with its query, the response
+  ///   headers and whether the request was authorized, and no body).
   /// - [flushDelay]: how long metadata changes may wait before they are written
   ///   (1 second). [flush] writes them at once.
   /// - [onError]: called for errors of background work, such as a failed index
@@ -2362,9 +2363,11 @@ final class DiskStore extends CacheStore {
       _deletedOwn(file.path);
       _logDelete(file.path, error, stack);
     } on FileSystemException catch (error, stack) {
-      // After a fallback to memory it is not tried again (the store no
-      // longer flushes). Before, it is, since the file may be in use (for
-      // example by antivirus software on Windows): logged the first time.
+      // After a fallback to memory, an own file stays in _ownFiles, and
+      // is tried again at a flush, a removal and the close (see
+      // _retryOwnFiles, which tells their number). Before, it is tried
+      // again too, since the file may be in use (for example by antivirus
+      // software on Windows): logged the first time.
       if (_fallback != null || _pendingDeletes.add(file.path)) {
         _logDelete(file.path, error, stack, summarized: summarized);
       }
@@ -3674,7 +3677,8 @@ final class DiskStore extends CacheStore {
   /// A store that left its directory while it ran deleted its own files
   /// there then (see [fallbackToMemory]): here it tries once more to
   /// delete those that it could not delete then, and no other file. It
-  /// tries once more when it closes as well.
+  /// tries once more at each [flush] (which tells nothing of those left)
+  /// and when it closes as well.
   ///
   /// A store that uses its directory first writes the file
   /// `pending-clear` there, with [scope] (or the wider scope that the file
@@ -3712,7 +3716,9 @@ final class DiskStore extends CacheStore {
   /// [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [scope]: those
   /// responses (or those downloads) can be found again by a later run. The
-  /// store tries again at the next call of this method and when it closes.
+  /// store tries again at the next call of this method and when it closes
+  /// (a store that left its directory tries its own files again at each
+  /// [flush] as well).
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     _checkOpen();
@@ -4251,29 +4257,66 @@ final class DiskStore extends CacheStore {
   /// then. Those that reads or writers still use are not counted: they go
   /// when those end. Throws the error of the removal of [scope] when
   /// files are left; without a [scope] (at a close with no failed removal
-  /// owed), each file that cannot be deleted is logged only.
+  /// owed), their number is logged only (each file at the debug level).
   Future<void> _deleteOwnFilesLeft(CacheClearScope? scope) async {
-    // Those of the fallback that are still being deleted.
-    await _deleting;
-    final own = _ownFiles;
-    if (own == null) return;
-    bool inUse(String path) =>
-        _pins.containsKey(path) || _writing.contains(path);
-    for (final path in own.toList()) {
-      if (!inUse(path)) await _delete(File(path));
-    }
-    final left = own.where((path) => !inUse(path)).length;
-    if (left == 0) {
-      _clearOwed = null;
-      return;
-    }
-    if (scope == null) return;
+    final (:left, inUse: _) = await _retryOwnFiles(warn: scope == null);
+    if (left == 0 || scope == null) return;
     _clearOwed = _wider(_clearOwed, scope);
     throw NetCacheStoreException.incompleteClear(
       '$left files that this store wrote in the disk cache in '
       '${directory.path}, which it left, could not be deleted',
       scope,
     );
+  }
+
+  /// Tries once more to delete the files that this store wrote in the
+  /// directory that it left and could not delete then (see
+  /// [_deleteOwnFilesLeft]), and returns how many are left ([left]) and
+  /// how many reads or writers still use ([inUse]: they go when those
+  /// end, and are not counted in [left]; a writer that has no file yet
+  /// is in neither). When none is left, no removal owes anything any more.
+  /// With [warn], one warning tells the number of those that cannot be
+  /// deleted, instead of one for each file at each try (a caller that
+  /// throws an error with that number passes false).
+  Future<({int left, int inUse})> _retryOwnFiles({bool warn = true}) async {
+    // Those of the fallback that are still being deleted.
+    await _deleting;
+    final own = _ownFiles;
+    if (own == null) return (left: 0, inUse: 0);
+    bool inUse(String path) =>
+        _pins.containsKey(path) || _writing.contains(path);
+    for (final path in own.toList()) {
+      if (!inUse(path)) await _delete(File(path), summarized: true);
+    }
+    // A read that ended meanwhile deletes its file in the background.
+    await _deleting;
+    var left = 0;
+    var used = 0;
+    for (final path in own.toList()) {
+      if (_pins.containsKey(path)) {
+        used++;
+      } else if (!_writing.contains(path)) {
+        left++;
+      } else if (await File(path).exists()) {
+        // A writer opens its file at its first bytes.
+        used++;
+      }
+    }
+    if (left == 0) {
+      _clearOwed = null;
+    } else if (warn) {
+      logMessage(
+        enabled: logLevel,
+        handler: onLog,
+        package: 'net_cache',
+        level: LogLevel.warning,
+        message:
+            '$left files that this store wrote in the disk cache in '
+            '${directory.path}, which it left, could not be deleted again',
+        time: DateTime.now(),
+      );
+    }
+    return (left: left, inUse: used);
   }
 
   /// What [close] does when a [beforeClear] could not delete everything:
@@ -4335,14 +4378,41 @@ final class DiskStore extends CacheStore {
       // next unless files could not be deleted.
       notLocked = NetCacheStoreException(
         'The disk cache in ${directory.path} could not be locked again to '
-        'clear it: its own files are deleted, and it works in memory',
+        'clear it: it works in memory, and deletes the files that it wrote '
+        'there',
       );
       await _takenByAnotherStore(notLocked, StackTrace.current);
     }
     // Fallen back to memory meanwhile, by the restore, or above.
     await _fallback?.clear();
-    // Whether every file went is not known (see _deleteOwn).
-    if (notLocked != null) throw notLocked;
+    if (notLocked == null) return;
+    // Whether every file went is known once their deletes ended, and
+    // tried once more (see _deleteOwn).
+    final (:left, :inUse) = await _retryOwnFiles(warn: false);
+    final cannot =
+        'The disk cache in ${directory.path} could not be locked again to '
+        'clear it: it works in memory, and';
+    if (left == 0) {
+      final used = inUse == 0
+          ? ''
+          : ', except $inUse that reads or writes still use, which go when '
+                'those end';
+      throw NetCacheStoreException(
+        '$cannot deleted the files that it wrote there$used',
+        notLocked,
+      );
+    }
+    final used = inUse == 0
+        ? ''
+        : '; $inUse more that reads or writes still use go when those end';
+    _clearOwed = _wider(_clearOwed, CacheClearScope.all);
+    throw NetCacheStoreException.incompleteClear(
+      '$cannot $left files that it wrote there could not be deleted (it '
+      'tries again at the next flush, sign-out or clear, and when it '
+      'closes)$used',
+      CacheClearScope.all,
+      notLocked,
+    );
   }
 
   /// Under the index lock: empties the store, unless its directory is not
@@ -4508,8 +4578,16 @@ final class DiskStore extends CacheStore {
     if (_fallback != null) {
       // Nothing to write in memory. The files that this store wrote in
       // the directory it left are deleted in the background: gone when
-      // this returns, as after a flush to the directory.
-      await _deleting;
+      // this returns, as after a flush to the directory. Those that could
+      // not be deleted are tried once more (a failure is told by the
+      // removal that owes it, by close, and in one warning of the log
+      // with their number). A store in memory since it
+      // opened wrote none there: what it owes is of earlier runs.
+      if (_directoryNotOpened) {
+        await _deleting;
+      } else {
+        await _retryOwnFiles();
+      }
       return;
     }
     // This flush takes over the one that the store had waiting, if any.
