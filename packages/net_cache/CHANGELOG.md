@@ -175,6 +175,20 @@
   attempt failed leaves the next attempt to the interval after that
   failure. Before, it made one more attempt at once, which writes the
   whole index, and the interval doubled once more.
+- `clearAuthorized` deletes the files that `getFile` returned for
+  authorized requests (temporary files, and stored files that it
+  protects), and `clear` every file that it returned. A `getFile` of an
+  authorized request in progress at one of them throws
+  `NetCacheCancelledException`, and what it wrote is deleted before the
+  call returns. A file that cannot be deleted gives `onError` an
+  `incompleteClear`, and deleting it is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`. Before, those files stayed:
+  a temporary file until `release()`, until a later `getFile` deleted it
+  after `temporaryFileLifetime` (24 hours by default), or until a
+  `DiskStore` opened again, and a stored file until `release()` or the
+  end of `protectFor`; and a `getFile` in progress downloaded the body again
+  after the call, with the headers of the user who signed out. Since
+  0.1.0.
 
 ### New
 
@@ -209,6 +223,11 @@
 
 ### Behaviour changes
 
+- `clearAuthorized` and `clear` delete files that `getFile` returned
+  (see Fixes), also one that the app still uses: copy a file that must
+  outlast the call before it. A `getFile` of an authorized
+  request in progress at the call throws `NetCacheCancelledException`
+  instead of returning a file.
 - An entry that `put` or `putStream` stores in place of one stored for
   an authorized request keeps that mark, so that `clearAuthorized`
   removes it: also when that response has `Vary` values, since the entry

@@ -279,6 +279,10 @@ The details:
   does not delete that file). This holds for the
   body of a stored response, and for the part of an earlier download that
   such a request continues.
+- The files that `getFile` returned for such requests are deleted, also
+  a stored file that it protects, and a `getFile` of such a request that
+  is still in progress fails with `NetCacheCancelledException` (see
+  [Files](#files)).
 - A stored response that an authorized request revalidates, and a
   download that an authorized request started and another one continues,
   count as authorized too.
@@ -660,15 +664,22 @@ for other requests and does not count toward the store's size. **So a
 read the body as a stream with `cache.send` instead. `release()` deletes
 the temporary file; files left over are deleted after 24 hours
 (`temporaryFileLifetime`) by a later call, and when a `DiskStore` on the
-same directory opens. `clearAuthorized` and `clear` do not delete
-temporary files: one of an authorized request stays until `release()`,
-until the 24 hours have passed, or until the store is opened next. Call
-`release()` on the files of a user before the sign-out. A `getFile` of an
-authorized request whose download is still in progress at the sign-out
-downloads the body again afterwards, with the headers it was given: wait
-for such calls, or cancel them (`abortTrigger`), before the sign-out.
-`AuthorizedStorage.memoryOnly` does not change this: `getFile` writes the
-body of such a response to a temporary file too. Without a `DiskStore`,
+same directory opens. `AuthorizedStorage.memoryOnly` does not change this:
+`getFile` writes the body of such a response to a temporary file too.
+
+`clearAuthorized` (which does nothing in a shared cache) deletes the
+files that `getFile` returned for authorized requests: a temporary file at once, and a stored file with
+its entry, also while it is protected. `clear` deletes every file that
+`getFile` returned. A `getFile` of an authorized request that is still in
+progress when one of them starts throws `NetCacheCancelledException`, and
+what it wrote is deleted before the call returns; it does not download
+the body again with the headers it was given. A file that cannot be
+deleted (one that a player holds open on Windows, for example) goes to
+`onError` as a `NetCacheStoreException` with `incompleteClear`, and
+deleting it is tried again at the next `flush`, `clearAuthorized`,
+`clear` and `close`. The files that an earlier run left without a
+`DiskStore` are not known to a sign-out: they go as other files left
+over do. Without a `DiskStore`,
 temporary files go to
 `net_cache_files` in the user's cache directory on Linux
 (`$XDG_CACHE_HOME`, or `~/.cache`), where the system's temporary directory

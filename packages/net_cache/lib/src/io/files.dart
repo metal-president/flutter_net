@@ -22,8 +22,8 @@ final class CachedFile {
     this.file,
     this.info,
     NotStoredReason this.notStoredReason,
-  ) : isTemporary = true,
-      _release = null;
+    this._release,
+  ) : isTemporary = true;
 
   /// The file. For a [DiskStore] this is the stored body itself: do not
   /// change or delete it. A [DiskStore] with a cipher gives a decrypted
@@ -36,6 +36,9 @@ final class CachedFile {
   /// next trim (run every few hours), after the protection ends
   /// (`protectFor`). It is deleted then (or when the store opens again,
   /// if it closed meanwhile). Copy the file to keep it longer.
+  /// [NetCache.clearAuthorized] deletes it when it is the body of an
+  /// authorized request, and [NetCache.clear] in any case (see
+  /// [NetCacheFiles.getFile]).
   final File file;
 
   /// The cache metadata of the response.
@@ -47,25 +50,21 @@ final class CachedFile {
   /// A temporary file is not used for other requests (each call downloads
   /// or copies again) and does not count toward the store's size. [release]
   /// deletes it; otherwise it is deleted after `temporaryFileLifetime`, or
-  /// when a `DiskStore` on the same directory opens.
+  /// when a `DiskStore` on the same directory opens, or by
+  /// [NetCache.clearAuthorized] (the file of an authorized request) or
+  /// [NetCache.clear] (see [NetCacheFiles.getFile]).
   final bool isTemporary;
 
   /// Why the file is temporary, when [isTemporary] is true.
   final NotStoredReason? notStoredReason;
 
-  final void Function()? _release;
+  final void Function() _release;
 
   /// Ends the protection from eviction that [NetCacheFiles.getFile] gave
   /// the file, for example when a video player no longer needs it. A
-  /// temporary file is deleted.
-  void release() {
-    final release = _release;
-    if (release != null) {
-      release();
-      return;
-    }
-    file.delete().then<void>((_) {}, onError: (Object _) {});
-  }
+  /// temporary file is deleted; when it cannot be (one that is still open
+  /// on Windows), the next sign-out that would delete it tries again.
+  void release() => _release();
 
   @override
   String toString() =>
@@ -124,11 +123,28 @@ extension NetCacheFiles on NetCache {
   /// later calls. So a `no-store` response is written to the device too; read
   /// it with [NetCache.send] as a stream when it must not be.
   ///
+  /// [NetCache.clearAuthorized] (which does nothing in a shared cache)
+  /// deletes the files that this returned for authorized requests (see [NetCache.isAuthorized]; also a response
+  /// that such a request stored, revalidated or continued): a temporary
+  /// file at once, and a stored file with its entry, also while it is
+  /// protected. [NetCache.clear] deletes every file that this returned. A
+  /// call for an authorized request that is still in progress when one of
+  /// them starts throws [NetCacheCancelledException], and what it wrote is
+  /// deleted before that call returns: it is not downloaded again with the
+  /// headers it was given. A file that cannot be deleted (one that is open
+  /// on Windows, for example) is told to `onError` as a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear],
+  /// and deleting it is tried again at the next [NetCache.flush],
+  /// [NetCache.clearAuthorized], [NetCache.clear] and [NetCache.close]. The
+  /// files that an earlier run left without a `DiskStore` are not known to
+  /// a sign-out: they go as other temporary files left over do (above).
+  ///
   /// [onProgress] receives the bytes received while downloading. The other
   /// arguments are those of [NetCache.send]. Throws
   /// [NetCacheHttpStatusException] for other statuses (no file is written),
   /// [NetCacheStoreException] when the file cannot be written (for example a
-  /// full disk), and the errors of [NetCache.send].
+  /// full disk), [NetCacheCancelledException] after a sign-out (above), and
+  /// the errors of [NetCache.send].
   Future<CachedFile> getFile(
     Uri url, {
     Map<String, String>? headers,
@@ -142,6 +158,10 @@ extension NetCacheFiles on NetCache {
     Duration temporaryFileLifetime = const Duration(hours: 24),
     void Function(DownloadProgress progress)? onProgress,
   }) async {
+    final files = _filesFor(this);
+    // A sign-out from here on stops the call when its response is that of
+    // an authorized request (see _Files).
+    final generation = signOutCount;
     final request = http.Request('GET', url);
     if (headers != null) request.headers.addAll(headers);
     final ext = fileExtension(preferred: extension);
@@ -164,6 +184,8 @@ extension NetCacheFiles on NetCache {
         cacheInfo: info,
       );
     }
+    var authorized = fromAuthorizedRequest(response);
+    bool signedOut() => authorized && signOutCount != generation;
     final total = response.contentLength;
     final fromNetwork =
         info.source == CacheSource.network ||
@@ -171,17 +193,26 @@ extension NetCacheFiles on NetCache {
 
     if (fromNetwork && !info.isStored) {
       // Not stored: write the body to a temporary file.
+      if (signedOut()) {
+        unawaited(response.stream.listen(null).cancel());
+        throw NetCacheCancelledException(url);
+      }
       final target = await _temporaryFile(
         this,
         info.cacheKey,
         ext ?? fileExtensionFor(response.headers['content-type'], url),
         temporaryFileLifetime,
       );
-      await _writeTo(target, response.stream, total, onProgress);
-      return CachedFile._temporary(
+      return files.write(
         target,
-        info,
-        info.notStoredReason ?? NotStoredReason.storeFailed,
+        response.stream,
+        total,
+        onProgress,
+        authorized: authorized,
+        generation: generation,
+        url: url,
+        info: info,
+        reason: info.notStoredReason ?? NotStoredReason.storeFailed,
       );
     }
 
@@ -190,6 +221,8 @@ extension NetCacheFiles on NetCache {
       // A continued download reports progress from the bytes it had.
       final resumedFrom = info.resumedFrom ?? 0;
       await for (final chunk in response.stream) {
+        // Not stored after a sign-out: the rest is not waited for.
+        if (signedOut()) throw NetCacheCancelledException(url);
         received += chunk.length;
         if (received >= resumedFrom) {
           onProgress?.call(DownloadProgress(received, total));
@@ -200,6 +233,9 @@ extension NetCacheFiles on NetCache {
       unawaited(response.stream.listen(null).cancel());
       onProgress?.call(DownloadProgress(info.size ?? 0, info.size));
     }
+    // Not stored after a sign-out, and not downloaded again with the
+    // headers of the user who signed out.
+    if (signedOut()) throw NetCacheCancelledException(url);
 
     // Not stored after all (for example larger than the store once the
     // body arrived, or failed to write), or removed or replaced meanwhile:
@@ -220,22 +256,41 @@ extension NetCacheFiles on NetCache {
         again.file,
         again.info,
         NotStoredReason.storeFailed,
+        again._release,
       );
     }
 
     final entry = await entryOf(response);
+    if (signedOut()) throw NetCacheCancelledException(url);
     if (entry == null) return downloadAgain();
+    if (entry.authorized) authorized = true;
     final store = this.store;
     if (store is DiskStore) {
       protect(entry.id, now().add(protectFor));
       final file = await store.fileFor(entry, extension: ext);
+      if (signedOut()) {
+        unprotect(entry.id);
+        throw NetCacheCancelledException(url);
+      }
       if (file != null) {
         // Kept until it is released or its protection ends, also if the
-        // entry is stored again.
+        // entry is stored again; a sign-out ends it (see _Files).
         final release = releaseBy(now().add(protectFor), store.holdFile(file));
-        return CachedFile._(file, infoFor(entry), () {
+        void releaseFile() {
           unprotect(entry.id);
           release();
+        }
+
+        final noted = _Returned(
+          file.path,
+          authorized: authorized,
+          generation: generation,
+          hold: releaseFile,
+        );
+        files.returned.add(noted);
+        return CachedFile._(file, infoFor(entry), () {
+          files.returned.remove(noted);
+          releaseFile();
         });
       }
       unprotect(entry.id);
@@ -261,11 +316,14 @@ extension NetCacheFiles on NetCache {
       );
     }
     final (body, stored) = opened;
-    if (!identical(stored, entry)) {
+    if (!identical(stored, entry) || signedOut()) {
+      unawaited(body.listen(null).cancel());
+      // After a sign-out: not made again with the headers of the user who
+      // signed out.
+      if (signedOut()) throw NetCacheCancelledException(url);
       // Replaced meanwhile: the request is made again as it was, so that
       // the version stored now is used if it may be, and its progress
       // reported.
-      unawaited(body.listen(null).cancel());
       return getFile(
         url,
         headers: headers,
@@ -286,8 +344,17 @@ extension NetCacheFiles on NetCache {
       ext ?? stored.fileExtension,
       temporaryFileLifetime,
     );
-    await _writeTo(target, body, null, null);
-    return CachedFile._temporary(target, infoFor(stored), reason);
+    return files.write(
+      target,
+      body,
+      null,
+      null,
+      authorized: authorized || stored.authorized,
+      generation: generation,
+      url: url,
+      info: infoFor(stored),
+      reason: reason,
+    );
   }
 
   /// Like [getFile], reporting progress as a stream. The last event has
@@ -510,29 +577,62 @@ Future<void> _sweep(Directory dir, Duration lifetime) async {
   }
 }
 
+/// Writes [body] to [target], through a `.part` file renamed into place
+/// at the end. [write], when given, can stop it: the body is no longer
+/// read, the `.part` file is deleted, and this throws
+/// [NetCacheCancelledException].
 Future<void> _writeTo(
   File target,
   Stream<List<int>> body,
   int? total,
-  void Function(DownloadProgress progress)? onProgress,
-) async {
+  void Function(DownloadProgress progress)? onProgress, [
+  _Write? write,
+]) async {
   final tmp = File('${target.path}.part');
   final sink = openFileSink(tmp);
   var received = 0;
+  final done = Completer<void>();
+  StreamSubscription<List<int>>? subscription;
+  void fail(Object error, StackTrace stack) {
+    if (done.isCompleted) return;
+    done.completeError(error, stack);
+    unawaited(subscription?.cancel().catchError((Object _) {}));
+  }
+
+  write?._cut = () =>
+      fail(NetCacheCancelledException(write.url), StackTrace.current);
   try {
-    await for (final chunk in body) {
-      sink.add(chunk);
-      received += chunk.length;
-      onProgress?.call(DownloadProgress(received, total));
-    }
+    subscription = body.listen(
+      (chunk) {
+        try {
+          sink.add(chunk);
+          received += chunk.length;
+          onProgress?.call(DownloadProgress(received, total));
+        } on Object catch (error, stack) {
+          fail(error, stack);
+        }
+      },
+      onError: fail,
+      onDone: () {
+        if (!done.isCompleted) done.complete();
+      },
+      cancelOnError: true,
+    );
+    await done.future;
     await closeFileSink(sink);
+    if (write != null && write.stopped) {
+      throw NetCacheCancelledException(write.url);
+    }
     await tmp.rename(target.path);
   } on Object catch (error, stack) {
     await sink.close().catchError((Object _) {});
     try {
       await tmp.delete();
-    } on FileSystemException {
+    } on PathNotFoundException {
       // Already gone.
+    } on FileSystemException {
+      // Tried again by a sign-out that stopped the write.
+      write?.left.add(tmp.path);
     }
     if (error is FileSystemException) {
       // For example a full disk.
@@ -545,5 +645,183 @@ Future<void> _writeTo(
       );
     }
     rethrow;
+  } finally {
+    write?._cut = null;
+  }
+}
+
+/// The files that [NetCacheFiles.getFile] of a cache returned and is
+/// writing, which a sign-out of the cache deletes: `clearAuthorized` those
+/// of authorized requests, `clear` all of them (see `NetCache.addClearStep`).
+final class _Files {
+  _Files(this.cache) {
+    cache.addClearStep(_clear);
+  }
+
+  final NetCache cache;
+
+  /// The files returned, until they are released (a temporary file:
+  /// until it is deleted).
+  final returned = <_Returned>{};
+
+  /// The writes into temporary files in progress.
+  final _writing = <_Write>{};
+
+  /// The paths of the temporary files that a sign-out could not delete.
+  final _left = <String>{};
+
+  /// Writes [body] to [target] (see [_writeTo]), and returns it as a
+  /// temporary file with [info] and [reason]. A sign-out meanwhile stops
+  /// the write of an authorized request: this throws
+  /// [NetCacheCancelledException] then, and no file is left.
+  Future<CachedFile> write(
+    File target,
+    Stream<List<int>> body,
+    int? total,
+    void Function(DownloadProgress progress)? onProgress, {
+    required bool authorized,
+    required int generation,
+    required Uri url,
+    required CacheInfo info,
+    required NotStoredReason reason,
+  }) async {
+    // A sign-out since the call started (while the temporary file was
+    // made ready, for example): nothing is written.
+    if (authorized && cache.signOutCount != generation) {
+      unawaited(body.listen(null).cancel());
+      throw NetCacheCancelledException(url);
+    }
+    final write = _Write(target, url, authorized, generation);
+    _writing.add(write);
+    try {
+      await _writeTo(target, body, total, onProgress, write);
+    } finally {
+      _writing.remove(write);
+      write._ended.complete();
+    }
+    if (write.stopped) throw NetCacheCancelledException(url);
+    final noted = _Returned(
+      target.path,
+      authorized: authorized,
+      generation: generation,
+    );
+    returned.add(noted);
+    return CachedFile._temporary(target, info, reason, () {
+      // Noted until it is deleted: a file that cannot be deleted now (one
+      // that is still open on Windows) goes at a sign-out of its scope.
+      target.delete().then<void>(
+        (_) => returned.remove(noted),
+        onError: (Object error) {
+          if (error is PathNotFoundException) returned.remove(noted);
+        },
+      );
+    });
+  }
+
+  /// The step of the sign-outs (see `NetCache.addClearStep`): stops and
+  /// deletes what [scope] takes, then tries to delete what is left.
+  Future<int> _clear(CacheClearScope? scope) async {
+    if (scope != null) {
+      // What started after the sign-out started is the next user's. What
+      // it takes is noted in its turn: a file returned meanwhile is not
+      // deleted under its caller.
+      final current = cache.signOutCount;
+      final all = scope == CacheClearScope.all;
+      final taken = [
+        for (final file in returned)
+          if (file.generation != current && (all || file.authorized)) file,
+      ];
+      await Future.wait([
+        for (final write in _writing.toList())
+          if (write.authorized && write.generation != current)
+            write.stop(_left),
+      ]);
+      for (final file in taken) {
+        if (!returned.remove(file)) continue;
+        final hold = file.hold;
+        if (hold != null) {
+          // A stored file: deleted with its entry, which the sign-out
+          // removes.
+          hold();
+        } else {
+          _left.add(file.path);
+        }
+      }
+    }
+    for (final path in _left.toList()) {
+      try {
+        await File(path).delete();
+        _left.remove(path);
+      } on PathNotFoundException {
+        _left.remove(path);
+      } on FileSystemException {
+        // In use (on Windows, by a player for example): tried again.
+      }
+    }
+    return _left.length;
+  }
+}
+
+final _filesOf = Expando<_Files>();
+
+_Files _filesFor(NetCache cache) => _filesOf[cache] ??= _Files(cache);
+
+/// A file that [NetCacheFiles.getFile] returned: a temporary file, or a
+/// stored one that it keeps from deletion until [hold] is called.
+final class _Returned {
+  _Returned(
+    this.path, {
+    required this.authorized,
+    required this.generation,
+    this.hold,
+  });
+
+  final String path;
+
+  /// Whether it is the body of an authorized request.
+  final bool authorized;
+
+  /// `NetCache.signOutCount` when the call started.
+  final int generation;
+
+  /// Ends the protection of a stored file.
+  final void Function()? hold;
+}
+
+/// A write of [_Files.write] in progress.
+final class _Write {
+  _Write(this.target, this.url, this.authorized, this.generation);
+
+  final File target;
+  final Uri url;
+  final bool authorized;
+  final int generation;
+
+  /// Set once a sign-out stopped the write.
+  bool stopped = false;
+
+  /// Paths that the write could not delete as it stopped.
+  final left = <String>{};
+
+  /// Stops the reading of the body, while [_writeTo] reads it.
+  void Function()? _cut;
+
+  final _ended = Completer<void>();
+
+  /// Stops the write and waits for its end; then deletes what it wrote,
+  /// adding to [left] what cannot be deleted.
+  Future<void> stop(Set<String> left) async {
+    stopped = true;
+    _cut?.call();
+    await _ended.future;
+    left.addAll(this.left);
+    // Renamed into place before it saw the stop.
+    try {
+      await target.delete();
+    } on PathNotFoundException {
+      // Not written.
+    } on FileSystemException {
+      left.add(target.path);
+    }
   }
 }

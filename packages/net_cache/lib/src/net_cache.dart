@@ -1214,7 +1214,7 @@ class NetCache {
           ),
         );
         return served;
-      case _Body(:final response, :final info):
+      case _Body(:final response, :final info, :final authorized):
         final status = response.statusCode;
         final stored = fallback();
         if (stored != null && const {500, 502, 503, 504}.contains(status)) {
@@ -1238,6 +1238,7 @@ class NetCache {
             length,
           );
           if (part.statusCode == 206) _entryOfResponse[part] = shared.stored;
+          _authorizedResponse[part] = authorized;
           return part;
         }
         final result = CachedStreamedResponse(
@@ -1255,6 +1256,7 @@ class NetCache {
           reasonPhrase: response.reasonPhrase,
         );
         _entryOfResponse[result] = shared.stored;
+        _authorizedResponse[result] = authorized;
         return result;
     }
   }
@@ -2312,7 +2314,7 @@ class NetCache {
       }
       if (!completer.isCompleted) completer.complete();
     };
-    shared.complete(_Body(response, info));
+    shared.complete(_Body(response, info, authorized));
     shared.bodyStarted = true;
     // Every participant left before this point (the cache closed, or the
     // one reader went, in the moment the response arrived): nothing
@@ -2795,6 +2797,7 @@ class NetCache {
       reasonPhrase: entry.reasonPhrase,
     );
     _entryOfResponse[response] = Future.value(entry);
+    _authorizedResponse[response] = entry.authorized;
     return response;
   }
 
@@ -2878,7 +2881,7 @@ class NetCache {
     final response = network.response;
     final notModified = response.statusCode == 304;
     _stats = _stats.add(misses: notModified ? 0 : 1);
-    return CachedStreamedResponse(
+    final result = CachedStreamedResponse(
       _counted(network.body),
       response.statusCode,
       cacheInfo: CacheInfo(
@@ -2899,6 +2902,8 @@ class NetCache {
       persistentConnection: response.persistentConnection,
       reasonPhrase: response.reasonPhrase,
     );
+    _authorizedResponse[result] = isAuthorized(_headerMap(sent));
+    return result;
   }
 
   /// Sends a request other than GET. Successful unsafe requests invalidate
@@ -3113,6 +3118,76 @@ class NetCache {
 
   /// Whether a response for [target] is stored (fresh or not); see [peek].
   Future<bool> contains(Object target) async => await peek(target) != null;
+
+  /// Whether [response] (from [send]) is that of an authorized request:
+  /// one sent with credentials (see [isAuthorized]), one that revalidated
+  /// or continued what such a request stored, or one served from a stored
+  /// response of such a request.
+  @internal
+  bool fromAuthorizedRequest(CachedStreamedResponse response) =>
+      _authorizedResponse[response] ?? false;
+
+  /// Adds [step] to what [clearAuthorized] and [clear] do, as they start
+  /// their removal (also for a sign-out that another store of the same
+  /// storage started, see `CacheStore.clearedElsewhere`): it gets their
+  /// scope, and returns how many of the
+  /// things of that scope it could not delete, which it tries again at
+  /// the next call. At [flush] and [close], it gets null: it tries again
+  /// what it could not delete, and returns how many are still there. The
+  /// cache tells these numbers to [onError] (see `NetCacheFiles.getFile`,
+  /// whose files these are).
+  @internal
+  void addClearStep(Future<int> Function(CacheClearScope? scope) step) =>
+      _clearSteps.add(step);
+
+  final _clearSteps = <Future<int> Function(CacheClearScope? scope)>[];
+
+  /// Runs [_clearSteps] with [scope] (null: at [flush], or at [close]
+  /// when [closing]), and tells [onError] how many things they could not
+  /// delete.
+  Future<void> _runClearSteps(
+    CacheClearScope? scope, {
+    bool closing = false,
+  }) async {
+    if (_clearSteps.isEmpty) return;
+    var left = 0;
+    for (final step in _clearSteps.toList()) {
+      try {
+        left += await step(scope);
+      } on Object catch (error, stack) {
+        _reportError(
+          NetCacheStoreException.incompleteClear(
+            'Deleting the files that getFile returned or was writing failed: '
+            'some may be left',
+            scope ?? CacheClearScope.authorized,
+            error,
+          ),
+          stack,
+        );
+      }
+    }
+    if (left == 0) return;
+    final what = left == 1 ? '1 file' : '$left files';
+    final when = switch (scope) {
+      CacheClearScope.authorized => 'at a sign-out',
+      CacheClearScope.all => 'at a clear',
+      null => 'after a sign-out or a clear',
+    };
+    final then = closing
+        ? 'before the cache closed: a DiskStore deletes them when it opens '
+              'next; otherwise they go as other temporary files left over '
+              'do (see getFile)'
+        : 'deleting them is tried again at the next flush, clearAuthorized, '
+              'clear and close';
+    _reportError(
+      NetCacheStoreException.incompleteClear(
+        '$what that getFile returned or was writing could not be deleted '
+        '$when; $then',
+        scope ?? CacheClearScope.authorized,
+      ),
+      StackTrace.current,
+    );
+  }
 
   /// The stored entry that [response] (from [send]) was served from or
   /// stored as, while it is still stored unchanged; null otherwise. For a
@@ -3454,8 +3529,11 @@ class NetCache {
   /// whose body is never read and that the app still holds: until the
   /// store is opened next; closing the cache does not delete that file):
   /// the body of a stored response, and the part of an
-  /// earlier download that such a request continues. A response that
-  /// starts to arrive after the call is not written at all: its
+  /// earlier download that such a request continues. The files that
+  /// `NetCacheFiles.getFile` returned for such requests are deleted, also
+  /// a stored file that it protects, and a `getFile` of such a request in
+  /// progress throws [NetCacheCancelledException] (see `getFile`). A
+  /// response that starts to arrive after the call is not written at all: its
   /// [CacheInfo.isStored] is false, with [NotStoredReason.authorized].
   /// If a store does not end the write of a body within [responseTimeout]
   /// + [idleTimeout], this goes on without it: the temporary file is then
@@ -3629,37 +3707,42 @@ class NetCache {
     // stored, under the lock.
     final left = _Leftovers();
     var count = 0;
-    final removed = await _afterStoppingWrites(() async {
-      final before = elsewhere
-          ? null
-          : await _beforeClear(CacheClearScope.authorized);
-      final counted = <String>{};
-      final tried = await _removeAuthorized(left, counted: counted);
-      final removed = tried.values.toList();
-      // The entries removed (not those that another removal removed at
-      // the same time), and the responses not stored yet of the keys that
-      // have none of them (one per key, as in the keys returned).
-      final removedKeys = <String>{};
-      for (final MapEntry(key: id, value: key) in tried.entries) {
-        if (left.ids.containsKey(id)) continue;
-        removedKeys.add(key);
-        if (counted.contains(id)) count++;
-      }
-      count += notStored.where((key) => !removedKeys.contains(key)).length;
-      // What is left replaces what earlier removals left: this one tried
-      // those again, and all that the store still lists.
-      _keepLeftovers(left);
-      // One error for the call, with the failure before the removal.
-      _tellLeftovers(left, closing: false, before: before);
-      // And the responses of authorized requests that were read and
-      // were not stored yet: they are not stored (see _signedOutSince),
-      // and their callers have them all the same.
-      return [
-        ...removed,
-        for (final key in notStored)
-          if (!removed.contains(key)) key,
-      ];
-    });
+    final removed = await _afterStoppingWrites(
+      // The files that getFile returned for authorized requests, and those
+      // it is writing for them, are deleted (see addClearStep).
+      first: CacheClearScope.authorized,
+      () async {
+        final before = elsewhere
+            ? null
+            : await _beforeClear(CacheClearScope.authorized);
+        final counted = <String>{};
+        final tried = await _removeAuthorized(left, counted: counted);
+        final removed = tried.values.toList();
+        // The entries removed (not those that another removal removed at
+        // the same time), and the responses not stored yet of the keys that
+        // have none of them (one per key, as in the keys returned).
+        final removedKeys = <String>{};
+        for (final MapEntry(key: id, value: key) in tried.entries) {
+          if (left.ids.containsKey(id)) continue;
+          removedKeys.add(key);
+          if (counted.contains(id)) count++;
+        }
+        count += notStored.where((key) => !removedKeys.contains(key)).length;
+        // What is left replaces what earlier removals left: this one tried
+        // those again, and all that the store still lists.
+        _keepLeftovers(left);
+        // One error for the call, with the failure before the removal.
+        _tellLeftovers(left, closing: false, before: before);
+        // And the responses of authorized requests that were read and
+        // were not stored yet: they are not stored (see _signedOutSince),
+        // and their callers have them all the same.
+        return [
+          ...removed,
+          for (final key in notStored)
+            if (!removed.contains(key)) key,
+        ];
+      },
+    );
     return (removed, count);
   }
 
@@ -3947,9 +4030,10 @@ class NetCache {
   /// body all the same.
   ///
   /// Called right after [_authorizedGeneration] changed, with nothing
-  /// awaited between: every write is stopped before another chunk
-  /// arrives, and a chunk that came later would not be written either
-  /// (see [_signedOutSince]). The wait is not longer than
+  /// awaited between (the clear steps of `_afterStoppingWrites` start in
+  /// the same turn and are waited for with this): every write is stopped
+  /// before another chunk arrives, and a chunk that came later would not
+  /// be written either (see [_signedOutSince]). The wait is not longer than
   /// [_afterCommits] waits, so that a writer that never ends does not
   /// hold the sign-out: its temporary file then goes when the writer
   /// ends, or when the store is opened next.
@@ -4066,7 +4150,8 @@ class NetCache {
     return _removals.isEmpty;
   }
 
-  /// What [clearAuthorizedKeys] and [clear] do to the store: stops the
+  /// What [clearAuthorizedKeys] and [clear] do to the store: runs the
+  /// clear steps of the scope [first] (see [addClearStep]), stops the
   /// writes of authorized downloads (see [_stopAuthorizedWrites]), then
   /// runs [removal] under the write lock.
   ///
@@ -4077,12 +4162,21 @@ class NetCache {
   /// removal is not in that queue within the limit of the close: see
   /// [close]). The close waits for what the stopped writers were
   /// discarding, in place of the sign-out.
-  Future<T> _afterStoppingWrites<T>(Future<T> Function() removal) async {
+  Future<T> _afterStoppingWrites<T>(
+    Future<T> Function() removal, {
+    CacheClearScope? first,
+  }) async {
     final queued = Completer<void>();
     _signOutsStarting.add(queued.future);
     final Future<T> removing;
     try {
-      await _stopAuthorizedWrites();
+      // The clear steps of [first] (see addClearStep), started in the turn
+      // in which the writes are stopped, and waited for with them: a close
+      // that comes meanwhile waits for them.
+      final steps = first != null && _clearSteps.isNotEmpty
+          ? _runClearSteps(first)
+          : null;
+      await Future.wait([_stopAuthorizedWrites(), ?steps]);
       removing = _writeLock.run(removal);
     } finally {
       _signOutsStarting.remove(queued.future);
@@ -4317,7 +4411,10 @@ class NetCache {
   /// continue it. A [put] in progress stores its entry after the clear,
   /// unless the entry has the mark of an authorized request (see [put]),
   /// and so does a request that is not authorized and whose body is
-  /// still arriving: its response is stored when it ends.
+  /// still arriving: its response is stored when it ends. Every file
+  /// that `NetCacheFiles.getFile` returned is deleted, and a `getFile` of
+  /// an authorized request in progress throws [NetCacheCancelledException]
+  /// (see `getFile`).
   /// When this signs a user out, the order of [clearAuthorized] holds:
   /// the credentials cleared or replaced before the call, the requests of
   /// the next user started when it has returned (a request made during
@@ -4399,11 +4496,13 @@ class NetCache {
     _cacheGeneration++;
     _negative.clear();
     _protected.clear();
+    // Every file that getFile returned, and those it is writing for
+    // authorized requests (see addClearStep).
     if (elsewhere) {
-      await _afterStoppingWrites(_removeAllListed);
+      await _afterStoppingWrites(_removeAllListed, first: CacheClearScope.all);
       return;
     }
-    await _afterStoppingWrites(() async {
+    await _afterStoppingWrites(first: CacheClearScope.all, () async {
       if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
         _reportError(e, s);
       }
@@ -5133,6 +5232,7 @@ class NetCache {
     if (_hasLeftovers) {
       await _writeLock.run(() => _removeLeftoversAgain(closing: false));
     }
+    if (_clearSteps.isNotEmpty) await _runClearSteps(null);
     await _guardStore(_store.flush, null, 'write the cache');
     await _clearsMayBeDone();
   }
@@ -5325,6 +5425,10 @@ class NetCache {
         '(remove, removeWhere): what they did not remove may still be '
         'stored',
       );
+    }
+    // The files of getFile that a sign-out could not delete, once more.
+    if (!expired && _clearSteps.isNotEmpty) {
+      await _within(limit, _runClearSteps(null, closing: true));
     }
     await _writeLock.run(() async {
       // What sign-outs could not remove, once more before the store
@@ -5965,15 +6069,23 @@ final class _NotModified extends _Outcome {
 }
 
 final class _Body extends _Outcome {
-  _Body(this.response, this.info);
+  _Body(this.response, this.info, this.authorized);
 
   final http.StreamedResponse response;
   final CacheInfo info;
+
+  /// Whether the body is that of an authorized request (see
+  /// [NetCache.fromAuthorizedRequest]).
+  final bool authorized;
 }
 
 /// The entry that a response of [NetCache.send] was served from, or (for
 /// a response from the network) is stored as.
 final _entryOfResponse = Expando<Future<CacheEntry?>>();
+
+/// Whether a response of [NetCache.send] is that of an authorized request
+/// (see [NetCache.fromAuthorizedRequest]).
+final _authorizedResponse = Expando<bool>();
 
 /// A release that [NetCache.releaseBy] calls when its time passed.
 final class _Release {
