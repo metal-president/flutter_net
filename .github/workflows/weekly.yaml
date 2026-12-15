@@ -32,9 +32,9 @@ jobs:
       - run: dart analyze --fatal-infos
       - name: Check README code examples
         run: dart run tool/check_readme_snippets.dart
-      - name: Test every package and example that has tests
+      - name: Test every package, example and benchmark that has tests
         run: |
-          for dir in packages/*/ packages/*/example/; do
+          for dir in packages/*/ packages/*/example/ packages/*/benchmark/; do
             if [ -d "$dir/test" ]; then
               if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
                 (cd "$dir" && flutter test)
@@ -114,7 +114,7 @@ jobs:
       - run: flutter pub get
       - name: Test with every CPU busy
         run: |
-          for i in $(seq "$(nproc)"); do yes > /dev/null & done
+          for _ in $(seq "$(nproc)"); do yes > /dev/null & done
           trap 'kill $(jobs -p)' EXIT
           echo "$(nproc) busy processes"
           status=0
