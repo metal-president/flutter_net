@@ -73,6 +73,14 @@
   `clearAuthorized` told nothing, and a `clear` gave the `onError` of
   the store an error without `incompleteClear`; the next start of the
   app could continue that download, for the next user too.
+- A `DiskStore` deletes again, at `clearAuthorized` and `clear` of the
+  cache, the files of the parts of interrupted downloads that it removed
+  before (with `remove`, a `clear`, a response that took the place of a
+  part, or to make room) and could not delete then, of any request; while
+  some are left, the cache's `onError` gets an `incompleteClear`, and the
+  store tries again at the next of these calls and when it closes.
+  Before, such a sign-out told nothing, and the next start of the app
+  could continue that download, for the next user too.
 - While a `DiskStore` cannot write its index anew (after a full disk,
   for example), a flush that the store started by itself before an
   attempt failed leaves the next attempt to the interval after that

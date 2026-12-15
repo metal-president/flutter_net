@@ -181,6 +181,16 @@ What the call does:
   more such error, which says so: the store may return them when it is
   opened next, so call `clearAuthorized` then, before anything reads the
   cache.
+- A `DiskStore` also deletes again, at each `clearAuthorized` and
+  `clear`, the files of the parts of interrupted downloads that it
+  removed before (with `remove`, a `clear`, a response that took the
+  place of a part, or to make room) and could not delete then, of any
+  request. While some are left, the call does not throw either:
+  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
+  set, and the store tries again at the next of these calls and when it
+  closes (the `onError` of the store gets the error then). A part whose
+  metadata file is left can be continued by a later start of the app,
+  for the next user too.
 - It returns once the store wrote the removal (a `DiskStore` its index,
   with the files deleted), so that an app that ends or is killed right
   afterwards does not find those responses when it starts again. This

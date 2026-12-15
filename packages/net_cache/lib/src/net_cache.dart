@@ -3307,7 +3307,10 @@ class NetCache {
   /// First, it lets the store remove what it keeps that the removal of
   /// entries does not reach (`CacheStore.beforeClear`): a `DiskStore` that
   /// could not open its directory, or an `IndexedDbStore` that could not
-  /// open its database, deletes there what earlier runs stored. When that
+  /// open its database, deletes there what earlier runs stored; a
+  /// `DiskStore` that uses its directory deletes again the files of the
+  /// parts of interrupted downloads that it removed before and could not
+  /// delete then (of any request). When that
   /// fails, [onError] gets a [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear], and the call goes on and
   /// returns (see "A sign-out while the store works in memory" in the

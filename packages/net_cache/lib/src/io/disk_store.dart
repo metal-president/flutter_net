@@ -3600,13 +3600,19 @@ final class DiskStore extends CacheStore {
   /// delete those that it could not delete then, and no other file. It
   /// tries once more when it closes as well.
   ///
-  /// When the directory cannot be taken, or the index file, the metadata
-  /// file of a partial body or an own file cannot be deleted, this throws
-  /// a [NetCacheStoreException] with
+  /// A store that uses its directory tries once more to delete the files
+  /// of the partial bodies that it removed before (by a removal of the
+  /// cache, a [clear], a response that took the place of one, or to make
+  /// room) and could not delete then, whatever [scope] and the requests
+  /// of those partial bodies: while the metadata file of one is left, a
+  /// later run can continue that download, also for another user.
+  ///
+  /// When the directory cannot be taken, or the index file, a file of a
+  /// partial body or an own file cannot be deleted, this throws a
+  /// [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [scope]: those
-  /// responses can be found again by a later run. The store tries again at
-  /// the next call of this method and when it closes. A store that uses
-  /// its directory does nothing here.
+  /// responses (or those downloads) can be found again by a later run. The
+  /// store tries again at the next call of this method and when it closes.
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     _checkOpen();
@@ -3619,7 +3625,41 @@ final class DiskStore extends CacheStore {
       await _deleteEarlierRuns(scope);
     } else if (_fallback != null) {
       await _deleteOwnFilesLeft(scope);
+    } else {
+      await _deletePartsLeft(scope);
     }
+  }
+
+  /// Deletes again the files of partial bodies that could not be deleted
+  /// when they were removed (see [beforeClear]): those of [_pendingDeletes]
+  /// in the folder of partial bodies, once the deletes that wait in the
+  /// background have run. Throws the error of the removal of [scope] while
+  /// some are left; without a [scope] (at a close with no failed removal
+  /// owed), they are only tried again.
+  Future<void> _deletePartsLeft(CacheClearScope? scope) async {
+    final partial = '${_path('partial')}${Platform.pathSeparator}';
+    bool isPart(String path) => path.startsWith(partial);
+    // A delete that is queued or runs can fail, and add its file below.
+    if (_deleteQueue.any(isPart) || _deletingNow.keys.any(isPart)) {
+      await _deleting;
+    }
+    for (final path in _pendingDeletes.where(isPart).toList()) {
+      await _delete(File(path));
+    }
+    final left = _pendingDeletes.where(isPart).length;
+    if (left == 0) {
+      _clearOwed = null;
+      return;
+    }
+    if (scope == null) return;
+    _clearOwed = _wider(_clearOwed, scope);
+    throw NetCacheStoreException.incompleteClear(
+      '$left files of partial bodies of interrupted downloads in the disk '
+      'cache in ${directory.path} could not be deleted: while the metadata '
+      'file of one is left, a later start of the app may continue that '
+      'download',
+      scope,
+    );
   }
 
   /// Deletes what earlier runs stored in the directory, which this store
@@ -3842,6 +3882,8 @@ final class DiskStore extends CacheStore {
         if (scope != null) await _deleteEarlierRuns(scope);
       } else if (_fallback != null) {
         await _deleteOwnFilesLeft(scope);
+      } else if (scope != null) {
+        await _deletePartsLeft(scope);
       }
     } on Object catch (error, stack) {
       logMessage(

@@ -2,7 +2,7 @@
 // files cannot be deleted: a sign-out tells it as long as the files are
 // left, or an app that is killed then does not continue it for the next
 // user. Also when the part was removed before the sign-out (by a
-// `remove`, or by a clear), which is not done yet.
+// `remove`, a clear, a response that took its place, or to make room).
 @TestOn('vm')
 library;
 
@@ -28,14 +28,16 @@ void main() {
   late List<http.BaseRequest> requests;
   var refused = false;
   var renameRefused = false;
+  var ignoresRange = false;
+  var bodyRefused = false;
   var copies = 0;
 
-  NetCache open(Directory directory) {
+  NetCache open(Directory directory, {int maxBytes = 16 << 20}) {
     var breaks = true;
     final cache = NetCache(
       store: DiskStore(
         directory,
-        maxBytes: 16 << 20,
+        maxBytes: maxBytes,
         flushDelay: const Duration(hours: 1),
         logLevel: LogLevel.none,
         onError: (error, _) => errors.add(error),
@@ -58,7 +60,7 @@ void main() {
           'accept-ranges': 'bytes',
         };
         var status = 200;
-        if (request.headers['range'] case final range?) {
+        if (request.headers['range'] case final range? when !ignoresRange) {
           final from = int.parse(range.substring(6, range.length - 1));
           headers['content-range'] = 'bytes $from-${_length - 1}/$_length';
           body = body.sublist(from);
@@ -117,12 +119,20 @@ void main() {
     requests = [];
     refused = false;
     renameRefused = false;
+    ignoresRange = false;
+    bodyRefused = false;
     DiskStore.debugRetryOnNoPlatform = true;
     DiskStore.debugBeforeFileOperation = (operation, path) async {
       final partial =
           '${directory.path}${Platform.pathSeparator}partial'
           '${Platform.pathSeparator}';
       if (refused && operation == 'delete' && path.startsWith(partial)) {
+        throw FileSystemException('Refused by the test', path);
+      }
+      if (bodyRefused &&
+          operation == 'delete' &&
+          path.startsWith(partial) &&
+          path.endsWith('.body')) {
         throw FileSystemException('Refused by the test', path);
       }
       if (renameRefused &&
@@ -152,6 +162,7 @@ void main() {
 
   Future<List<String>> nextStartContinues() async {
     refused = false;
+    ignoresRange = false;
     final next = open(killedNow());
     final sent = requests.length;
     final response = await next.get(_part, headers: {'authorization': _b});
@@ -161,9 +172,6 @@ void main() {
         if (r.headers.containsKey('range')) 'asked on from',
     ];
   }
-
-  const fromBefore =
-      'Fails until a sign-out tells the parts that an earlier removal left';
 
   test('a remove whose files of the part cannot be deleted, then a '
       'clearAuthorized: told, or the next start does not continue', () async {
@@ -180,7 +188,7 @@ void main() {
       isTrue,
       reason: 'sign-out told nothing, next start: $found',
     );
-  }, skip: fromBefore);
+  });
 
   test('a clear whose files of the part cannot be deleted, then the '
       'clearAuthorized that the README advises: told, or the next start '
@@ -198,7 +206,85 @@ void main() {
       isTrue,
       reason: 'second sign-out told nothing, next start: $found',
     );
-  }, skip: fromBefore);
+  });
+
+  test('a response of 200 that takes the place of a part whose files '
+      'cannot be deleted, then a clearAuthorized: told, or the next start '
+      'does not continue', () async {
+    refused = true;
+    // The server sends the whole body again, without the range asked for.
+    ignoresRange = true;
+    final whole = await cache.get(_part, headers: {'authorization': _a});
+    expect(whole.statusCode, 200);
+    expect(whole.body, 'A' * _length);
+    await cache.flush();
+    final afterReplace = [...errors];
+    errors.clear();
+    await cache.clearAuthorized();
+    final toldAtSignOut = told();
+    final found = await nextStartContinues();
+    printOnFailure('errors after the response: $afterReplace');
+    expect(
+      toldAtSignOut || found.isEmpty,
+      isTrue,
+      reason: 'sign-out told nothing, next start: $found',
+    );
+  });
+
+  test('a part whose files cannot be deleted, dropped to make room, then a '
+      'clearAuthorized: told, or the next start does not continue', () async {
+    await cache.close();
+    // Room for one response of the size of the part, not for both.
+    cache = open(directory, maxBytes: _length + _length ~/ 4);
+    refused = true;
+    await cache.get(Uri.parse('https://example.com/public'));
+    await cache.flush();
+    final afterTrim = [...errors];
+    printOnFailure('errors after the response: $afterTrim');
+    // The part is no longer listed: it was dropped.
+    expect(await cache.store.partialBodies(), isEmpty);
+    errors.clear();
+    await cache.clearAuthorized();
+    final toldAtSignOut = told();
+    final found = await nextStartContinues();
+    expect(
+      toldAtSignOut || found.isEmpty,
+      isTrue,
+      reason: 'sign-out told nothing, next start: $found',
+    );
+  });
+
+  test('a remove that deletes the metadata file of the part and not its '
+      'body, then a clearAuthorized: told, while the body is left', () async {
+    bodyRefused = true;
+    await cache.remove(_part);
+    final left = Directory('${directory.path}/partial').listSync();
+    expect(left.map((f) => f.path), everyElement(endsWith('.body')));
+    expect(left, hasLength(1));
+    errors.clear();
+    await cache.clearAuthorized();
+    expect(told(), isTrue);
+    // Nothing to continue: no metadata file.
+    bodyRefused = false;
+    expect(await nextStartContinues(), isEmpty);
+  });
+
+  test('a part whose files could not be deleted at its remove, and can be '
+      'at the clearAuthorized after it: deleted, and nothing told', () async {
+    refused = true;
+    await cache.remove(_part);
+    expect(
+      Directory('${directory.path}/partial').listSync(),
+      isNotEmpty,
+      reason: 'the remove deleted the files of the part',
+    );
+    refused = false;
+    errors.clear();
+    await cache.clearAuthorized();
+    expect(errors, isEmpty);
+    expect(Directory('${directory.path}/partial').listSync(), isEmpty);
+    expect(await nextStartContinues(), isEmpty);
+  });
 
   test('a clearAuthorized that cannot delete the part tells; a flush '
       'once deletes work again returns with nothing more', () async {
