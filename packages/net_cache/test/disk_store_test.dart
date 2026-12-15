@@ -4437,10 +4437,8 @@ void main() {
           'index could be written, the store flushes at once again',
           () async {
             _withoutRetries();
-            // Intervals from 200 ms up to 1.6 s: on a Windows runner, the
-            // first attempt after the write that fails at the end came
-            // 0.4 s after it, which the bound there (half the longest
-            // interval) has to allow.
+            // Intervals from 200 ms up to 1.6 s: the checks at the end
+            // tell an interval of 1.6 s left from before from none.
             shortestRetry(const Duration(milliseconds: 200));
             final limit = DiskStore.debugIndexRetryLimit;
             DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 1600);
@@ -4452,6 +4450,8 @@ void main() {
             final clock = Stopwatch()..start();
             var attempts = <int>[];
             var appendFails = true;
+            var failedAt = 0;
+            var succeededAt = 0;
             var writable = false;
             var changedDuringSuccess = false;
             Future<void>? during;
@@ -4460,6 +4460,7 @@ void main() {
             _fileOperationHook = (operation, path) async {
               if (operation == 'append' && appendFails) {
                 appendFails = false;
+                failedAt = clock.elapsedMilliseconds;
                 throw FileSystemException('No space left on device', path);
               }
               if (operation != 'rename' || !isIndex(path)) return;
@@ -4471,6 +4472,7 @@ void main() {
                 // The attempt that works: the store changes during it, and
                 // the flush of that change must not wait the long interval.
                 changedDuringSuccess = true;
+                succeededAt = clock.elapsedMilliseconds;
                 final change = during = cache.put(
                   'https://example.com/during',
                   [1],
@@ -4504,10 +4506,19 @@ void main() {
             attempts = [];
             appendFails = true;
             writable = false;
-            final again = Stopwatch()..start();
             await changesUntil(() => attempts.isNotEmpty);
-            // (An interval left from before would be 1,600 ms.)
-            expect(again.elapsedMilliseconds, lessThan(800));
+            // An interval of 1.6 s left from before would come between
+            // the attempt that worked and the write that failed (the change
+            // made during that attempt sets the store's next flush, which
+            // makes that write), and between that write and the next
+            // attempt (the flush that it sets, at the write or just
+            // before). Without one, each comes at once, and what they take
+            // is the writes of the store, behind the changes in progress.
+            // (On a Windows runner, 1 s passed from the start of the change
+            // whose write failed to the attempt.) A margin below 1.6 s, for
+            // a flush set just before the write that failed.
+            expect(failedAt - succeededAt, lessThan(1500));
+            expect(attempts.first - failedAt, lessThan(1500));
           },
         );
 
