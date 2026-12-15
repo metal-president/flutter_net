@@ -5263,10 +5263,19 @@ void main() {
             1,
           ], freshFor: const Duration(hours: 1));
           await cache.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          // The store's own attempts, after 20 ms and more: the first one
+          // (an attempt syncs the new index before it puts it in place,
+          // which can take longer than its interval).
+          final watch = Stopwatch()..start();
+          while (attempts == 0 && watch.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
           expect(attempts, greaterThan(0));
           await cache.close();
           final atClose = attempts;
+          // (A fixed time, in which nothing is to happen: longer than the
+          // next three intervals would take without the close, 40, 80
+          // and 160 ms.)
           await Future<void>.delayed(const Duration(milliseconds: 300));
           expect(attempts, atClose);
         });
