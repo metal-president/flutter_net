@@ -81,6 +81,18 @@
   store tries again at the next of these calls and when it closes.
   Before, such a sign-out told nothing, and the next start of the app
   could continue that download, for the next user too.
+- A sign-out with a `DiskStore` whose removal is not written when the
+  app ends (the store could not write its index, or delete the files of
+  a part that it removed) is done again at the next start: the store
+  writes a file named `pending-clear` in its directory before the
+  removal, with its scope, and deletes it once the removal is written
+  and synced. A start that finds it removes that scope again (the
+  responses of authorized requests, or all of them after a `clear`)
+  before the store returns anything. When the file cannot be written,
+  `onError` gets an `incompleteClear`, and the call removes all the
+  same. Before, the next start could find those responses (and continue
+  those parts), for the next user too. Right after a power loss, the
+  file may be gone (see Signing out in the README).
 - While a `DiskStore` cannot write its index anew (after a full disk,
   for example), a flush that the store started by itself before an
   attempt failed leaves the next attempt to the interval after that

@@ -12,6 +12,7 @@ import 'package:meta/meta.dart';
 import '../byte_range.dart';
 import '../cache_entry.dart';
 import '../cache_info.dart';
+import '../clear_marks.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
@@ -91,10 +92,16 @@ const _maxReadChunk = 1024 * 1024;
 ///
 /// The store reads its index on first use, asynchronously.
 ///
+/// Before a removal of the cache (a sign-out or a clear, see
+/// [beforeClear]), the store writes a file named `pending-clear` in its
+/// directory, with the scope of the removal, and deletes it once that is
+/// written: a store that finds it when it opens (an earlier run ended
+/// before) removes that scope again before it returns anything.
+///
 /// With a [cipher], the store encrypts the bodies, the response headers
 /// and the records of its index, and names its files with an HMAC of their
 /// ids (see [StoreCipher]).
-final class DiskStore extends CacheStore {
+final class DiskStore extends CacheStore implements ClearMarks {
   /// Creates a store in [directory], which is created if needed and should be
   /// used by nothing else.
   ///
@@ -285,6 +292,27 @@ final class DiskStore extends CacheStore {
   /// The widest scope of a [beforeClear] that could not delete all that it
   /// deletes, which [close] tries again; null when none is owed.
   CacheClearScope? _clearOwed;
+
+  /// The file that marks a removal of the cache that is not written yet
+  /// (see [beforeClear]): it holds the scope of that removal, and the next
+  /// start removes that scope again while it is there.
+  File get _markFile => File(_path('pending-clear'));
+
+  /// The scope that [_markFile] holds; null when there is none.
+  CacheClearScope? _marked;
+
+  /// Whether [_markFile] may go once the index is written and synced, and
+  /// no file of a partial body waits to be deleted again (see
+  /// [clearsDone]). A [beforeClear] unsets it.
+  bool _markMayGo = false;
+
+  /// The write or the delete of [_markFile] in progress: one at a time.
+  Future<void> _markWork = Future.value();
+
+  /// Whether a removal of all (a `clear` of the cache) was marked, and the
+  /// store has not emptied its entries since (its clear failed before, or
+  /// did not come): [_markFile] stays until it has.
+  bool _clearPending = false;
 
   /// The deletion of [_sweepDirectory] in progress, if any.
   Future<void>? _sweeping;
@@ -792,11 +820,15 @@ final class DiskStore extends CacheStore {
       await _deleteIndexFilesOfEarlierRuns();
       await _load();
       await _loadPartials();
+      final clearedAgain = await _clearAgainIfMarked();
       // Not an index file that cannot be relied on, or one of the version
       // before (see _rewriteIndexOfVersionBefore): the next flush writes
       // it anew, and opens it.
       if (!_indexStale && _journal == null) {
         _journal = await _openIndexToAppend();
+      }
+      if (clearedAgain case (final scope, final records)?) {
+        await _writeClearedAgain(scope, records);
       }
       _background = _removeOrphans();
       // Only once the store is open: a flush that started while it opened
@@ -1343,6 +1375,8 @@ final class DiskStore extends CacheStore {
     }
 
     _entries.clear();
+    // The removal of a clear is in memory now.
+    _clearPending = false;
     _replacedFiles.clear();
     _deleteQueue.clear();
     await _deleting;
@@ -3600,6 +3634,21 @@ final class DiskStore extends CacheStore {
   /// delete those that it could not delete then, and no other file. It
   /// tries once more when it closes as well.
   ///
+  /// A store that uses its directory first writes the file
+  /// `pending-clear` there, with [scope] (or the wider scope that the file
+  /// holds already), and syncs it: the mark of a removal that is not
+  /// written yet. It deletes the file once the cache tells it that its
+  /// removals ended and left nothing (at the end of the sign-out or
+  /// clear, at a flush that the app calls, or when the cache closes), the
+  /// index is written and synced, and no file of a partial body waits to
+  /// be deleted again. A store that opens
+  /// and finds the file (an earlier run ended before) removes the entries
+  /// and the partial bodies of its scope again, before anything reads the
+  /// store, and writes that removal to its index, as a sign-out does (a
+  /// removal of all writes the empty index); a file that it cannot read
+  /// counts as a mark of all. A mark that cannot be written does not stop the
+  /// removal: this throws as below, once it has done the rest.
+  ///
   /// A store that uses its directory tries once more to delete the files
   /// of the partial bodies that it removed before (by a removal of the
   /// cache, a [clear], a response that took the place of one, or to make
@@ -3607,8 +3656,9 @@ final class DiskStore extends CacheStore {
   /// of those partial bodies: while the metadata file of one is left, a
   /// later run can continue that download, also for another user.
   ///
-  /// When the directory cannot be taken, or the index file, a file of a
-  /// partial body or an own file cannot be deleted, this throws a
+  /// When the directory cannot be taken, the mark cannot be written, or the
+  /// index file, a file of a partial body or an own file cannot be
+  /// deleted, this throws a
   /// [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [scope]: those
   /// responses (or those downloads) can be found again by a later run. The
@@ -3626,9 +3676,221 @@ final class DiskStore extends CacheStore {
     } else if (_fallback != null) {
       await _deleteOwnFilesLeft(scope);
     } else {
+      Object? markFailure;
+      StackTrace? markStack;
+      if (scope == CacheClearScope.all) _clearPending = true;
+      try {
+        await _mark(scope);
+      } on FileSystemException catch (error, stack) {
+        markFailure = error;
+        markStack = stack;
+      }
       await _deletePartsLeft(scope);
+      if (markFailure != null) {
+        Error.throwWithStackTrace(
+          NetCacheStoreException.incompleteClear(
+            'The disk cache in ${directory.path} could not mark the removal '
+            'before it: if the app ends before the removal is written, the '
+            'next start does not remove it again',
+            scope,
+            markFailure,
+          ),
+          markStack!,
+        );
+      }
     }
   }
+
+  /// Writes [_markFile], with [scope] or the wider scope that it holds,
+  /// and syncs it: the removal of [scope] that follows is not written yet.
+  Future<void> _mark(CacheClearScope scope) {
+    _markMayGo = false;
+    return _markWork = _markWork.then((_) {}, onError: (Object _) {}).then((
+      _,
+    ) async {
+      final wider = _wider(_marked, scope);
+      if (_marked == wider) return;
+      final file = _markFile;
+      await _retry('write', file.path, () async {
+        final handle = await file.open(mode: FileMode.write);
+        try {
+          await handle.writeString(wider.name);
+          await handle.flush();
+        } finally {
+          await handle.close();
+        }
+      });
+      _marked = wider;
+    });
+  }
+
+  /// Deletes [_markFile] once what it marks is written: the index is
+  /// written and synced, and no file of a partial body waits to be
+  /// deleted again, since [clearsDone] (or since the store opened, after
+  /// it removed the scope of a mark of an earlier run again). A delete
+  /// that fails leaves it: the next start removes that scope again.
+  Future<void> _unmarkIfDone() => _markWork = _markWork
+      .then((_) {}, onError: (Object _) {})
+      .then((_) async {
+        if (_marked == null || !_markMayGo || _fallback != null) return;
+        // Not while records wait to be added: those of the removal among
+        // them, when the flush could not tell whose the directory is.
+        if (_clearPending || _indexStale || _indexUnsynced) return;
+        if (_pendingRecords.isNotEmpty) return;
+        final partial = '${_path('partial')}${Platform.pathSeparator}';
+        if (_pendingDeletes.any((path) => path.startsWith(partial))) return;
+        final file = _markFile;
+        try {
+          await _retry('delete', file.path, file.delete);
+        } on PathNotFoundException {
+          // Gone with the directory.
+        } on FileSystemException catch (error, stack) {
+          logMessage(
+            enabled: logLevel,
+            handler: onLog,
+            package: 'net_cache',
+            level: LogLevel.debug,
+            message:
+                'The mark of a removal could not be deleted: the next start '
+                'removes it again',
+            time: DateTime.now(),
+            error: error,
+            stackTrace: stack,
+          );
+          return;
+        }
+        _marked = null;
+        _markMayGo = false;
+      });
+
+  /// Not part of the API (see `ClearMarks`): the removals of the cache
+  /// that this store marked have ended, and the cache had them written.
+  @override
+  Future<void> clearsDone() async {
+    if (_closed || _marked == null) return;
+    _markMayGo = true;
+    await _unmarkIfDone();
+  }
+
+  /// When the store opens and finds [_markFile] (an earlier run ended
+  /// before the removal that it marks was written): removes the entries
+  /// and the partial bodies of its scope again, the files of the removal
+  /// before included, before anything reads the store. A mark that cannot
+  /// be read counts as one of all. Returns the scope and, for the
+  /// authorized scope, the records of the removal, which
+  /// [_writeClearedAgain] adds to the index file once it is open (as a
+  /// sign-out does); a removal of all writes the empty index here. Returns
+  /// null when there is no mark.
+  Future<(CacheClearScope, List<Uint8List>)?> _clearAgainIfMarked() async {
+    String? text;
+    try {
+      text = await _markFile.readAsString();
+    } on PathNotFoundException {
+      return null;
+    } on FileSystemException {
+      // Read as a mark of all.
+    } on FormatException {
+      // Not a mark that this store wrote: read as one of all.
+    }
+    final scope = text == CacheClearScope.authorized.name
+        ? CacheClearScope.authorized
+        : CacheClearScope.all;
+    _marked = scope;
+    _markMayGo = true;
+    // In slices, as a removal of the cache: nothing else reaches the
+    // store before it is open.
+    final watch = Stopwatch()..start();
+    final ids = <String>[];
+    for (final pos in _entries.positions()) {
+      if (watch.elapsedMicroseconds > 500) {
+        await yieldSlice(watch);
+        watch.reset();
+      }
+      if (scope == CacheClearScope.all || _entries.authorizedAt(pos)) {
+        ids.add(_entries.idAt(pos));
+      }
+    }
+    final records = <Uint8List>[];
+    for (final id in ids) {
+      if (watch.elapsedMicroseconds > 500) {
+        await yieldSlice(watch);
+        watch.reset();
+      }
+      final files = _unindex(id);
+      if (files == null) continue;
+      if (scope == CacheClearScope.authorized) {
+        records.add(_sealed(_deletePayload(id)));
+      }
+      _deleteLater(files.$1);
+      _deleteLater(files.$2);
+    }
+    endSlice(watch);
+    for (final MapEntry(:key, :value) in _partials.entries.toList()) {
+      if (scope == CacheClearScope.all || value.authorized) {
+        await _dropPartial(key);
+      }
+    }
+    if (scope == CacheClearScope.all) {
+      try {
+        // No entry is left: the index of its header alone.
+        await _rewriteIndex();
+      } on FileSystemException catch (error, stack) {
+        // The flush that writes the index anew is scheduled once the
+        // store is open (see _open).
+        _markIndexStale(schedule: false);
+        _reportNotClearedAgain(scope, error, stack);
+      }
+    }
+    return (scope, records);
+  }
+
+  /// Once the store opened its index file to add to it: adds [records],
+  /// the removal of [_clearAgainIfMarked] of the authorized scope, and
+  /// syncs the file. The mark then goes, once no file of a partial body
+  /// waits to be deleted again; else it stays for the next start. When
+  /// the index file cannot be relied on (it is written anew at the next
+  /// flush), or cannot be written, the mark stays until a flush that the
+  /// app calls, or the close, finds the index written.
+  Future<void> _writeClearedAgain(
+    CacheClearScope scope,
+    List<Uint8List> records,
+  ) async {
+    final journal = _journal;
+    if (journal == null || _indexStale) return;
+    if (records.isNotEmpty) {
+      try {
+        await _append(journal, records);
+        await _sync(journal);
+        _indexUnsynced = false;
+      } on FileSystemException catch (error, stack) {
+        // As a flush whose write fails: the index file is written anew,
+        // at the flush that the store starts once it is open (see _open).
+        _markIndexStale(schedule: false);
+        _journal = null;
+        await _closeIndexHandle(journal);
+        _reportNotClearedAgain(scope, error, stack);
+        return;
+      }
+    }
+    await _unmarkIfDone();
+  }
+
+  /// Tells that the removal of a mark found at the start could not be
+  /// written.
+  void _reportNotClearedAgain(
+    CacheClearScope scope,
+    Object error,
+    StackTrace stack,
+  ) => _report(
+    NetCacheStoreException.incompleteClear(
+      'The disk cache in ${directory.path} found the mark of a removal that '
+      'an earlier run did not write, and could not write it now: the store '
+      'tries again at each flush, and the next start removes it again',
+      scope,
+      error,
+    ),
+    stack,
+  );
 
   /// Deletes again the files of partial bodies that could not be deleted
   /// when they were removed (see [beforeClear]): those of [_pendingDeletes]
@@ -4112,6 +4374,7 @@ final class DiskStore extends CacheStore {
       await _deleting;
       await _retryPendingDeletes();
     }
+    await _unmarkIfDone();
   }
 
   /// Flushes, and when the directory turned out to be gone (see
@@ -4240,6 +4503,8 @@ final class DiskStore extends CacheStore {
     }
     await _deleting;
     await _retryPendingDeletes();
+    // The mark of a removal goes when what it marks is written now.
+    await _unmarkIfDone();
     _closed = true;
     _generation++;
     // One that the flushes above scheduled (after an attempt to write the

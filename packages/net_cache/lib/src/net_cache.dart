@@ -15,6 +15,7 @@ import 'cache_entry.dart';
 import 'cache_info.dart';
 import 'cache_post.dart';
 import 'caching_client.dart';
+import 'clear_marks.dart';
 import 'errors.dart';
 import 'freshness.dart';
 import 'http_date.dart';
@@ -380,6 +381,26 @@ class NetCache {
   /// How many responses and parts [_leftovers] and [_leftoverPartials]
   /// hold at most.
   static const _leftoverLimit = 1000;
+
+  /// How many [clearAuthorized] and [clear] calls are running: the mark
+  /// of a removal on the storage of [store] goes only once none is (see
+  /// [_clearsMayBeDone]).
+  int _clearsRunning = 0;
+
+  /// Tells [store], when it marks the removals of the cache on its storage
+  /// (see [ClearMarks]: a `DiskStore`), that they ended and that the cache
+  /// keeps nothing that it could not remove, so that the mark goes once
+  /// the store wrote them: unless a [clearAuthorized] or [clear] is
+  /// running ([closing] counts none: close waited for their removals), or
+  /// a sign-out left something (see [_leftovers]). (A `DiskStore` keeps
+  /// the mark of a [clear] that failed until it emptied its entries.)
+  Future<void> _clearsMayBeDone({bool closing = false}) async {
+    if (store case final ClearMarks marks) {
+      if (!closing && _clearsRunning > 0) return;
+      if (_hasLeftovers) return;
+      await _guardStore(marks.clearsDone, null, 'write the cache');
+    }
+  }
 
   /// Whether a removal of the stored responses of authorized requests left
   /// something (see [_leftovers]).
@@ -3365,7 +3386,15 @@ class NetCache {
   /// once, and once more when the index file fails during that flush;
   /// when it fails during the second one too, the store closes without
   /// its index written). An app that ends before one of them worked
-  /// still finds those responses at its next start. The part of an
+  /// finds them at its next start, unless the store marked the removal:
+  /// a `DiskStore` writes a file `pending-clear` in its directory before
+  /// it, and deletes it once the removal is written and synced and the
+  /// files of the parts that it removed are deleted; a start that finds
+  /// it removes the responses of authorized requests (all of them after
+  /// a [clear]) again before the store returns anything. When the store
+  /// cannot write it, [onError] gets a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] (see Signing out in the
+  /// README, also for a power loss). The part of an
   /// interrupted download of such a request, which the store keeps to
   /// continue the download, is removed too, and is not used any more
   /// while the app
@@ -3373,10 +3402,11 @@ class NetCache {
   /// each [flush] that the app calls, at the next call of this method and
   /// when it closes (not at the flushes that the store starts by itself).
   /// If the app ends while such a part is
-  /// still there, the next start finds it: a request for its URL may then
-  /// continue the download from it, when the server answers that it still
-  /// has the same version (the validator of the part, an `ETag` for
-  /// example).
+  /// still there, the next start of a `DiskStore` removes it again (the
+  /// mark stays while it is there); with another store, the next start
+  /// finds it: a request for its URL may then continue the download from
+  /// it, when the server answers that it still has the same version (the
+  /// validator of the part, an `ETag` for example).
   ///
   /// Does nothing in a [shared] cache, which stores only responses that
   /// may be returned to anyone.
@@ -3401,6 +3431,19 @@ class NetCache {
   Future<(List<String>, int)> _clearAuthorized() async {
     _checkOpen();
     if (shared) return (const <String>[], 0);
+    _clearsRunning++;
+    final (List<String>, int) result;
+    try {
+      result = await _clearAuthorizedRunning();
+    } finally {
+      _clearsRunning--;
+    }
+    await _clearsMayBeDone();
+    return result;
+  }
+
+  /// [_clearAuthorized] while [_clearsRunning] counts it.
+  Future<(List<String>, int)> _clearAuthorizedRunning() async {
     _authorizedGeneration++;
     _negative.removeWhere((_, e) => e.authorized);
     // The responses of authorized requests that were read and are not
@@ -4026,10 +4069,15 @@ class NetCache {
   /// clear: an app that calls this when the user signs out leaves none of
   /// them for the next user while it runs (a [close] that is called
   /// meanwhile closes the store after that removal). When that removal
-  /// fails too, its failure is logged. A `DiskStore` whose directory
-  /// cannot be written at all leaves its files as they are: if the app
-  /// ends before the directory can be written again, the next start may
-  /// find those responses again. Call this again then.
+  /// fails too, its failure is logged. A `DiskStore` keeps the mark of
+  /// the removal (see [clearAuthorized]) until it has emptied its entries
+  /// and written that (a later [flush], [clear] or [close] finds it
+  /// written): if the app ends before, the next start removes every
+  /// response again. One whose
+  /// directory cannot be written at all (the mark neither) leaves its
+  /// files as they are: if the app ends before the directory can be
+  /// written again, the next start may find those responses again. Call
+  /// this again then.
   ///
   /// A `DiskStore` that empties itself and cannot delete some of its files
   /// (they are in use, or the directory refuses) still returns. The files
@@ -4040,10 +4088,8 @@ class NetCache {
   /// tries again to delete it at each [flush] that the app calls, at a
   /// [clearAuthorized] and when it closes (not at the flushes that the
   /// store starts by itself). If the
-  /// app ends while such a part is still there, the next start finds it:
-  /// a request for its URL may then continue the download from it, when
-  /// the server answers that it still has the same version (the validator
-  /// of the part, an `ETag` for example). The store's own `onError` and
+  /// app ends while such a part is still there, the next start removes it
+  /// again (the mark stays while it is there). The store's own `onError` and
   /// log (those of the `DiskStore`, not [onError] of the cache) get one
   /// report with the number of the files. When the clear fails instead
   /// (the store cannot write its index either), that number is in the
@@ -4058,21 +4104,28 @@ class NetCache {
     _cacheGeneration++;
     _negative.clear();
     _protected.clear();
-    await _afterStoppingWrites(() async {
-      if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
-        _reportError(e, s);
-      }
-      try {
-        await _store.clear();
-        // Nothing is left of what a sign-out could not remove.
-        _forgetLeftovers();
-      } on Object {
-        // In the same turn of the lock: a close that was called meanwhile
-        // closes the store after this, as it does after the clear.
-        await _removeAuthorizedAfterFailedClear();
-        rethrow;
-      }
-    });
+    _clearsRunning++;
+    try {
+      await _afterStoppingWrites(() async {
+        if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
+          _reportError(e, s);
+        }
+        try {
+          await _store.clear();
+          // Nothing is left of what a sign-out could not remove.
+          _forgetLeftovers();
+        } on Object {
+          // In the same turn of the lock: a close that was called
+          // meanwhile closes the store after this, as it does after the
+          // clear.
+          await _removeAuthorizedAfterFailedClear();
+          rethrow;
+        }
+      });
+    } finally {
+      _clearsRunning--;
+    }
+    await _clearsMayBeDone();
     _emit(
       const CacheChange(
         key: null,
@@ -4637,6 +4690,7 @@ class NetCache {
       await _writeLock.run(() => _removeLeftoversAgain(closing: false));
     }
     await _guardStore(_store.flush, null, 'write the cache');
+    await _clearsMayBeDone();
   }
 
   /// Protects the entry with [id] from eviction until [until].
@@ -4789,8 +4843,10 @@ class NetCache {
     // queue its removal after the close of the store, and find nothing.
     // Within the limit, like the other waits: a sign-out whose zone no
     // longer runs never queues its removal.
+    var removalsQueued = true;
     while (_signOutsStarting.isNotEmpty) {
       if (!await _within(limit, Future.wait([..._signOutsStarting]))) {
+        removalsQueued = false;
         _log(
           LogLevel.warning,
           'close did not wait longer than 5 s for a clearAuthorized or clear '
@@ -4847,6 +4903,13 @@ class NetCache {
             StackTrace.current,
           );
         }
+      }
+      // The removals of the sign-outs ran in their turns before this one:
+      // the mark of the store may go once the store wrote them, as it
+      // does when it closes. Not once the limit is over: that store is
+      // asked nothing more.
+      if (!expired && removalsQueued) {
+        await _clearsMayBeDone(closing: true);
       }
       _storeClosing = true;
       try {

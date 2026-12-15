@@ -3149,10 +3149,18 @@ void main() {
 
       /// What the next start of an app that ends now finds. (Not for a
       /// test of [_watched]: its hook would keep each operation twice.)
-      NetCache nextStart() {
+      /// [withoutMark]: without the mark of a removal that the store had
+      /// not written (`pending-clear`), for what the index file holds.
+      NetCache nextStart({bool withoutMark = false}) {
         final hook = DiskStore.debugBeforeFileOperation;
         _fileOperationHook = null;
         final killed = killedAtOnce();
+        if (withoutMark) {
+          final mark = File(
+            '${killed.path}${Platform.pathSeparator}pending-clear',
+          );
+          if (mark.existsSync()) mark.deleteSync();
+        }
         _fileOperationHook = hook;
         return open(killed);
       }
@@ -3616,9 +3624,13 @@ void main() {
         );
         // They are served in this run.
         expect(await forB(cache, meanwhile), [200, 200]);
-        // An app that ends now finds the responses from before the clear
-        // again: nothing could be written.
-        expect(await forB(nextStart()), everyElement(200));
+        // An app that ends now does not find the responses from before
+        // the clear: nothing could be written but the mark of the clear,
+        // and the next start removes everything again (what was stored
+        // meanwhile too).
+        final killed = nextStart();
+        expect(await forB(killed), everyElement(504));
+        expect(await forB(killed, meanwhile), [504, 504]);
         // The file operations work again: the next flush writes the
         // index as it is in memory.
         _fileOperationHook = null;
@@ -4060,6 +4072,12 @@ void main() {
         }
         // (The store's own flush of what was stored last.)
         await Future<void>.delayed(const Duration(milliseconds: 100));
+        // No flush of the app since the clear that failed: an app that
+        // ends now finds the mark of that clear at its next start, which
+        // removes everything again.
+        expect(await nextStart().count(), 0);
+        // A flush of the app finds the clear written, and the mark goes.
+        await cache.flush();
         final next = nextStart();
         expect(await forB(next), everyElement(504));
         expect(await next.count(), 4);
@@ -4159,18 +4177,21 @@ void main() {
             expect(await cache.clearAuthorized(), 3);
             expect(store.debugIndexOpenForAppend, isFalse);
             _fileOperationHook = null;
-            // An app that ends here still finds them at its next start
-            // (see the dartdoc of NetCache.clearAuthorized): neither the
-            // index nor the files could be changed.
-            expect(await forB(nextStart()), everyElement(200));
+            // Neither the index nor the files could be changed: an app
+            // that ends here does not find them at its next start all the
+            // same, which finds the mark of the sign-out and removes them
+            // again (see the dartdoc of NetCache.clearAuthorized).
+            expect(await forB(nextStart()), everyElement(504));
             if (change == 'stores a response') {
               await cache.getBytes(Uri.parse('https://example.com/since'));
             } else {
               expect(await forB(cache, [public]), [200]);
             }
             // No flush, close or sign-out of the app: the store's own.
+            // (The mark stays until one of those: without it, the index
+            // file alone.)
             await writtenAnew(store);
-            final next = nextStart();
+            final next = nextStart(withoutMark: true);
             expect(await forB(next), everyElement(504));
             expect(await forB(next, [public]), [200]);
           });

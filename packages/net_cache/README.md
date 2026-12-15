@@ -188,25 +188,32 @@ What the call does:
   request. While some are left, the call does not throw either:
   `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
   set, and the store tries again at the next of these calls and when it
-  closes (the `onError` of the store gets the error then). A part whose
-  metadata file is left can be continued by a later start of the app,
-  for the next user too.
+  closes (the `onError` of the store gets the error then). The next
+  start removes such a part of an authorized request again (see
+  `pending-clear` below); one of another request that is left can be
+  continued by a later start of the app.
 - It returns once the store wrote the removal (a `DiskStore` its index,
   with the files deleted), so that an app that ends or is killed right
-  afterwards does not find those responses when it starts again. This
-  has four limits:
-  - If the store can neither write its index nor delete the files, an
-    app that ends before a later flush worked still finds them at its
-    next start: the store tries again by itself, and `flush`, another
-    `clearAuthorized` and `close` try at once. `onError` gets the
-    failure, unless a flush that the store had started by itself met it
-    first: then the `onError` of the store gets it, and this call returns
-    without it.
-  - When the write of the index that the call waited for fails, or its
-    own write fails, the call deletes the files and returns before the
-    index is written anew. If the app ends before the store's next flush
-    worked, `entries()` can list those responses at its next start, with
-    their URLs, until each is first read; none of them is returned.
+  afterwards does not find those responses when it starts again. When
+  the store cannot write its index then, the call returns all the same:
+  the store tries again by itself, and `flush`, another
+  `clearAuthorized` and `close` try at once. `onError` gets the failure,
+  unless a flush that the store had started by itself met it first: then
+  the `onError` of the store gets it, and this call returns without it.
+- A `DiskStore` writes a file named `pending-clear` in its directory
+  before the removal, with its scope (the responses of authorized
+  requests; all of them for a `clear`), and deletes it once the removal
+  is written and synced, and no file of a part that it removed is left.
+  When the app ends or is killed before that, the next start finds the
+  file and removes that scope again before the store returns anything
+  (what the next user stored before the app ended included), and deletes
+  the file once that removal is written. This has three limits:
+  - When the store cannot write that file, `onError` gets a
+    `NetCacheStoreException` whose `incompleteClear` is set, and the call
+    removes all the same. If the app then ends before the removal is
+    written, the next start still finds those responses: `entries()` can
+    list them, with their URLs, until each is first read; none of them
+    is returned.
   - A store that works in memory since it opened, or that could not open
     its directory, deletes there what earlier runs stored only when it
     can take the directory during the call, or when it closes: see
@@ -222,7 +229,9 @@ What the call does:
     of the index that failed, or the store when it opened or made its
     directory again), whether its new name stays depends on the file
     system, and the index from before can come back, with those
-    responses.
+    responses. The file `pending-clear` may be gone too, when it was
+    written shortly before the power loss: the next start then does not
+    remove the scope again.
 
 Give a `DiskStore` an `onError` of its own as well: the failure of a
 flush that the store had started by itself goes to that one, and not to
@@ -1233,7 +1242,11 @@ sign-out did not reach what earlier runs stored, and to call
 All of this goes through `CacheStore.beforeClear`, which the cache calls
 on its store. A store of your own that wraps a `DiskStore` or an
 `IndexedDbStore` has to pass that call on: one written for an earlier
-version does not, and then neither deletes nor tells anything. With
+version does not, and then neither deletes nor tells anything. Behind
+such a store, a `DiskStore` keeps the file `pending-clear` of a removal
+(see [Signing out](#signing-out)) until its next start, which removes
+that scope again: what was stored after the sign-out in that scope is
+downloaded again. With
 such a store, treat `isDiskAvailable()` that is false after a sign-out
 as a sign-out that did not reach what earlier runs stored, as above.
 

@@ -46,6 +46,8 @@ const _appendIndex = (operation: 'append', where: 'index');
 const _renameIndex = (operation: 'rename', where: 'index.tmp');
 const _syncIndex = (operation: 'sync', where: 'index');
 const _syncNewIndex = (operation: 'sync', where: 'index.tmp');
+const _writeMark = (operation: 'write', where: 'pending-clear');
+const _deleteMark = (operation: 'delete', where: 'pending-clear');
 
 /// A sign-out, and the kinds of file operation that it does with a store
 /// that holds responses of authorized requests and the part of one.
@@ -76,18 +78,22 @@ final class _SignOut {
 
 const _signOuts = [
   _SignOut('clearAuthorized', [
+    _writeMark,
     _deletePartial,
     _deleteData,
     _deleteHeaders,
     _appendIndex,
     _syncIndex,
+    _deleteMark,
   ]),
   _SignOut('clear', [
+    _writeMark,
     _deleteData,
     _deleteHeaders,
     _deletePartial,
     _syncNewIndex,
     _renameIndex,
+    _deleteMark,
   ]),
 ];
 
@@ -103,27 +109,13 @@ String? _leftUntold(_SignOut signOut, Set<_Kind> kinds, {required bool first}) {
   return pending('the body files that removed entries leave are told');
 }
 
-/// Why an app that is killed right after a [signOut] whose [kinds] of
-/// operation fail (once, when [first]) finds something of the user
-/// before, untold, at its next start: a removal that is not in the index
-/// file (a clearAuthorized, whose index write failed).
-String? _killedUntold(
-  _SignOut signOut,
-  Set<_Kind> kinds, {
-  required bool first,
-}) {
-  final writes = kinds.any(
-    (kind) => kind == _appendIndex || kind == _renameIndex,
-  );
-  if (!writes || signOut.name != 'clearAuthorized') return null;
-  return pending('a sign-out that is not done is marked');
-}
-
 String _nameOf(_Kind kind) => switch (kind) {
   _appendIndex => 'the write to the index file',
   _renameIndex => 'the rename of the new index file',
   _syncIndex => 'the sync of the index file',
   _syncNewIndex => 'the sync of the new index file',
+  _writeMark => 'the write of the mark of the removal',
+  _deleteMark => 'the delete of the mark of the removal',
   _ => 'the delete in ${kind.where}',
 };
 
@@ -452,7 +444,6 @@ void main() {
               await expectNoBytesOfA(next, killed);
             }
           },
-          skip: _killedUntold(signOut, kinds, first: first),
         );
       }
     }
