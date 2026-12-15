@@ -1691,14 +1691,17 @@ final class MyStore extends CacheStore {
 ```
 
 `clearAuthorized` does not throw when the store fails to list or to
-remove an entry: the error goes to `onError`, and the call returns the
-number of entries that it asked the store to remove (with the responses
-of authorized requests that were read and are not stored yet). A store
-of your own that keeps an
-entry whose removal failed returns it again afterwards. Treat an error
-that `onError` gets during a sign-out as a sign-out that is not done:
-call `clearAuthorized` again, or `clear`, which throws when the store
-fails.
+remove an entry: `onError` gets one `NetCacheStoreException` whose
+`incompleteClear` is set, and the call returns the number of entries
+that it removed (not those that the store could not remove), with the
+responses of authorized requests that were read and are not stored yet.
+While the app runs, the cache does not return an entry whose removal
+failed, and asks the store to remove it again at the next `flush`,
+`clearAuthorized`, `clear` and `close`; a store of your own that still
+keeps it when the app ends returns it again at the next start. Treat an
+error that `onError` gets during a sign-out as a sign-out that is not
+done: call `clearAuthorized` again, or `clear`, which throws when the
+store fails.
 
 `CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`
 as the body arrives), as 16 lower-case hex digits, the same in every store
