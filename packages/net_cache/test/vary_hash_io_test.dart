@@ -553,6 +553,174 @@ void main() {
       expect(await get(next, _secretOfA), _bodyFor(_secretOfA));
       expect(requests, isEmpty);
     });
+
+    group('a sign-out while the file cannot be written anew', () {
+      /// What the test refuses in [directory]: 'rename' of a new index
+      /// file, 'delete' of the index file. Each attempt is made once (on
+      /// Windows too, where the store retries a refused file operation).
+      late Set<String> refused;
+      late String ownerBefore;
+
+      /// The attempts to delete the index file.
+      late List<String> indexDeletes;
+
+      String path(String name) =>
+          '${directory.path}${Platform.pathSeparator}$name';
+
+      setUp(() {
+        refused = {};
+        indexDeletes = [];
+        DiskStore.debugRetryOnNoPlatform = true;
+        DiskStore.debugBeforeFileOperation = (operation, at) async {
+          final ofNewIndex = RegExp(r'index\.[0-9a-f]+\.tmp$').hasMatch(at);
+          if (!at.startsWith(path(''))) return;
+          if (operation == 'delete' && at == path('index')) {
+            indexDeletes.add(at);
+          }
+          if (operation == 'write' &&
+              at == path('pending-clear') &&
+              refused.contains('mark')) {
+            throw FileSystemException('Refused by the test', at);
+          }
+          if ((operation == 'rename' &&
+                  ofNewIndex &&
+                  refused.contains(operation)) ||
+              (operation == 'delete' &&
+                  at == path('index') &&
+                  refused.contains(operation))) {
+            throw FileSystemException('Refused by the test', at);
+          }
+        };
+      });
+
+      /// A cache over the directory of the earlier version, open, whose
+      /// index file could not be written anew.
+      Future<NetCache> opened() async {
+        await writtenByTheVersionBefore();
+        refused = {'rename'};
+        final cache = open(diskStore());
+        expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
+        expect(_versionOf(directory), 8);
+        ownerBefore = File(path('owner')).readAsStringSync();
+        errors.clear();
+        return cache;
+      }
+
+      List<NetCacheStoreException> incomplete() => [
+        for (final error in errors)
+          if (error is NetCacheStoreException && error.incompleteClear != null)
+            error,
+      ];
+
+      test('deletes that file, and no other of the store: a start before '
+          'the index is written finds nothing, and once it is written, '
+          'what was not removed', () async {
+        final cache = await opened();
+        expect(await cache.clearAuthorized(), 1);
+        expect(indexDeletes, hasLength(1));
+        expect(File(path('index')).existsSync(), isFalse);
+        expect(holding('secret-of-A'), isEmpty);
+        expect(holding(varyValueHash(_secretOfA)), isEmpty);
+        expect(incomplete(), isEmpty);
+        // The lock and owner files stay as they were.
+        expect(File(path('lock')).existsSync(), isTrue);
+        expect(File(path('owner')).readAsStringSync(), ownerBefore);
+        // In this run, what was not removed is still served.
+        expect((await cache.entries()).map((entry) => '${entry.url}'), [
+          'https://example.com/open',
+        ]);
+        // An app that ends now: the next start finds no index file, and
+        // starts empty.
+        final killed = killedNow();
+        final next = open(diskStore(killed));
+        expect(await next.entries(), isEmpty);
+        expect(await get(next, _secretOfB), _bodyFor(_secretOfB));
+        expect(requests, hasLength(1));
+        await next.close();
+        // Once the index can be written, the store writes it with what it
+        // keeps.
+        refused = {};
+        await cache.flush();
+        expect(_versionOf(directory), 9);
+        await cache.close();
+        final last = open(diskStore());
+        expect((await last.entries()).map((entry) => '${entry.url}'), [
+          'https://example.com/open',
+        ]);
+        expect(holding('secret-of-A'), isEmpty);
+      });
+
+      test('a clear deletes that file as well', () async {
+        final cache = await opened();
+        await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
+        expect(File(path('index')).existsSync(), isFalse);
+        expect(File(path('owner')).readAsStringSync(), ownerBefore);
+        expect(holding('secret-of-A'), isEmpty);
+        final next = open(diskStore(killedNow()));
+        expect(await next.entries(), isEmpty);
+      });
+
+      test('when that file cannot be deleted either, the sign-out tells it '
+          'with incompleteClear, and the next start removes the '
+          'response of the user again', () async {
+        final cache = await opened();
+        refused = {'rename', 'delete'};
+        expect(await cache.clearAuthorized(), 1);
+        expect(incomplete().map((error) => error.incompleteClear), [
+          CacheClearScope.authorized,
+        ]);
+        expect(
+          incomplete().single.message,
+          contains('could neither write anew nor delete'),
+        );
+        expect(holding('secret-of-A'), [_index]);
+        // The mark of the removal is there: an app that ends now does not
+        // find the response of user A at its next start.
+        final next = open(diskStore(killedNow()));
+        expect((await next.entries()).map((entry) => '${entry.url}'), [
+          'https://example.com/open',
+        ]);
+        await next.close();
+        // Once the index can be written, the values are gone.
+        refused = {};
+        await cache.flush();
+        expect(_versionOf(directory), 9);
+        expect(holding('secret-of-A'), isEmpty);
+      });
+
+      test('when the mark of the removal cannot be written either, the '
+          'sign-out tells that alone, and the log the file', () async {
+        final cache = await opened();
+        refused = {'rename', 'delete', 'mark'};
+        logs.clear();
+        await cache.clearAuthorized();
+        expect(incomplete(), hasLength(1));
+        expect(incomplete().single.message, contains('could not mark'));
+        expect(
+          logs.where(
+            (log) =>
+                log.level == LogLevel.warning &&
+                log.message.contains('could neither write anew nor delete'),
+          ),
+          hasLength(1),
+        );
+      });
+
+      test('when that file can be written anew by then, it is written, '
+          'and not deleted', () async {
+        final cache = await opened();
+        refused = {};
+        expect(await cache.clearAuthorized(), 1);
+        expect(indexDeletes, isEmpty);
+        expect(_versionOf(directory), 9);
+        expect(holding('secret-of-A'), isEmpty);
+        expect(incomplete(), isEmpty);
+        final next = open(diskStore(killedNow()));
+        expect((await next.entries()).map((entry) => '${entry.url}'), [
+          'https://example.com/open',
+        ]);
+      });
+    });
   });
 }
 

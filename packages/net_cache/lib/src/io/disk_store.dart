@@ -1230,6 +1230,7 @@ final class DiskStore extends CacheStore {
     try {
       await _rewriteIndex();
     } on FileSystemException catch (error, stack) {
+      _indexOfVersionBefore = true;
       // The flush that writes it anew is scheduled once the store is
       // open (see _open), not now: the directory may yet not be opened.
       _markIndexStale(schedule: false);
@@ -1491,6 +1492,7 @@ final class DiskStore extends CacheStore {
     } else {
       // Synced before it was put in place.
       _indexUnsynced = false;
+      _indexOfVersionBefore = false;
     }
     return !refused;
   }
@@ -3673,6 +3675,14 @@ final class DiskStore extends CacheStore {
   /// of those partial bodies: while the metadata file of one is left, a
   /// later run can continue that download, also for another user.
   ///
+  /// A store whose index file is still of an earlier version, which it
+  /// could not write anew when it opened (that file holds the values of
+  /// the request headers that responses vary on themselves), tries once
+  /// more, and deletes that file when it cannot: it goes on with its
+  /// entries in memory and writes its index once it can, and a start
+  /// before that finds no index file and starts empty. It deletes no
+  /// other file for that: not the lock or owner file.
+  ///
   /// When the directory cannot be taken, the mark cannot be written, or the
   /// index file, a file of a partial body or an own file cannot be
   /// deleted, this throws a
@@ -3704,7 +3714,28 @@ final class DiskStore extends CacheStore {
         markStack = stack;
       }
       await _deletePartsLeft(scope);
+      Object? indexFailure;
+      StackTrace? indexStack;
+      try {
+        await _dropIndexOfVersionBefore();
+      } on FileSystemException catch (error, stack) {
+        indexFailure = error;
+        indexStack = stack;
+      }
       if (markFailure != null) {
+        if (indexFailure != null) {
+          // Told once: the failure of the mark, often for the same reason.
+          logMessage(
+            enabled: logLevel,
+            handler: onLog,
+            package: 'net_cache',
+            level: LogLevel.warning,
+            message: _indexOfVersionBeforeLeft,
+            time: DateTime.now(),
+            error: indexFailure,
+            stackTrace: indexStack,
+          );
+        }
         Error.throwWithStackTrace(
           NetCacheStoreException.incompleteClear(
             'The disk cache in ${directory.path} could not mark the removal '
@@ -3716,7 +3747,55 @@ final class DiskStore extends CacheStore {
           markStack!,
         );
       }
+      if (indexFailure != null) {
+        Error.throwWithStackTrace(
+          NetCacheStoreException.incompleteClear(
+            _indexOfVersionBeforeLeft,
+            scope,
+            indexFailure,
+          ),
+          indexStack!,
+        );
+      }
     }
+  }
+
+  String get _indexOfVersionBeforeLeft =>
+      'The disk cache in ${directory.path} could neither write anew nor '
+      'delete its index file of an earlier version, which holds the values '
+      'of the request headers that responses vary on themselves (with '
+      'Vary: Authorization, credentials): they stay in that file until it '
+      'can be written';
+
+  /// At a sign-out or a clear while the index file is still of the
+  /// version before ([_indexOfVersionBefore]): writes it anew, as a flush
+  /// does, and when that fails again, deletes it, so that the Vary values
+  /// themselves that it holds do not stay on the disk, nor its entries
+  /// for a later start. The store goes on with its entries in memory, and
+  /// writes the index once it can; a start before that finds no index
+  /// file and starts empty. It deletes that file only: never the lock or
+  /// owner file. Throws a [FileSystemException] when that delete fails,
+  /// or when it cannot tell whose the directory is.
+  Future<void> _dropIndexOfVersionBefore() async {
+    if (!_indexOfVersionBefore || _fallback != null) return;
+    try {
+      await _flushPending();
+    } on Object {
+      // Told by the flushes, once while it lasts (see _reportFlushFailure).
+    }
+    await _journalLock.run(() async {
+      // Not when an index was put in place meanwhile, nor in a directory
+      // that another store took.
+      if (!_indexOfVersionBefore || _fallback != null) return;
+      if (!await _ownsDirectory()) return;
+      final index = File(_path('index'));
+      try {
+        await _retry('delete', index.path, index.delete);
+      } on PathNotFoundException {
+        // Gone already.
+      }
+      _indexOfVersionBefore = false;
+    });
   }
 
   /// Writes [_markFile], with [scope] or the wider scope that it holds,
@@ -4312,6 +4391,13 @@ final class DiskStore extends CacheStore {
   /// checked this before it waited); the flush that the store starts when
   /// this is set tries after [flushDelay].
   bool _indexStale = false;
+
+  /// The index file is still the one of the version before that the store
+  /// read when it opened, and could not write anew then (see
+  /// [_rewriteIndexOfVersionBefore]): it holds the Vary values themselves.
+  /// Until an index file is put in place, or [_dropIndexOfVersionBefore]
+  /// deleted it.
+  bool _indexOfVersionBefore = false;
 
   /// How many times the index file was marked (see [_markIndexStale]):
   /// tells [close] whether its flush marked the file, also when the file

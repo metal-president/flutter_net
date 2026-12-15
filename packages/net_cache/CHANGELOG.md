@@ -152,8 +152,10 @@
   0.2.1 opens them, and the parts of interrupted downloads that those
   versions kept are deleted (those downloads start again). When that
   cannot be written, a `DiskStore` adds nothing to its index file and
-  tries again at each flush, and an `IndexedDbStore` works in memory
-  until the next page load. A store of your own keeps the values that an
+  tries again at each flush (and at `clearAuthorized` and `clear`, which
+  delete the file when it still cannot be written: the next start then
+  begins empty), and an `IndexedDbStore` works in memory until the next
+  page load. A store of your own keeps the values that an
   earlier version gave it until each entry is replaced or removed; such
   an entry no longer matches a request. A `DiskStore` or an
   `IndexedDbStore` that an earlier version opens after 0.2.1 starts

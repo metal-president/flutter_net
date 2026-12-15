@@ -302,7 +302,13 @@ Before 0.2.1 the values themselves were kept. A `DiskStore` or an
 `IndexedDbStore` of an earlier version is written anew with the hashes
 when 0.2.1 opens it. When it cannot be written (a full disk, for
 example), the values stay in it until it can be: a `DiskStore` tries
-again at each flush, an `IndexedDbStore` at the next page load. A store
+again at each flush, an `IndexedDbStore` at the next page load. A
+`clearAuthorized` or `clear` that finds such a `DiskStore` index file
+still there tries once more to write it anew, and deletes it when it
+cannot: a start of the app before the store writes its index then finds
+none, and starts empty (the lock and owner files stay). When it cannot
+delete the file either, `onError` gets a `NetCacheStoreException` whose
+`incompleteClear` is set. A store
 of your own keeps what an earlier version gave it until each entry is
 replaced or removed, and such an entry no longer matches a request.
 
