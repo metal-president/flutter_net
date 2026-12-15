@@ -216,11 +216,14 @@ that does not hold yet is skipped with the work that it waits for;
 
 <!-- repo-specific: ci -->
 CI (`.github/workflows/ci.yaml`) runs these jobs on the stable Flutter in
-`.fvmrc`:
+`.fvmrc`, for pull requests and pushes to `main`. A push to a release branch
+(`release/**`) runs them through `.github/workflows/ci-release.yaml`, named
+`release / <job>`, until the branch has an open pull request; from then on
+only the pull request's run checks each push.
 
 - `analyze-test`: format, analyze, the README code examples, the tests of
-  every package and example, and `dart pub publish --dry-run` of every
-  package. It always runs.
+  every package, example and benchmark, and `dart pub publish --dry-run` of
+  every package. It always runs.
 - `analyze-test-lowest`: analyze and the tests after `flutter pub
   downgrade`. The root `pubspec.yaml` raises two lower bounds of tools
   (`frontend_server_client`, `platform`) whose oldest versions do not run

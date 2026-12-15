@@ -2,10 +2,11 @@ name: CI
 
 on:
   push:
-    # A release branch runs every check at each push, before its pull
-    # request exists.
-    branches: [main, "release/**"]
+    branches: [main]
   pull_request:
+  # A push to a release branch runs these jobs through ci-release.yaml
+  # until the branch has an open pull request.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -43,9 +44,9 @@ jobs:
       - run: dart analyze --fatal-infos
       - name: Check README code examples
         run: dart run tool/check_readme_snippets.dart
-      - name: Test every package and example that has tests
+      - name: Test every package, example and benchmark that has tests
         run: |
-          for dir in packages/*/ packages/*/example/; do
+          for dir in packages/*/ packages/*/example/ packages/*/benchmark/; do
             if [ -d "$dir/test" ]; then
               if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
                 (cd "$dir" && flutter test)
@@ -71,9 +72,9 @@ jobs:
           cache: true
       - run: flutter pub downgrade
       - run: dart analyze --fatal-infos
-      - name: Test every package and example that has tests
+      - name: Test every package, example and benchmark that has tests
         run: |
-          for dir in packages/*/ packages/*/example/; do
+          for dir in packages/*/ packages/*/example/ packages/*/benchmark/; do
             if [ -d "$dir/test" ]; then
               if grep -q "sdk: flutter" "$dir/pubspec.yaml"; then
                 (cd "$dir" && flutter test)
