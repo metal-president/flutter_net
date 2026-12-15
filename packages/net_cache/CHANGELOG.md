@@ -52,6 +52,20 @@
   `clearAuthorized` removed only what this tab's copy of the index knew,
   and another tab that stayed open answered from what it held in memory
   until it signed out itself or was loaded again.
+- `close` waits for the `remove` and `removeWhere` calls in progress
+  before it closes the store, for its 5 seconds at most, also for those
+  called right before it in the same turn and not waited for (an app
+  that reads a response at a sign-out, for example a 401, and then
+  removes and closes without waiting): what they remove is removed, and
+  the store writes it when it closes. Before, `removeWhere` failed with
+  a `StateError` and removed nothing; so did `remove` while the body of a
+  response that was read was not stored yet (right after any response
+  was read), and otherwise it could leave some of the responses of its
+  URL. One that has not ended after those 5 seconds stops, and returns
+  what it removed, with a warning in the log.
+- Removals at the same time count each entry once: two `remove` calls
+  for a URL, two `removeWhere` calls, or one of them and
+  `clearAuthorized`. Before, both could count it.
 - An `IndexedDbStore` whose database refuses the removal of an entry
   (also one that it removes to make room) keeps the entry, and throws.
   Before, it no longer listed the entry while the database still had it,

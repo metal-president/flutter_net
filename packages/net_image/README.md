@@ -548,8 +548,10 @@ for an image that should still show offline, send `max-age=0` with the
   shown images change if the content did.
 - `NetImage.evict(url)` removes the image from the disk and memory caches
   and every decoded size from the `ImageCache`, and reloads shown images.
-  Wait for it before you set another `NetImage.defaultCache`: the setter
-  closes the cache that it replaces.
+  A cache that closes right after the call, also when the call is not
+  waited for (the setter of `NetImage.defaultCache` closes the cache that
+  it replaces), removes the image before it closes (see `close` in
+  `net_cache`).
 - `NetImage.clearAll()` removes everything (and treats the images of
   authorized requests as `NetImage.clearAuthorized()` does: see
   [Signing out](#signing-out)).

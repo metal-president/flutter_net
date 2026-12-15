@@ -78,13 +78,30 @@ void main() {
     });
   }
 
-  test('a removeWhere right before a close fails as closed, and the '
-      'response is there when the store is opened next', () async {
+  test('what a removeWhere removed right before a close is gone when the '
+      'store is opened next', () async {
     final cache = await withTheResponseOfA();
     final removing = cache.removeWhere((entry) => true);
     final closing = cache.close();
-    await expectLater(removing, throwsStateError);
+    expect(await removing, 1);
     await closing;
-    expect(await atTheNextStart(), 200);
+    expect(await atTheNextStart(), 504);
+  });
+
+  test('a sign-out that reads a response and right after, without waiting, '
+      'removes and closes: what it removed is gone when the store is opened '
+      'next', () async {
+    final cache = await withTheResponseOfA();
+    // Its body is not stored yet when the call returns.
+    final read = await cache.get(
+      Uri.parse('https://example.com/api/session'),
+      headers: {'authorization': 'Bearer A'},
+    );
+    expect(read.statusCode, 200);
+    final removing = cache.remove(url);
+    final closing = cache.close();
+    expect(await removing, 1);
+    await closing;
+    expect(await atTheNextStart(), 504);
   });
 }

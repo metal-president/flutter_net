@@ -378,10 +378,11 @@ user or that removal: a header does not mark it. `remove` and `clear` do
 not stop a request of that kind whose body is still arriving: its
 response is stored when it ends. Cancel such requests first
 (`abortTrigger`), or remove again once they have ended; a `cacheKey` for
-each user needs neither. Wait for these calls before you close the
-cache: followed by `close` in the same turn, a `remove` can leave some of
-the responses of its URL or fail with a `StateError`, and a `removeWhere`
-fails with a `StateError` and removes nothing.
+each user needs neither. `close` waits for the `remove` and
+`removeWhere` calls in progress before it closes the store, also for
+those called right before it in the same turn and not waited for, for
+5 seconds at most: one that has not ended then stops, and returns what
+it removed, with a warning in the log.
 
 ## Freshness and retention
 

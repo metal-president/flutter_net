@@ -50,6 +50,15 @@
   Before, the other tab went on showing those images, and its
   `ImageCache` kept them, until it signed out itself or was loaded
   again.
+- `NetImage.evict` that is not waited for, right before the cache that
+  it removes from closes (the setter of `NetImage.defaultCache` closes
+  the cache that it replaces, or the app closes a cache itself), removes
+  the image before that cache closes: it asks every cache in the turn of
+  the call, and `close` waits for the removal (see `net_cache` 0.2.1).
+  Before, such an `evict` failed with a `StateError` and removed nothing
+  while the body of a response that was read was not stored yet, and it
+  failed so for the memory cache whenever the app closed that cache in
+  the same turn (it asked the caches one after the other).
 - `NetImage.configure` takes `onCacheError`, called with the errors of
   the default caches that fail no load: those that their `NetCache` gives
   its `onError`, and those that the store of the default disk cache gives

@@ -391,6 +391,25 @@ class NetCache {
   /// [_clearsMayBeDone]).
   int _clearsRunning = 0;
 
+  /// The [remove] and [removeWhere] calls in progress, which [close] waits
+  /// for before it closes the store (see [_startRemoval]).
+  final _removalsInProgress = <Future<void>>{};
+
+  /// The removals of single entries in progress, by id: another removal
+  /// of the same entry waits for it (see [_removeOnce]).
+  final _removingIds = <String, Future<void>>{};
+
+  /// How many removals of single entries ended while a removal that counts
+  /// ran ([remove], [removeWhere], [clearAuthorized]), and, for each entry
+  /// that one of them removed, that number when it did: a removal that
+  /// listed the entry before that does not count it (see [_removeOnce]).
+  /// Forgotten once none of them runs.
+  int _entryRemovals = 0;
+  final _removedAt = <String, int>{};
+
+  /// How many removals that count run (see [_entryRemovals]).
+  int _countingRemovals = 0;
+
   /// Tells [store] ([CacheStore.clearsDone]) that the removals of the
   /// cache ended and that the cache keeps nothing that it could not
   /// remove, so that a store that marks them on its storage (a
@@ -3169,7 +3188,11 @@ class NetCache {
 
   /// Removes the stored responses for [target]: every variant of its key
   /// and, when [target] is a URL, the entries downloaded from that URL
-  /// under another key. Returns how many entries were removed. (Called
+  /// under another key. Returns how many entries this call removed: an
+  /// entry that another removal ([remove], [removeWhere],
+  /// [clearAuthorized]) removes at the same time counts in one of them
+  /// only. A [close] that comes meanwhile, also right after the call in
+  /// the same turn, waits for it (see [close]). (Called
   /// while a [clear] runs, the number returned and the number of changes
   /// that [updates] receives depend on how far the clear has come; the two
   /// calls together leave none of these entries.) A request for [target]
@@ -3177,16 +3200,21 @@ class NetCache {
   /// it first, or call this again then.
   Future<int> remove(Object target) async {
     _checkOpen();
-    // Only when a body waits to be stored: with nothing to wait for, an
-    // await here still gives the turn back to the caller and runs the rest
-    // of this method in a microtask, so the synchronous part of a close()
-    // called right after this method would come before the check below
-    // (the call would fail as closed, and remove nothing).
+    final removal = _startRemoval();
+    try {
+      return await _remove(target);
+    } finally {
+      _endRemoval(removal);
+    }
+  }
+
+  Future<int> _remove(Object target) async {
+    // Only when a body waits to be stored: with nothing to wait for, the
+    // removal starts in the turn of the call.
     if (_commitsWait) {
       // All of them: a URL removes the entries stored under other keys too.
+      // A close that comes meanwhile waits for them, and then for this.
       await _afterCommits('remove');
-      // The cache may have closed meanwhile.
-      _checkOpen();
     }
     final key = keyFor(target);
     final url = switch (target) {
@@ -3226,7 +3254,10 @@ class NetCache {
   }
 
   /// Removes every entry for which [test] returns true. Returns how many
-  /// were removed.
+  /// this call removed: an entry that another removal removes at the same
+  /// time counts in one of them only (see [remove]). A [close] that comes
+  /// meanwhile, also right after the call in the same turn, waits for it
+  /// (see [close]).
   ///
   /// It leaves out, and does not give [test], a stored response that a
   /// sign-out could not remove: such a response is not returned, and its
@@ -3236,14 +3267,23 @@ class NetCache {
   /// between slices.
   Future<int> removeWhere(bool Function(CacheEntry entry) test) async {
     _checkOpen();
+    final removal = _startRemoval();
+    try {
+      return await _removeWhere(test);
+    } finally {
+      _endRemoval(removal);
+    }
+  }
+
+  Future<int> _removeWhere(bool Function(CacheEntry entry) test) async {
+    // A close that comes meanwhile waits for these, and then for this.
     if (!await _afterCommits('removeWhere')) {
       // None of the responses that it did not wait for is stored: [test]
       // cannot be asked about them.
       _cacheGeneration++;
       await _afterSuperseding(true);
     }
-    // The cache may have closed meanwhile.
-    _checkOpen();
+    final listedAt = _entryRemovals;
     final ids = await _guardStore(
       () => _store.findIds((_) => true),
       const <String>[],
@@ -3252,9 +3292,12 @@ class NetCache {
     var removed = 0;
     final watch = Stopwatch()..start();
     for (final id in ids) {
+      // Not once the store closes (a close that did not wait longer).
+      if (_storeClosing) break;
       if (watch.elapsedMicroseconds > 500) {
         await yieldSlice(watch);
         watch.reset();
+        if (_storeClosing) break;
       }
       final entry = await _guardStore(
         () => _store.get(id),
@@ -3264,8 +3307,9 @@ class NetCache {
       // Not one that a sign-out could not remove: it is not returned, and
       // its removal is tried again at the next flush (see _leftovers).
       if (entry == null || _isLeftover(entry) || !test(entry)) continue;
-      await _removeEntry(entry.id, entry.key, emit: true);
-      removed++;
+      if (await _removeEntry(entry.id, entry.key, listedAt, emit: true)) {
+        removed++;
+      }
     }
     endSlice(watch);
     return removed;
@@ -3278,6 +3322,7 @@ class NetCache {
     required bool emitEach,
   }) async {
     final keys = <String, String>{};
+    final listedAt = _entryRemovals;
     final ids = await _guardStore(
       () => _store.findIds((entry) {
         // Not one that a sign-out could not remove (see removeWhere).
@@ -3293,24 +3338,86 @@ class NetCache {
     );
     final removed = <String>[];
     for (final id in ids) {
+      if (_storeClosing) break;
       final key = keys[id]!;
-      await _removeEntry(id, key, emit: emitEach);
-      removed.add(key);
+      if (await _removeEntry(id, key, listedAt, emit: emitEach)) {
+        removed.add(key);
+      }
     }
     return removed;
   }
 
-  Future<void> _removeEntry(String id, String key, {required bool emit}) async {
-    await _guardStore(() => _store.remove(id), null, 'update the cache');
+  /// Removes the entry with [id] and [key], listed when [_entryRemovals]
+  /// was [listedAt] (see [_removeOnce]), and returns whether this removed
+  /// it.
+  Future<bool> _removeEntry(
+    String id,
+    String key,
+    int listedAt, {
+    required bool emit,
+  }) async {
+    final removed = await _guardStore(
+      () => _removeOnce(id, listedAt),
+      false,
+      'update the cache',
+    );
     _negative.remove(key);
-    if (emit) {
+    if (removed && emit) {
       _emit(CacheChange(key: key, type: CacheChangeType.invalidated));
     }
+    return removed;
+  }
+
+  /// Notes that a [remove] or a [removeWhere] runs (see
+  /// [_removalsInProgress]): in the turn of the call, so that a [close]
+  /// that follows it in the same turn waits for it.
+  Completer<void> _startRemoval() {
+    final removal = Completer<void>();
+    _removalsInProgress.add(removal.future);
+    _countingRemovals++;
+    return removal;
+  }
+
+  void _endRemoval(Completer<void> removal) {
+    _removalsInProgress.remove(removal.future);
+    removal.complete();
+    _endCountingRemoval();
+  }
+
+  void _endCountingRemoval() {
+    if (--_countingRemovals == 0) _removedAt.clear();
+  }
+
+  /// Removes the entry with [id] from the store, for a removal that
+  /// listed it when [_entryRemovals] was [listedAt], and returns whether
+  /// this removed it: not when another removal did since then (this waits
+  /// for one that is at it), so that removals at the same time count each
+  /// entry once. Throws what the store throws, and a [StateError] once the
+  /// store closes.
+  Future<bool> _removeOnce(String id, int listedAt) async {
+    var other = _removingIds[id];
+    while (other != null) {
+      await other;
+      other = _removingIds[id];
+    }
+    if ((_removedAt[id] ?? -1) >= listedAt) return false;
+    if (_storeClosing) throw StateError('The store is closed.');
+    final removal = _store.remove(id);
+    final ended = removal.then<void>((_) {}, onError: (Object _) {});
+    _removingIds[id] = ended;
+    try {
+      await removal;
+    } finally {
+      if (identical(_removingIds[id], ended)) _removingIds.remove(id)?.ignore();
+    }
+    if (_countingRemovals > 0) _removedAt[id] = _entryRemovals++;
+    return true;
   }
 
   /// Removes the responses stored from authorized requests (see
   /// [isAuthorized]). Returns how many entries it removed (not one that
-  /// the store could not remove: see below), with the responses of
+  /// the store could not remove: see below, nor one that a [remove] or a
+  /// [removeWhere] removed at the same time), with the responses of
   /// authorized requests that were read and are not stored yet (see
   /// [clearAuthorizedKeys]). [updates]
   /// receives one [CacheChangeType.cleared] change with
@@ -3462,11 +3569,13 @@ class NetCache {
     _checkOpen();
     if (shared) return (const <String>[], 0);
     _clearsRunning++;
+    _countingRemovals++;
     final (List<String>, int) result;
     try {
       result = await _clearAuthorizedRunning();
     } finally {
       _clearsRunning--;
+      _endCountingRemoval();
     }
     await _clearsMayBeDone();
     return result;
@@ -3516,15 +3625,17 @@ class NetCache {
       final before = elsewhere
           ? null
           : await _beforeClear(CacheClearScope.authorized);
-      final tried = await _removeAuthorized(left);
+      final counted = <String>{};
+      final tried = await _removeAuthorized(left, counted: counted);
       final removed = tried.values.toList();
-      // The entries removed, and the responses not stored yet of the keys
-      // that have none of them (one per key, as in the keys returned).
+      // The entries removed (not those that another removal removed at
+      // the same time), and the responses not stored yet of the keys that
+      // have none of them (one per key, as in the keys returned).
       final removedKeys = <String>{};
       for (final MapEntry(key: id, value: key) in tried.entries) {
         if (left.ids.containsKey(id)) continue;
         removedKeys.add(key);
-        count++;
+        if (counted.contains(id)) count++;
       }
       count += notStored.where((key) => !removedKeys.contains(key)).length;
       // What is left replaces what earlier removals left: this one tried
@@ -3553,10 +3664,13 @@ class NetCache {
   /// it tried to remove, by their ids, also of those that the store could
   /// not remove: these, and the parts and the leftovers that it could not
   /// remove, are noted in [left], with the first failure, instead of going
-  /// to [onError].
+  /// to [onError]. The ids of the listed ones that it removed, and that
+  /// no other removal removed at the same time (see [_removeOnce]), go to
+  /// [counted].
   Future<Map<String, String>> _removeAuthorized(
     _Leftovers left, {
     bool onlyLeftovers = false,
+    Set<String>? counted,
   }) async {
     final tried = <String, String>{};
     final triedParts = <String>{};
@@ -3581,6 +3695,7 @@ class NetCache {
       if (_storeClosing) return tried;
       final keys = <String, String>{};
       var ids = const <String>[];
+      final listedAt = _entryRemovals;
       try {
         ids = await _store.findIds((entry) {
           if (!entry.authorized) return false;
@@ -3594,7 +3709,9 @@ class NetCache {
       for (final id in ids) {
         if (_storeClosing) return tried;
         final key = keys[id]!;
-        await _removeLeftover(id, key, left);
+        if (await _removeLeftover(id, key, left, listedAt: listedAt)) {
+          counted?.add(id);
+        }
         tried[id] = key;
       }
     }
@@ -3631,16 +3748,25 @@ class NetCache {
 
   /// Removes the entry with [id] and [key]. When the store fails to, notes
   /// it in [left]; when it does, it is no longer a leftover (see
-  /// [_leftovers]).
-  Future<void> _removeLeftover(String id, String key, _Leftovers left) async {
+  /// [_leftovers]). Returns whether this removed it: with [listedAt], when
+  /// it was listed (see [_removeOnce]), not when another removal did since
+  /// then.
+  Future<bool> _removeLeftover(
+    String id,
+    String key,
+    _Leftovers left, {
+    int? listedAt,
+  }) async {
     _negative.remove(key);
+    final bool removed;
     try {
-      await _store.remove(id);
+      removed = await _removeOnce(id, listedAt ?? _entryRemovals);
     } on Object catch (error, stack) {
       if (_failedRemoval(left, error, stack)) left.ids[id] = key;
-      return;
+      return false;
     }
     _leftovers.remove(id);
+    return removed;
   }
 
   /// Removes the part of an interrupted download for [key], like
@@ -4956,9 +5082,14 @@ class NetCache {
   /// whole are still stored: it waits up to 5 seconds for them before it
   /// closes the store, and those not stored by then are dropped.
   ///
-  /// Wait for your own calls in progress ([remove], [removeWhere] and the
+  /// Before it closes the store, it waits, within the same 5 seconds, for
+  /// the [remove] and [removeWhere] calls in progress, also those called
+  /// right before it and not waited for: what they remove is removed
+  /// before the store closes, which writes it. One that has not ended by
+  /// then stops, and returns what it removed, with a warning in the log.
+  /// Wait for your other calls in progress ([put], [entries] and the
   /// like) before you call this: one that is still at work may fail with
-  /// a [StateError], and what it removes once a `DiskStore` began to
+  /// a [StateError], and what it changes once a `DiskStore` began to
   /// write for the last time (while it writes, or afterwards, while it
   /// waits for its files to be deleted) may not be written (see
   /// `DiskStore.close`).
@@ -5081,6 +5212,20 @@ class NetCache {
         );
         break;
       }
+    }
+    // The removals called before this ([remove], [removeWhere], also in
+    // the same turn, not waited for) remove what they list before the
+    // store closes, and the store writes it when it closes. Within the
+    // limit: once the store closes, they stop, and return what they
+    // removed.
+    if (_removalsInProgress.isNotEmpty &&
+        !await _within(limit, Future.wait([..._removalsInProgress]))) {
+      _log(
+        LogLevel.warning,
+        'close did not wait longer than 5 s for the removals in progress '
+        '(remove, removeWhere): what they did not remove may still be '
+        'stored',
+      );
     }
     await _writeLock.run(() async {
       // What sign-outs could not remove, once more before the store
@@ -5401,6 +5546,7 @@ class NetCache {
     // stored after this ([superseded]: the caller saw to it).
     if (!superseded) await _afterSuperseding(_supersede(key));
     // Not one that a sign-out could not remove (see removeWhere).
+    final listedAt = _entryRemovals;
     final variants = _withoutLeftovers(
       await _guardStore(
         () => _store.variants(key),
@@ -5408,16 +5554,22 @@ class NetCache {
         'read the cache',
       ),
     );
+    var removed = 0;
     for (final variant in variants) {
-      await _guardStore(
-        () => _store.remove(variant.id),
-        null,
+      if (_storeClosing) break;
+      if (await _guardStore(
+        () => _removeOnce(variant.id, listedAt),
+        false,
         'update the cache',
-      );
+      )) {
+        removed++;
+      }
     }
-    if (!_leftoverPartials.contains(key)) await _removePartial(key);
-    if (variants.isNotEmpty) _emit(CacheChange(key: key, type: type));
-    return variants.length;
+    if (!_storeClosing && !_leftoverPartials.contains(key)) {
+      await _removePartial(key);
+    }
+    if (removed > 0) _emit(CacheChange(key: key, type: type));
+    return removed;
   }
 
   _RememberedError? _rememberedError(String key) {

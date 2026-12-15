@@ -92,11 +92,6 @@ abstract class RulesPlatform {
   Future<void> tearDown() async {}
 }
 
-/// A test that fails until [work]: skipped meanwhile
-/// (`dart test --run-skipped` runs it). No test is left with it when the
-/// version is published.
-String? pending(String work) => 'Fails until $work';
-
 const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
 
@@ -818,7 +813,6 @@ void defineSignOutRules(RulesPlatform platform) {
   group('${platform.name}, the count that a removal returns:', () {
     late _World world;
     final urls = [for (final use in _uses.take(3)) use.url];
-    final overlap = pending('removals that overlap are handled');
 
     setUp(() async {
       world = _World(platform, _layers.first)..open();
@@ -875,7 +869,7 @@ void defineSignOutRules(RulesPlatform platform) {
         await both(cache.remove(urls[0]), cache.remove(urls[0]), left: 3),
         1,
       );
-    }, skip: overlap);
+    });
 
     test('two calls of removeWhere at once count each response '
         'once', () async {
@@ -888,7 +882,19 @@ void defineSignOutRules(RulesPlatform platform) {
         ),
         3,
       );
-    }, skip: overlap);
+    });
+
+    test('clearAuthorized and a removeWhere at once count each response '
+        'once', () async {
+      final cache = world.cache;
+      expect(
+        await both(
+          cache.clearAuthorized(),
+          cache.removeWhere((entry) => entry.authorized),
+        ),
+        3,
+      );
+    });
 
     test('a removeWhere and a remove at once count each response '
         'once', () async {

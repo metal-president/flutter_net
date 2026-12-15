@@ -639,12 +639,16 @@ class NetImage extends StatefulWidget {
 
   /// Removes the image at [target] (a URL or a cache key) from the caches
   /// and from Flutter's `ImageCache`, including every decoded size, and
-  /// reloads the `NetImage` widgets showing it.
+  /// reloads the `NetImage` widgets showing it. It asks every cache in
+  /// the turn of the call: one that closes right after the call (the
+  /// setter of [defaultCache] closes the cache that it replaces) removes
+  /// before it closes.
   static Future<void> evict(String target, {NetCache? cache}) async {
     final key = NetCache.keyOf(target);
-    for (final c in _caches(cache)) {
-      await c.remove(target);
-    }
+    // From every cache in the turn of the call: a cache that the app
+    // closes right after the call (without waiting for it) removes before
+    // it closes.
+    await Future.wait([for (final c in _caches(cache)) c.remove(target)]);
     NetImageRegistry.evictVariants(key);
     for (final client in NetImageRegistry.clientsOf(key)) {
       client.reload(keepShown: false);
