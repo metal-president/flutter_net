@@ -154,8 +154,9 @@ abstract class CacheStore {
   /// [beforeClear] have ended, the cache had the store write them
   /// ([flush]), and the cache keeps nothing that it could not remove: at
   /// the end of `NetCache.clearAuthorized` and `NetCache.clear` (unless
-  /// another one is running), and of `NetCache.flush` and `NetCache.close`.
-  /// It can come when nothing was removed too.
+  /// another one is running), and of `NetCache.flush` and `NetCache.close`
+  /// (before it calls [close]; never after). It can come when nothing was
+  /// removed too.
   ///
   /// For a store that marks a removal on its storage, so that the next
   /// start does it again when the app ends before the removal is written

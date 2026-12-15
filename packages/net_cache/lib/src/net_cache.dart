@@ -417,8 +417,12 @@ class NetCache {
   /// [clearAuthorized] or [clear] is running ([closing] counts none: close
   /// waited for their removals), or a sign-out left something (see
   /// [_leftovers]). (A `DiskStore` keeps the mark of a [clear] that failed
-  /// until it emptied its entries.)
+  /// until it emptied its entries.) Not once [close] began to close the
+  /// store: that store is asked nothing more (a sign-out whose write of
+  /// the store ends after that; [close] told the store before it closed
+  /// it, or did not, when its limit was over).
   Future<void> _clearsMayBeDone({bool closing = false}) async {
+    if (_storeClosing) return;
     if (!closing && _clearsRunning > 0) return;
     if (_hasLeftovers) return;
     await _guardStore(_store.clearsDone, null, 'write the cache');

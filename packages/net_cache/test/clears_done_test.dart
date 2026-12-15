@@ -108,6 +108,17 @@ void main() {
     expect(store.events[store.events.length - 2], 'clearsDone');
   });
 
+  test('a sign-out whose write ends after the cache closed the store asks '
+      'that store nothing more', () async {
+    final hold = store.holdFlush = Completer<void>();
+    final signOut = cache.clearAuthorized();
+    await cache.close();
+    expect(store.events, ['beforeClear authorized', 'clearsDone', 'close']);
+    hold.complete();
+    await signOut;
+    expect(store.events, ['beforeClear authorized', 'clearsDone', 'close']);
+  });
+
   for (final (name, memoryMaxBytes, authorized) in [
     ('the memory layer', 1 << 20, AuthorizedStorage.store),
     (
@@ -172,6 +183,9 @@ final class _Marking extends CacheStore {
   /// When set, [beforeClear] waits for it.
   Completer<void>? holdBeforeClear;
 
+  /// When set, [flush] waits for it.
+  Completer<void>? holdFlush;
+
   /// Whether the removals of entries fail.
   var refuseRemovals = false;
 
@@ -197,7 +211,7 @@ final class _Marking extends CacheStore {
   Duration? get maxUnusedAge => null;
 
   @override
-  Future<void> flush() async {}
+  Future<void> flush() async => holdFlush?.future;
 
   @override
   Future<void> close() async => events.add('close');
