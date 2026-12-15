@@ -4766,9 +4766,66 @@ final class DiskStore extends CacheStore {
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;
   /// a `close` called during that returns once the lock file is closed.
+  ///
+  /// A later call returns when the first one does, once the directory is
+  /// released. It waits 10 seconds at most, with a warning in the log, and
+  /// returns then while the first call goes on (a close that writes a large
+  /// index or deletes many files on a slow disk, or a first call made under
+  /// the fake clock of a test that no longer runs, which does not end). A
+  /// call made from within the first one, or from a timer or future that
+  /// code it runs started (an `onLog`, for example), returns at once, as
+  /// before.
   @override
   Future<void> close() async {
-    if (_closed) return;
+    if (_closeEnded || Zone.current[_closingKey] != null) return;
+    if (_closing) return _afterFirstClose();
+    try {
+      await runZoned(_closeOnce, zoneValues: {_closingKey: true});
+    } finally {
+      _closeEnded = true;
+      for (final waiter in _closeWaiters) {
+        waiter.complete();
+      }
+      _closeWaiters.clear();
+    }
+  }
+
+  /// Whether the first call of [close] ended.
+  bool _closeEnded = false;
+
+  /// The key of the zone of the first call of [close], of this store (the
+  /// first call of another one, made within it, has its own): a call made
+  /// within it does not wait for it.
+  final _closingKey = Object();
+
+  /// The later calls of [close] that wait for the first one.
+  final _closeWaiters = <Completer<void>>[];
+
+  /// A later call of [close]: it waits for the first one in its own zone
+  /// (the future of the first one completes in the zone of that call,
+  /// which may be the fake clock of a test that no longer runs), within 10
+  /// seconds.
+  Future<void> _afterFirstClose() async {
+    final waiter = Completer<void>();
+    _closeWaiters.add(waiter);
+    final timer = Timer(const Duration(seconds: 10), () {
+      if (waiter.isCompleted) return;
+      _closeWaiters.remove(waiter);
+      // Before the log, which may throw.
+      waiter.complete();
+      _warn(
+        'close did not wait longer than 10 s for the close called before '
+        'it, which goes on',
+      );
+    });
+    try {
+      await waiter.future;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  Future<void> _closeOnce() async {
     _closing = true;
     final ready = _ready;
     // A store that never opened is closed at once: an operation that came

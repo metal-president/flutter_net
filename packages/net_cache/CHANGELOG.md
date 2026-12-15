@@ -212,6 +212,13 @@
   interrupted downloads took those parts on, although it tried again to
   delete their files at the next `flush` or `close`: a download continued
   from one could fail. It no longer takes them on.
+- A second `close` of a `NetCache` or a `DiskStore` returned at once while
+  the first one was still closing the store: an app that waited for it,
+  and then opened the same directory (after another part of the app
+  closed the cache without waiting, for example), found the directory
+  still held, and the new store worked in memory or threw. A later call
+  now returns when the first one does, once the directory is released
+  (see Behaviour changes). Since 0.1.0.
 
 ### New
 
@@ -330,6 +337,15 @@
   opening threw, for a store without `fallbackToMemory` that could not
   open its directory. It still throws a `StateError` once the store is
   closed.
+- A call of `close` on a `NetCache` or a `DiskStore` whose first call has
+  not ended waits for it (see Fixes), 10 seconds at most: then it logs a
+  warning and returns while the first one goes on. A call made from
+  within the first one, or from a timer or future that code it runs
+  started (a store that closes its cache when it closes, `onError`,
+  `onLog`), returns at once, as before. A listener of
+  `NetCache.updates` that awaits `close` inside an `await for` loop over
+  `updates`, while another call closes the cache, waits the 10 seconds:
+  the first call, which closes that stream, waits for that listener.
 
 ### Changes
 

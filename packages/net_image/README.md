@@ -284,7 +284,10 @@ NetImage(url, cache: avatars);
 ```
 
 `NetImage.defaultCache` can be replaced, and `NetImage.createCache` makes
-a cache with the image defaults.
+a cache with the image defaults. A cache of your own on the directory
+of the cache it replaces can use that directory once you awaited the
+`close` of the replaced cache, which waits for the close that the
+replacement started.
 
 When the user signs out, clear a cache of your own through `NetImage`
 too: see [Signing out](#signing-out).

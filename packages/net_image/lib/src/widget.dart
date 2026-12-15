@@ -448,7 +448,10 @@ class NetImage extends StatefulWidget {
   /// heuristic freshness for images and 2 retries (see [configure]). On
   /// the web it keeps images in memory, or with `webPersistentCache` in
   /// IndexedDB (50 MB). Created on first use; may be replaced, which
-  /// closes the previous one.
+  /// closes the previous one. A cache of your own on the directory of the
+  /// previous one can use that directory once you awaited the `close` of
+  /// the previous one, which waits for the close that the replacement
+  /// started.
   static NetCache get defaultCache => NetImageGlobals.diskCache;
 
   static set defaultCache(NetCache cache) {

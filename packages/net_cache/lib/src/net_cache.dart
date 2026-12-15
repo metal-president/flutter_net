@@ -5304,6 +5304,19 @@ class NetCache {
   /// whole are still stored: it waits up to 5 seconds for them before it
   /// closes the store, and those not stored by then are dropped.
   ///
+  /// A later call returns when the first one does: once it returns, the
+  /// store is closed (a `DiskStore` released its directory), whichever
+  /// call the app waits for. It waits 10 seconds at most, with a warning in
+  /// the log, and returns then while the first call goes on (a store that
+  /// takes longer to close, or a first call made under the fake clock of a
+  /// test that no longer runs, which does not end). A call made from within
+  /// the first one, or from a timer or future that code it runs started (a
+  /// store that closes its cache when it closes, [onError], an `onLog`),
+  /// returns at once, as before. One that the first call waits for does not
+  /// end before the 10 seconds either: a listener of [updates] that awaits
+  /// this inside an `await for` loop over [updates] holds the stream that
+  /// the first call closes.
+  ///
   /// Before it closes the store, it waits, within the same 5 seconds, for
   /// the [remove] and [removeWhere] calls in progress, also those called
   /// right before it and not waited for: what they remove is removed
@@ -5349,7 +5362,57 @@ class NetCache {
   /// failed; and of a [put] or [putStream] that waited for the lock when
   /// the cache closed.
   Future<void> close() async {
-    if (_closed) return;
+    if (_closeEnded || Zone.current[_closingKey] != null) return;
+    if (_closed) return _afterFirstClose();
+    try {
+      await runZoned(_closeOnce, zoneValues: {_closingKey: true});
+    } finally {
+      _closeEnded = true;
+      for (final waiter in _closeWaiters) {
+        waiter.complete();
+      }
+      _closeWaiters.clear();
+    }
+  }
+
+  /// Whether the first call of [close] ended.
+  bool _closeEnded = false;
+
+  /// The key of the zone of the first call of [close], of this cache (the
+  /// first call of another one, made within it, has its own): a call made
+  /// within it does not wait for it.
+  final _closingKey = Object();
+
+  /// The later calls of [close] that wait for the first one.
+  final _closeWaiters = <Completer<void>>[];
+
+  /// A later call of [close]: it waits for the first one in its own zone
+  /// (the future of the first one completes in the zone of that call,
+  /// which may be the fake clock of a test that no longer runs), within 10
+  /// seconds: longer than the 5 seconds that the first one waits for the
+  /// work in progress before it closes the store.
+  Future<void> _afterFirstClose() async {
+    final waiter = Completer<void>();
+    _closeWaiters.add(waiter);
+    final timer = Timer(const Duration(seconds: 10), () {
+      if (waiter.isCompleted) return;
+      _closeWaiters.remove(waiter);
+      // Before the log, which may throw.
+      waiter.complete();
+      _log(
+        LogLevel.warning,
+        'close did not wait longer than 10 s for the close called before '
+        'it, which goes on',
+      );
+    });
+    try {
+      await waiter.future;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  Future<void> _closeOnce() async {
     _closed = true;
     _closing.complete();
     unawaited(_clearsElsewhere.cancel());

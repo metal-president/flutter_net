@@ -1,6 +1,12 @@
 ## 0.2.1
 
 - Requires `net_cache` 0.2.1.
+- A cache of the app that opens the directory of a default cache that
+  setting `NetImage.defaultCache` replaced can use it once the app has
+  awaited the `close` of the cache it replaced: since `net_cache` 0.2.1
+  that call waits for the close that the setter started. Before, it
+  returned at once, and the new cache found the directory held, and
+  worked in memory or threw.
 - The default disk cache, first used before a binding of Flutter exists
   and without a `cacheDirectory` from `NetImage.configure`, works in
   memory only until a binding exists, where the lookup of its directory
