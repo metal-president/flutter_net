@@ -73,6 +73,16 @@
   `clearAuthorized` told nothing, and a `clear` gave the `onError` of
   the store an error without `incompleteClear`; the next start of the
   app could continue that download, for the next user too.
+- A sign-out with a `DiskStore` that cannot delete the body files of the
+  responses that it removes is told: `clearAuthorized` gives `onError`
+  one `incompleteClear`, with their number, and a `clear` gives the
+  `onError` of the store an `incompleteClear`. No entry names those
+  files, so none of them is returned; the store tries again to delete
+  them when the app calls `flush` and when it closes, and deletes them
+  when it opens next. The count that `clearAuthorized` returns is that
+  of the responses it removed, as before. Before, `clearAuthorized` told
+  nothing, and a `clear` gave the `onError` of the store an error
+  without `incompleteClear`.
 - A `DiskStore` deletes again, at `clearAuthorized` and `clear` of the
   cache, the files of the parts of interrupted downloads that it removed
   before (with `remove`, a `clear`, a response that took the place of a

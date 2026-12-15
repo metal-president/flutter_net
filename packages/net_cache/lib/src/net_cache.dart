@@ -3365,7 +3365,12 @@ class NetCache {
   /// the device (see the README for the limits after a power loss), and
   /// waits for the files of the removed entries to be deleted, so that an
   /// app that ends right afterwards does not find those responses at its
-  /// next start. When that fails (a full disk, or a directory whose owner file
+  /// next start. Body files that a `DiskStore` cannot delete then give
+  /// [onError] one [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear], with their number (see
+  /// `CacheStore.clearsDone`): no entry names them, and the store deletes
+  /// them when it opens next. When the flush fails (a full disk, or a
+  /// directory whose owner file
   /// cannot be read, for example), the error goes to [onError] like other
   /// failures of the store (when a flush that the store had started by
   /// itself met the failure first, the `onError` of the store gets it

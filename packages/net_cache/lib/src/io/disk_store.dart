@@ -313,6 +313,12 @@ final class DiskStore extends CacheStore {
   /// did not come): [_markFile] stays until it has.
   bool _clearPending = false;
 
+  /// The files of the entries of authorized requests that the store
+  /// dropped since a [beforeClear] and has not deleted yet, until
+  /// [clearsDone] tells of those that it could not delete; null when no
+  /// [beforeClear] came since.
+  Set<String>? _removedFiles;
+
   /// The deletion of [_sweepDirectory] in progress, if any.
   Future<void>? _sweeping;
 
@@ -1080,13 +1086,13 @@ final class DiskStore extends CacheStore {
         'interrupted downloads when the app calls flush, at a sign-out and '
         'when it closes; while one is left, the next start of the app may '
         'continue that download';
-    // A part that is left may be continued, for the next user too: the
-    // clear is not complete. The files that no entry names are not
-    // returned.
-    final partial = '${_path('partial')}${Platform.pathSeparator}';
-    final error = _pendingDeletes.any((path) => path.startsWith(partial))
-        ? NetCacheStoreException.incompleteClear(message, CacheClearScope.all)
-        : NetCacheStoreException(message);
+    // Not complete: a part that is left may be continued, for the next
+    // user too; the files that no entry names are not returned, and stay
+    // on the disk until the next start.
+    final error = NetCacheStoreException.incompleteClear(
+      message,
+      CacheClearScope.all,
+    );
     logMessage(
       enabled: logLevel,
       handler: onLog,
@@ -1374,8 +1380,10 @@ final class DiskStore extends CacheStore {
     }
 
     _entries.clear();
-    // The removal of a clear is in memory now.
+    // The removal of a clear is in memory now; it tells of the files that
+    // it leaves itself.
     _clearPending = false;
+    _removedFiles?.clear();
     _replacedFiles.clear();
     _deleteQueue.clear();
     await _deleting;
@@ -2321,9 +2329,11 @@ final class DiskStore extends CacheStore {
     try {
       await _retry('delete', file.path, file.delete);
       _pendingDeletes.remove(file.path);
+      _removedFiles?.remove(file.path);
       _deletedOwn(file.path);
     } on PathNotFoundException catch (error, stack) {
       _pendingDeletes.remove(file.path);
+      _removedFiles?.remove(file.path);
       _deletedOwn(file.path);
       _logDelete(file.path, error, stack);
     } on FileSystemException catch (error, stack) {
@@ -2428,9 +2438,17 @@ final class DiskStore extends CacheStore {
   }
 
   Future<void> _drop(String id) async {
+    final removed = _removedFiles;
+    final pos = removed == null ? null : _entries.find(id);
+    final authorized = pos != null && _entries.authorizedAt(pos);
     final files = _unindex(id);
     if (files == null) return;
     _record(_sealed(_deletePayload(id)));
+    if (authorized) {
+      removed!
+        ..add(files.$1.path)
+        ..add(files.$2.path);
+    }
     _deleteLater(files.$1);
     _deleteLater(files.$2);
     // Also the files of the versions before, which stay until the index
@@ -3678,6 +3696,7 @@ final class DiskStore extends CacheStore {
       Object? markFailure;
       StackTrace? markStack;
       if (scope == CacheClearScope.all) _clearPending = true;
+      _removedFiles ??= {};
       try {
         await _mark(scope);
       } on FileSystemException catch (error, stack) {
@@ -3767,11 +3786,34 @@ final class DiskStore extends CacheStore {
   /// partial body left to delete. Behind a store that wraps this one and
   /// does not pass this call on, the file stays until the next start, which
   /// removes that scope again.
+  ///
+  /// Throws a [NetCacheStoreException] whose
+  /// [NetCacheStoreException.incompleteClear] is set when files of the
+  /// entries of authorized requests that the store removed since
+  /// [beforeClear] could not be deleted: no entry names them, so none is
+  /// returned, and the store deletes them when it opens next (it tries
+  /// again when the app calls [flush], and when it closes). Once for those
+  /// files.
   @override
   Future<void> clearsDone() async {
-    if (_closed || _marked == null) return;
-    _markMayGo = true;
-    await _unmarkIfDone();
+    if (_closed) return;
+    final removed = _removedFiles;
+    _removedFiles = null;
+    if (_marked != null) {
+      _markMayGo = true;
+      await _unmarkIfDone();
+    }
+    if (removed == null || removed.isEmpty) return;
+    await _deleting;
+    final left = removed.where(_pendingDeletes.contains).length;
+    if (left == 0) return;
+    throw NetCacheStoreException.incompleteClear(
+      'After a sign-out or a clear, $left files of the disk cache in '
+      '${directory.path} could not be deleted. No entry names them any '
+      'more, so none of them is returned; they are deleted when the store '
+      'is opened next',
+      CacheClearScope.authorized,
+    );
   }
 
   /// When the store opens and finds [_markFile] (an earlier run ended

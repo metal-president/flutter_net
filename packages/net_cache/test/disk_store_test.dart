@@ -4353,7 +4353,8 @@ void main() {
           final since = Uri.parse('https://example.com/since');
           await cache.getBytes(since);
           await cache.flush();
-          expect(errors, isEmpty);
+          // The files of A that could not be deleted are told once.
+          expect(errors, [_bodiesLeft]);
           final next = nextStart();
           expect(await forB(next), everyElement(504));
           expect(await forB(next, [public, since]), [200, 200]);
@@ -6835,14 +6836,14 @@ void main() {
             await cache.flush();
             expect(DiskStore.debugAppendOnly, isNull);
             expect(errors, hasLength(1));
-            // Later: only the deletes fail, and the sign-out has nothing to
-            // tell.
+            // Later: only the deletes fail, and the sign-out tells only
+            // that the files of A are left.
             errors.clear();
             refuse(
               (operation, path) => operation == 'delete' && !isIndex(path),
             );
             expect(await cache.clearAuthorized(), 3);
-            expect(errors, isEmpty);
+            expect(errors, [_bodiesLeft]);
             final next = nextStart();
             expect(await forB(next), everyElement(504));
             expect(await forB(next, [public]), [200]);
@@ -11314,6 +11315,14 @@ String _told(DiskStore store, List<Object> told) {
       'the store works in memory: ${store.isUsingMemoryFallback}; told '
       '${told.length} times, ${kinds.length} kinds: ${lines.join(' | ')}';
 }
+
+/// The one error that a sign-out whose deletes of body files fail gives:
+/// the next start deletes those files.
+final _bodiesLeft = isA<NetCacheStoreException>().having(
+  (error) => error.incompleteClear,
+  'incompleteClear',
+  CacheClearScope.authorized,
+);
 
 /// For a test that counts the attempts of a file operation or the time
 /// between them, or whose hook expects a file operation at one moment: no

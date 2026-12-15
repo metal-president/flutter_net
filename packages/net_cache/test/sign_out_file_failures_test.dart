@@ -19,8 +19,6 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
-import 'sign_out_rules.dart' show pending;
-
 const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
 const _length = 2000;
@@ -96,18 +94,6 @@ const _signOuts = [
     _deleteMark,
   ]),
 ];
-
-/// Why the files that a [signOut] whose [kinds] of operation fail (once,
-/// when [first]) leaves are not told yet: the body files of entries that
-/// it removed (no entry names them; the next start deletes them).
-String? _leftUntold(_SignOut signOut, Set<_Kind> kinds, {required bool first}) {
-  final bodies = kinds.contains(_deleteData);
-  // A clear that cannot rename its index throws; a clearAuthorized tries
-  // a delete that failed once again before it returns.
-  final untold = signOut.name == 'clear' ? kinds.length == 1 : !first;
-  if (!untold || !bodies) return null;
-  return pending('the body files that removed entries leave are told');
-}
 
 String _nameOf(_Kind kind) => switch (kind) {
   _appendIndex => 'the write to the index file',
@@ -421,7 +407,7 @@ void main() {
           final left = holdingA(directory);
           if (left.isEmpty) return;
           expect(threw || told(), isTrue, reason: 'Not told of $left');
-        }, skip: _leftUntold(signOut, kinds, first: first));
+        });
 
         test(
           '${signOut.name}, when $name $how: an app that is killed right '

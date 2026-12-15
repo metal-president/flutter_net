@@ -160,7 +160,10 @@ abstract class CacheStore {
   /// For a store that marks a removal on its storage, so that the next
   /// start does it again when the app ends before the removal is written
   /// (see `DiskStore`): the store lets the mark go once what it marks is
-  /// written. A store that wraps another one passes the call on.
+  /// written. A store that wraps another one passes the call on. When
+  /// files of those removals are left (see `DiskStore`), it can throw a
+  /// [NetCacheStoreException] whose [NetCacheStoreException.incompleteClear]
+  /// is set: the cache gives it to its `onError`.
   ///
   /// Does nothing by default.
   Future<void> clearsDone() async {}
