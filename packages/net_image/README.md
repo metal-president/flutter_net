@@ -344,6 +344,18 @@ Future<void> signOut() async {
   after the first frame that follows the end of `clearAuthorized()`, with
   what their `headersBuilder` returns then (and with the `headers` that
   the widget has by then).
+- A widget of the user who signed out that is still on screen then loads
+  without credentials, when the app cleared them, and may show the error
+  of that load (a 401 or a 403): change the screen right after the call
+  (to the sign-in screen, for example). When the user switches accounts,
+  give the credentials of the next user before the call instead: the
+  widget then loads the image of the next user. A widget or a provider
+  that may send credentials (it has a `headersBuilder`, or `headers` with
+  credentials) does not join a load of the same image whose
+  `headersBuilder` returned none: the screen of the next user, made while
+  such a load is in progress, loads with its own headers and does not get
+  that error (not with a `NetImageProvider` inside a `ResizeImage`: use
+  `resize:` of the provider instead).
 - So an app that clears its credentials right after
   `await NetImage.clearAuthorized()`, before it awaits anything else, is
   safe too. One that awaits something else in between (a request to its

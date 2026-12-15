@@ -59,6 +59,13 @@
   while the body of a response that was read was not stored yet, and it
   failed so for the memory cache whenever the app closed that cache in
   the same turn (it asked the caches one after the other).
+- A `NetImage` or a `NetImageProvider` that may send credentials (it
+  has a `headersBuilder`, or `headers` with credentials) no longer joins
+  a load of the same image in progress whose `headersBuilder` returned
+  none: it loads with its own headers. Before, the screen of the next
+  user, made while a widget of the user who signed out loaded again
+  without credentials (the app had cleared them), could show the 401 or
+  403 of that load until it was loaded again.
 - `NetImage.configure` takes `onCacheError`, called with the errors of
   the default caches that fail no load: those that their `NetCache` gives
   its `onError`, and those that the store of the default disk cache gives
@@ -68,8 +75,8 @@
   everything: see "Signing out" in the README; a `NetImage.clearAll`
   that throws because a default cache cannot be cleared gives it that
   failure as well, in such an exception (see `net_cache` 0.2.1). Before,
-  these errors were only logged. `NetCacheException`, `NetCacheStoreException` and
-  `CacheClearScope` are exported too.
+  these errors were only logged. `NetCacheException`,
+  `NetCacheStoreException` and `CacheClearScope` are exported too.
 
 ## 0.2.0
 

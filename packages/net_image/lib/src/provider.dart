@@ -246,6 +246,57 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
     return SynchronousFuture<NetImageKey>(key);
   }
 
+  /// Resolves [stream] through Flutter's `ImageCache` as usual, except
+  /// that a provider that may send credentials (it has a [headersBuilder],
+  /// or the [headers] of an authorized request) does not join a load in
+  /// progress whose [headersBuilder] returned none: headers are not part
+  /// of the key, and that load may end with a 401 or a 403 that is not
+  /// this provider's. Such a load is left to its listeners, and this
+  /// provider starts its own. A widget of the user who signed out that
+  /// loads again without credentials, and one of the next user that comes
+  /// meanwhile, are the case this is for.
+  ///
+  /// Shared as usual: a load whose builder has not returned yet, a load of
+  /// a provider without a builder, and an image that is loaded. While a
+  /// builder that returns no credentials loads, each provider of the image
+  /// with a builder that comes meanwhile starts a load of its own (the
+  /// cache sends one request for those whose headers are the same).
+  @override
+  void resolveStreamForKey(
+    ImageConfiguration configuration,
+    ImageStream stream,
+    NetImageKey key,
+    ImageErrorListener handleError,
+  ) {
+    final imageCache = PaintingBinding.instance.imageCache;
+    // Also a load that the ImageCache only tracks as live (with a
+    // maximumSize of 0, or after a clear of the cache).
+    final status = imageCache.statusForKey(key);
+    if (stream.completer == null && (status.pending || status.live)) {
+      final load = imageCache.putIfAbsent(
+        key,
+        () => throw StateError('not tracked'),
+        onError: (_, _) {},
+      );
+      if (load is NetImageStreamCompleter &&
+          !load._hasImage &&
+          (load._signOut?.withoutCredentials ?? false) &&
+          _maySendCredentials()) {
+        imageCache.evict(key);
+      }
+    }
+    super.resolveStreamForKey(configuration, stream, key, handleError);
+  }
+
+  /// Whether a request of this provider may send credentials: it has a
+  /// [headersBuilder], or the [headers] of an authorized request.
+  bool _maySendCredentials() {
+    if (headersBuilder != null) return true;
+    final headers = this.headers;
+    return headers != null &&
+        _isAuthorized(NetImageGlobals.cacheFor(cache, mode), headers);
+  }
+
   @override
   ImageStreamCompleter loadImage(NetImageKey key, ImageDecoderCallback decode) {
     // Also here: the key may have been forgotten since obtainKey, when
@@ -586,6 +637,8 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
               final built = await builder();
               if (_isAuthorized(cache, {...?headers, ...built})) {
                 signOut.authorized();
+              } else {
+                signOut.noteWithoutCredentials();
               }
               // Not sent for a user who signed out meanwhile.
               if (signOut.signedOut && !stop.isCompleted) stop.complete();
@@ -935,6 +988,17 @@ final class SignOutWatch {
 
   /// Whether the request was noted as authorized.
   bool get isAuthorized => _authorizedAt != null;
+
+  /// Whether the headers that the builder of the load returned, with its
+  /// fixed headers, are not those of an authorized request: its request
+  /// goes without credentials. A provider that may send credentials does
+  /// not join such a load (see `NetImageProvider.resolveStreamForKey`).
+  bool get withoutCredentials => _withoutCredentials;
+  var _withoutCredentials = false;
+
+  /// Notes that the builder of the load returned no credentials (see
+  /// [withoutCredentials]).
+  void noteWithoutCredentials() => _withoutCredentials = true;
 
   /// Whether the request is authorized and the user signed out since the
   /// load started: the one test that every step of a load asks.
