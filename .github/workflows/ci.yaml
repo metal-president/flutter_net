@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A release branch runs every check at each push, before its pull
+    # request exists.
+    branches: [main, "release/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
