@@ -37,6 +37,26 @@ Future<T> completed<T>(WidgetTester tester, Future<T> future) async {
   return future;
 }
 
+/// Pumps until [store] listed its entries [times] times (a sign-out that
+/// is held at that listing), for about 2 s of real time at most. Each
+/// pump elapses no time but runs the timers of zero duration: under load,
+/// the cache returns to the event loop between slices of its work (a
+/// timer of zero duration, which a pump without a duration does not run).
+Future<void> listedTimes(
+  WidgetTester tester,
+  GatedStore store,
+  int times,
+) async {
+  for (var i = 0; i < 200 && store.listed < times; i++) {
+    await tester.pump(Duration.zero);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  if (store.listed < times) fail('The store was listed ${store.listed} times');
+  await load(tester);
+}
+
 Widget app(Widget child) => Directionality(
   textDirection: TextDirection.ltr,
   child: MediaQuery(
@@ -241,8 +261,7 @@ void main() {
 
     testWidgets('$method: an image that put stored, shown by a widget '
         'with a headersBuilder: no request with the old token, and the '
-        'image ${method == 'clearAll' ? 'goes' : 'stays, since its URL '
-                  'was not loaded with credentials'}', (tester) async {
+        'image goes (the widget may send credentials)', (tester) async {
       serve();
       await completed(
         tester,
@@ -265,23 +284,11 @@ void main() {
       await load(tester);
       await tester.pumpAndSettle();
       expect(sent.where((user) => user == 'Bearer a'), isEmpty);
-      if (method == 'clearAll') {
-        // Removed with every other image: the widget loads again.
-        expect(sent, ['Bearer b']);
-        expect(widths(tester), [16]);
-      } else {
-        // Not marked, and its URL was never requested with credentials:
-        // the app removes it itself (Signing out in the README).
-        expect(sent, isEmpty);
-        expect(widths(tester), [12]);
-        // Still stored as well: the call removed nothing that it had no
-        // reason to remove.
-        final stored = await completed(
-          tester,
-          images.cache.get(Uri.parse(url), policy: CachePolicy.cacheOnly),
-        );
-        expect(stored.statusCode, 200);
-      }
+      // Not marked, and its URL was never requested with credentials, but
+      // the cache answered a widget that may send them: removed, and the
+      // widget loads again.
+      expect(sent, ['Bearer b']);
+      expect(widths(tester), [16]);
     });
   }
 
@@ -1617,8 +1624,7 @@ void main() {
             final signingOut = NetImage.clearAuthorized(cache: slow).then((_) {
               token = 'Bearer b';
             });
-            await load(tester);
-            await load(tester);
+            await listedTimes(tester, store, heldAt);
             expect(store.listed, heldAt);
             if (phase == 'commit') store.writing = Completer<void>();
             Direct? listener;
@@ -2125,8 +2131,7 @@ void main() {
           final signingOut = NetImage.clearAuthorized(cache: slow).then((_) {
             token = 'Bearer b';
           });
-          await load(tester);
-          await load(tester);
+          await listedTimes(tester, store, heldAt);
           expect(store.listed, heldAt);
           final prefetching = NetImage.prefetch(
             other,

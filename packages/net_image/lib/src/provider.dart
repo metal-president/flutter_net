@@ -656,6 +656,20 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
     if (info.storedWithAuthorization ||
         info.notStoredReason == NotStoredReason.authorized) {
       signOut.authorized();
+    } else if (info.source != CacheSource.network &&
+        !signOut.isAuthorized &&
+        !signOut.withoutCredentials &&
+        _maySendCredentials()) {
+      // A provider with a builder (fixed headers with credentials were
+      // noted before the request), answered from the cache with a
+      // response without the mark of an authorized request, whose builder
+      // told nothing (it was not asked, or it failed): what [NetImage.put]
+      // stored for the user, perhaps. It counts as an image of an
+      // authorized request, on the side of removing: a sign-out evicts its
+      // decoded image, tells its widgets, and removes what is stored under
+      // its key, also when it is a public image (one loaded before the
+      // user signed in, for example), which is then downloaded again.
+      signOut.authorized();
     }
     if (signOut.signedOut) {
       // Nothing of the body is read.

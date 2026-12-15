@@ -1,7 +1,9 @@
 // What NetImage.clearAuthorized returns and tells when a cache cannot
 // remove a response of an authorized request: the count includes it
 // (unlike NetCache.clearAuthorized since 0.2.1), and the flush that
-// writes the removal of what NetImage.put stored tells it once more.
+// writes the removal of what is stored without the mark of an authorized
+// request under a key that counts (what NetImage.put stored) tells it once
+// more.
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
@@ -106,43 +108,68 @@ void main() {
     expect(incomplete(), hasLength(1));
   });
 
-  testWidgets('when it also removes an image that NetImage.put stored, the '
-      'flush that writes that removal tells the one left once more', (
-    tester,
-  ) async {
+  /// Resolves [url] through [cache] with [headers], until its image or
+  /// error arrives.
+  Future<void> load(String url, Map<String, String> headers) async {
+    final loaded = Completer<void>();
+    final stream = NetImageProvider(
+      url,
+      headers: headers,
+      cache: cache,
+    ).resolve(ImageConfiguration.empty);
+    final listener = ImageStreamListener(
+      (_, _) {
+        if (!loaded.isCompleted) loaded.complete();
+      },
+      onError: (error, _) {
+        if (!loaded.isCompleted) loaded.completeError(error);
+      },
+    );
+    stream.addListener(listener);
+    addTearDown(() => stream.removeListener(listener));
+    await loaded.future;
+  }
+
+  Future<void> putUpload() => NetImage.put(
+    _uploaded,
+    FakeNetImage.solidPng(12, 12),
+    freshFor: const Duration(days: 30),
+    contentType: 'image/png',
+    cache: cache,
+  );
+
+  testWidgets('when it also removes an image that NetImage.put stored '
+      'without the mark, the flush that writes that removal tells the one '
+      'left once more', (tester) async {
     await tester.runAsync(() async {
       await cache.get(Uri.parse(_kept), headers: _a);
-      // The URL is loaded with credentials, then the app stores an upload
-      // under it.
-      final loaded = Completer<void>();
-      final stream = NetImageProvider(
-        _uploaded,
-        headers: _a,
-        cache: cache,
-      ).resolve(ImageConfiguration.empty);
-      final listener = ImageStreamListener(
-        (_, _) {
-          if (!loaded.isCompleted) loaded.complete();
-        },
-        onError: (error, _) {
-          if (!loaded.isCompleted) loaded.completeError(error);
-        },
-      );
-      stream.addListener(listener);
-      addTearDown(() => stream.removeListener(listener));
-      await loaded.future;
-      await NetImage.put(
-        _uploaded,
-        FakeNetImage.solidPng(12, 12),
-        freshFor: const Duration(days: 30),
-        contentType: 'image/png',
-        cache: cache,
-      );
+      // The app stores an upload before any request of its URL with
+      // credentials (not marked), then a widget that sends credentials
+      // shows it from the cache.
+      await putUpload();
+      await load(_uploaded, _a);
       await cache.flush();
       store.refused.add(_kept);
       expect(await NetImage.clearAuthorized(cache: cache), 2);
       expect((await store.entries()).map((entry) => entry.key), [_kept]);
       expect(incomplete(), hasLength(2));
+    });
+  });
+
+  testWidgets('an image that NetImage.put stored with the mark goes with '
+      'the responses of authorized requests: no flush of its own tells the '
+      'one left once more', (tester) async {
+    await tester.runAsync(() async {
+      await cache.get(Uri.parse(_kept), headers: _a);
+      // The URL is loaded with credentials, then the app stores an upload
+      // under it (marked).
+      await load(_uploaded, _a);
+      await putUpload();
+      await cache.flush();
+      store.refused.add(_kept);
+      expect(await NetImage.clearAuthorized(cache: cache), 2);
+      expect((await store.entries()).map((entry) => entry.key), [_kept]);
+      expect(incomplete(), hasLength(1));
     });
   });
 }

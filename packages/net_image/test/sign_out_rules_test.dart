@@ -21,11 +21,6 @@ const _url = 'https://example.com/a.png';
 const _a = 'Bearer a';
 const _b = 'Bearer b';
 
-/// A test that fails until [work]: skipped meanwhile
-/// (`flutter test --run-skipped` runs it). No test is left with it when
-/// the version is published.
-String _pending(String work) => 'Fails until $work';
-
 /// Lets the fake network, the cache and the image decoder finish: until
 /// [done] (by default, until each image widget shows an image), for at
 /// least 5 rounds and at most 300. In real time, because the decoder of
@@ -191,13 +186,6 @@ void main() {
     });
 
     for (final MapEntry(key: name, value: signOut) in signOuts.entries) {
-      // What does not hold today: an image that `put` stored is not
-      // marked, and `clearAuthorized` leaves it.
-      final skip =
-          origin.startsWith('NetImage.put') && name == 'clearAuthorized'
-          ? _pending('the images of put are removed at a sign-out')
-          : null;
-
       /// The image of the user before is kept and shown; the app replaces
       /// the credentials and signs out.
       Future<void> signedOut(
@@ -224,7 +212,7 @@ void main() {
         expect(sent, isNot(contains(_a)));
       }
 
-      group('$origin, then $name:', skip: skip, () {
+      group('$origin, then $name:', () {
         testWidgets('the cache and the ImageCache keep '
             'nothing of the user before once the call has returned', (
           tester,

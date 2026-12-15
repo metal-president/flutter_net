@@ -54,13 +54,14 @@ abstract final class NetImageRegistry {
 
   static final _authorized = <String>{};
 
-  /// The keys of images that were requested with credentials since the
-  /// last sign-out without `cache` (see [requestedWithCredentials]).
+  /// The keys of images that count for the next sign-out without `cache`
+  /// (see [requestedWithCredentials]).
   static final _requestedWithCredentials = <String>{};
 
-  /// Records that the image with [cacheKey] was loaded with an authorized
-  /// request, so that `NetImage.clearAuthorized` evicts its variants, and
-  /// removes what `NetImage.put` stored under it (see
+  /// Records that the image with [cacheKey] counts as one of an authorized
+  /// request (loaded with one, or got from the cache by a provider that
+  /// may send credentials), so that `NetImage.clearAuthorized` evicts its
+  /// variants, and removes what is stored under it without the mark (see
   /// [requestedWithCredentials]).
   static void markAuthorized(String cacheKey) {
     _requestedWithCredentials.add(cacheKey);
@@ -75,10 +76,11 @@ abstract final class NetImageRegistry {
   }
 
   /// The keys of the images that were requested with credentials, or
-  /// answered with the response of such a request, since the last
-  /// sign-out without `cache` (since the app started, before the first
-  /// one): a sign-out removes what `NetImage.put` stored under them,
-  /// without the mark of an authorized request. Unlike the keys that
+  /// answered with the response of such a request, or got from the cache
+  /// by a provider that may send credentials, since the last sign-out
+  /// without `cache` (since the app started, before the first one): a
+  /// sign-out removes what is stored under them without the mark of an
+  /// authorized request (what `NetImage.put` stored). Unlike the keys that
   /// [takeAuthorized] returns, they are not forgotten when nothing of
   /// their image is decoded or shown any more, nor by a sign-out with
   /// `cache`, which removes them from that cache only (see
@@ -86,6 +88,12 @@ abstract final class NetImageRegistry {
   static Set<String> get requestedWithCredentials => {
     ..._requestedWithCredentials,
   };
+
+  /// Whether [cacheKey] is one of [requestedWithCredentials]: what
+  /// `NetImage.put` stores under it is marked as the response of an
+  /// authorized request.
+  static bool isRequestedWithCredentials(String cacheKey) =>
+      _requestedWithCredentials.contains(cacheKey);
 
   /// Forgets [keys] from [requestedWithCredentials]: a sign-out without
   /// `cache` removed what was stored under them from every cache that it

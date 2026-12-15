@@ -22,9 +22,12 @@
 - `NetImage.clearAuthorized` still counts, in what it returns, a
   response of an authorized request that a cache could not remove
   (`NetCache.clearAuthorized` no longer does, since `net_cache` 0.2.1).
-  When the call also removes an image that `NetImage.put` stored from
-  that cache, the flush that writes that removal gives the `onError` of
-  the cache a second `incompleteClear` for the response that is left.
+  When the call also removes from that cache an image stored without the
+  mark of an authorized request under a URL that counts (such as one
+  that `NetImage.put` stored, or a public image that a widget that may
+  send credentials got from the cache), the flush that writes that
+  removal gives the `onError` of the cache a second `incompleteClear`
+  for the response that is left.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
   runs stored on the disk if the directory can be used at that moment
@@ -61,6 +64,27 @@
   `NetImage.prefetch` with the headers of an authorized request now
   counts as such a load too. Before, such an image could stay in the
   default caches and be shown to the next user.
+- `NetImage.put` stores an image as one of an authorized request (see
+  `put` of `NetCache` 0.2.1) when its URL was requested with credentials
+  since the last `NetImage.clearAuthorized` or `NetImage.clearAll`
+  without `cache`, or got from the cache by a widget or a provider that
+  may send credentials since then (see below), and keeps the mark of one
+  that it replaces: `clearAuthorized` removes it, also after the app
+  started again. Before, it was never marked, and an app that started
+  again kept it after a sign-out.
+- `NetImage.clearAuthorized` and `NetImage.clearAll` also remove an
+  image that a widget or a provider that may send credentials (a
+  `headersBuilder`, or `headers` with credentials) got from the cache
+  without the mark of an authorized request, such as one that
+  `NetImage.put` stored: its decoded image goes, its widgets load again,
+  and what is stored under its key goes. A public image shown so goes as
+  well, and is downloaded again when it is next needed; one shown only
+  by widgets without credentials stays, as does one revalidated with no
+  credentials from the `headersBuilder` (a widget that finds the image
+  already decoded, or shares the load of a widget without credentials,
+  loads nothing and does not count). Before, such a widget kept showing
+  the image that `put` stored for the user who signed out, and the cache
+  kept it.
 - With `webPersistentCache`, a sign-out in another tab of the site
   (`NetImage.clearAuthorized` or `NetImage.clearAll` there) reaches this
   tab: its cache removes the images of the user who signed out (see

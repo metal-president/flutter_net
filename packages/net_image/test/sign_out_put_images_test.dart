@@ -23,6 +23,23 @@ Future<void> load(WidgetTester tester) async {
   await tester.pump();
 }
 
+/// Pumps until an image is shown (a revalidation takes more turns than
+/// [load] waits for under load), for about 2 s of real time at most.
+Future<void> shown(WidgetTester tester) async {
+  bool done() => find
+      .byType(RawImage)
+      .evaluate()
+      .any((element) => (element.widget as RawImage).image != null);
+  for (var i = 0; i < 200 && !done(); i++) {
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  if (!done()) fail('No image was shown.');
+  await tester.pumpAndSettle();
+}
+
 /// Pumps until [future] completes, and returns it.
 Future<T> completed<T>(WidgetTester tester, Future<T> future) async {
   var done = false;
@@ -253,6 +270,169 @@ void main() {
     await put(tester);
     expect(await completed(tester, NetImage.clearAuthorized()), 0);
     expect(await status(tester), 200);
+  });
+
+  testWidgets('NetImage.put marks what it stores under a URL that was '
+      'requested with credentials: the sign-out removes it also when the '
+      'app started again, which knows no URL', (tester) async {
+    // The response of the request with credentials is not stored: the mark
+    // is that of NetImage.put, not one that it keeps.
+    images.network.on(url, (request) {
+      sent.add(request.headers['authorization']);
+      return FakeResponse(
+        200,
+        body: ofA,
+        headers: {...png, 'cache-control': 'no-store'},
+      );
+    });
+    await loadedWithCredentials(tester);
+    expect(await status(tester), 504);
+    final info = await completed(
+      tester,
+      NetImage.put(
+        url,
+        stored,
+        freshFor: const Duration(hours: 1),
+        contentType: 'image/png',
+      ),
+    );
+    expect(info.storedWithAuthorization, isTrue);
+    // As at the next start.
+    NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
+    expect(await completed(tester, NetImage.clearAuthorized()), 1);
+    expect(await status(tester), 504);
+  });
+
+  testWidgets('NetImage.put does not mark what it stores under a URL that '
+      'nothing requested with credentials', (tester) async {
+    final info = await completed(
+      tester,
+      NetImage.put(
+        url,
+        stored,
+        freshFor: const Duration(hours: 1),
+        contentType: 'image/png',
+      ),
+    );
+    expect(info.storedWithAuthorization, isFalse);
+  });
+
+  testWidgets('a public image that widgets without credentials showed stays '
+      'at a sign-out, in the cache and on the screen', (tester) async {
+    await tester.pumpWidget(app(const NetImage(url)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(sent, [null]);
+    // Shown again, from the cache.
+    await tester.pumpWidget(app(const SizedBox()));
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    await tester.pumpWidget(app(const NetImage(url)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(sent, [null]);
+    expect(await completed(tester, NetImage.clearAuthorized()), 0);
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(await status(tester), 200);
+    // Not loaded again: nothing told the widget.
+    expect(sent, [null]);
+  });
+
+  testWidgets('a public image that a widget with a headersBuilder got from '
+      'the cache goes at a sign-out, and is downloaded again', (tester) async {
+    // Stored by a request without credentials (the builder returns none
+    // before the user signs in).
+    Future<Map<String, String>> none() async => const {};
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: none)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(sent, [null]);
+    await tester.pumpWidget(app(const SizedBox()));
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    // Answered from the cache, without asking the builder.
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(sent, [null]);
+    token = 'Bearer b';
+    expect(await completed(tester, NetImage.clearAuthorized()), 1);
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(sent, [null, 'Bearer b']);
+  });
+
+  testWidgets('a public image that a widget with a headersBuilder '
+      'revalidated without credentials stays at a sign-out', (tester) async {
+    const tagged = {...png, 'etag': '"v1"'};
+    images.network.on(url, (request) {
+      sent.add(request.headers['authorization']);
+      return request.headers['if-none-match'] == '"v1"'
+          ? FakeResponse(304, headers: tagged)
+          : FakeResponse(200, body: ofB, headers: tagged);
+    });
+    // The builder returns no credentials (before the user signs in).
+    Future<Map<String, String>> none() async => const {};
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: none)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(sent, [null]);
+    await tester.pumpWidget(app(const SizedBox()));
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    // Stale: the cache asks the builder for the conditional request, which
+    // the server answers with 304.
+    images.clock.advance(const Duration(hours: 2));
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: none)));
+    await load(tester);
+    await shown(tester);
+    expect(widths(tester), [16]);
+    expect(sent, [null, null]);
+    expect(await completed(tester, NetImage.clearAuthorized()), 0);
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [16]);
+    expect(await status(tester), 200);
+    expect(sent, [null, null]);
+  });
+
+  testWidgets('what put stored, which a widget with a headersBuilder finds '
+      'already decoded, does not count: it stays at a sign-out (as the docs '
+      'say)', (tester) async {
+    await put(tester);
+    await tester.pumpWidget(app(const NetImage(url)));
+    await load(tester);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      app(
+        Column(
+          children: [
+            const NetImage(url),
+            NetImage(url, headersBuilder: tokenHeaders),
+          ],
+        ),
+      ),
+    );
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(widths(tester), [12, 12]);
+    expect(sent, isEmpty);
+    token = 'Bearer b';
+    expect(await completed(tester, NetImage.clearAuthorized()), 0);
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(await status(tester), 200);
+    expect(sent, isEmpty);
   });
 
   testWidgets('a call without cache that could not remove what put stored '
