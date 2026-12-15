@@ -277,7 +277,9 @@ The details:
   download that an authorized request started and another one continues,
   count as authorized too.
 - `clear` does the same, also when the store cannot be emptied: it then
-  throws what the store threw, and has removed the responses of
+  throws what the store threw, `onError` gets it as well (once, as a
+  `NetCacheStoreException` whose `incompleteClear` is
+  `CacheClearScope.all`), and it has removed the responses of
   authorized requests all the same (if a `DiskStore` cannot write to its
   directory at all and the app ends before it can again, the next start
   may still find them: call `clear` again).

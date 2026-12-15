@@ -130,6 +130,13 @@
 
 ### Behaviour changes
 
+- A `clear` that the store cannot empty still throws what the store
+  threw, and now gives `onError` that failure as well, once: as a
+  `NetCacheStoreException` whose `incompleteClear` is
+  `CacheClearScope.all` and whose `cause` is what the store threw (or as
+  it is, when the store threw such an exception). An app that watches
+  `incompleteClear` in `onError` learns of it there too. Before,
+  `onError` did not get it.
 - `DiskStore.removePartial` throws a `NetCacheStoreException` when a
   file of the part cannot be deleted (see Fixes); the next call for the
   key tries again to delete it. A call of the cache that drops a part

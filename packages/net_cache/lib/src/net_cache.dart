@@ -4065,7 +4065,11 @@ class NetCache {
   /// When the store cannot be emptied (whatever the store and the reason:
   /// a `DiskStore` that cannot tell whose its directory is or cannot write
   /// its index, a store of your own that throws), this throws what the
-  /// store threw, and [onError] does not get it as well. The responses of
+  /// store threw, and [onError] gets it as well, once, as a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
+  /// set to [CacheClearScope.all] and what the store threw as its `cause`
+  /// (as it is, when the store threw such an exception): the same failure
+  /// arrives both ways. The responses of
   /// authorized requests are removed all the same, as [clearAuthorized]
   /// removes them, and [updates] receives the change of a
   /// [clearAuthorized] ([CacheClearScope.authorized]) instead of that of a
@@ -4117,11 +4121,24 @@ class NetCache {
           await _store.clear();
           // Nothing is left of what a sign-out could not remove.
           _forgetLeftovers();
-        } on Object {
+        } on Object catch (error, stack) {
           // In the same turn of the lock: a close that was called
           // meanwhile closes the store after this, as it does after the
           // clear.
           await _removeAuthorizedAfterFailedClear();
+          // The caller gets the failure, and onError too, for an app that
+          // watches incompleteClear there.
+          _reportError(
+            error is NetCacheStoreException && error.incompleteClear != null
+                ? error
+                : NetCacheStoreException.incompleteClear(
+                    'The store could not be emptied: what it keeps may not '
+                    'all be removed (the clear threw this failure)',
+                    CacheClearScope.all,
+                    error,
+                  ),
+            stack,
+          );
           rethrow;
         }
       });

@@ -23,8 +23,10 @@
   its own (a failed write to the disk, for example). A
   `NetCacheStoreException` whose `incompleteClear` is set tells that
   `NetImage.clearAuthorized` or `NetImage.clearAll` could not remove
-  everything: see "Signing out" in the README. Before, these errors were
-  only logged. `NetCacheException`, `NetCacheStoreException` and
+  everything: see "Signing out" in the README; a `NetImage.clearAll`
+  that throws because a default cache cannot be cleared gives it that
+  failure as well, in such an exception (see `net_cache` 0.2.1). Before,
+  these errors were only logged. `NetCacheException`, `NetCacheStoreException` and
   `CacheClearScope` are exported too.
 
 ## 0.2.0

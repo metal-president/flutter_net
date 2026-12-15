@@ -179,7 +179,7 @@ void main() {
 
   // Each failure of a file operation of the disk store during a sign-out
   // or a clear reaches onCacheError at most once: by the cache or by its
-  // store, never both.
+  // store, never both (one that the call throws, exactly once).
   for (final (operation, ending) in [
     ('write', 'pending-clear'),
     ('sync', 'index'),
@@ -209,8 +209,20 @@ void main() {
           );
         }
         if (thrown != null) {
-          // What the call throws goes to the caller only.
-          expect(roots(errors), isNot(contains(same(roots([thrown]).single))));
+          // What the call throws reaches onCacheError as well, once, as an
+          // incomplete clear of all.
+          final root = roots([thrown]).single;
+          final same = [
+            for (final error in errors)
+              if (identical(roots([error]).single, root)) error,
+          ];
+          expect(same, [
+            isA<NetCacheStoreException>().having(
+              (error) => error.incompleteClear,
+              'incompleteClear',
+              CacheClearScope.all,
+            ),
+          ]);
         }
       });
     }

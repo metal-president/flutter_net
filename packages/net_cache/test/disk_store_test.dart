@@ -3229,10 +3229,10 @@ void main() {
         final token = File(owner).readAsStringSync();
         File(owner).deleteSync();
         Directory(owner).createSync();
-        // The store could not be emptied: the caller is told, and nobody
-        // else (onError).
+        // The store could not be emptied: the caller is told, and onError
+        // gets the same failure once.
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        expect(errors, isEmpty);
+        expect(errors, [_clearFailed]);
         expect(changes.map((c) => (c.type, c.scope)), [
           (CacheChangeType.cleared, CacheClearScope.authorized),
         ]);
@@ -3487,8 +3487,9 @@ void main() {
               : null;
           refuse(deletesAndIndex);
           await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-          // The caller has the failure of the clear: onError gets nothing.
-          expect(errors, isEmpty);
+          // The caller has the failure of the clear, and onError gets it
+          // once: the files are told in the log of the store alone.
+          expect(errors, [_clearFailed]);
           // The body that is being read goes when the read ends.
           final count = reading ? 7 : 8;
           final warning = logs.singleWhere(
@@ -3589,9 +3590,11 @@ void main() {
         final before = index().readAsBytesSync();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        // The caller has the failure: nothing else was told (the files
-        // that could not be deleted are told by a clear that returns).
-        expect(errors, isEmpty);
+        // The caller has the failure, and onError gets it once: nothing
+        // else was told (the files that could not be deleted are told by
+        // a clear that returns).
+        expect(errors, [_clearFailed]);
+        errors.clear();
         // Stored while the index cannot be replaced: two responses, each
         // followed by a flush that the app asks for, which fails and
         // says so.
@@ -11315,6 +11318,16 @@ String _told(DiskStore store, List<Object> told) {
       'the store works in memory: ${store.isUsingMemoryFallback}; told '
       '${told.length} times, ${kinds.length} kinds: ${lines.join(' | ')}';
 }
+
+/// What onError gets for a clear that the store could not empty: the
+/// failure that the clear throws, as an incomplete clear of all.
+final _clearFailed = isA<NetCacheStoreException>()
+    .having(
+      (error) => error.incompleteClear,
+      'incompleteClear',
+      CacheClearScope.all,
+    )
+    .having((error) => error.cause, 'cause', isA<FileSystemException>());
 
 /// The one error that a sign-out whose deletes of body files fail gives:
 /// the next start deletes those files.
