@@ -4,6 +4,32 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' show BaseRequest, MediaType;
 import 'package:meta/meta.dart';
 
+import 'cache_entry.dart';
+
+/// What the cache keeps of the value of a request header that the `Vary`
+/// field of a response names: the SHA-256 of [value] (a normalized value:
+/// its list items trimmed, and joined with `, `), as UTF-8, in base64url
+/// without padding. The value itself is kept nowhere: with
+/// `Vary: Authorization` or `Vary: Cookie`, it is a credential. A request
+/// matches a stored response when the hash of its value is the same.
+@internal
+String varyValueHash(String value) => base64Url
+    .encode(sha256.convert(utf8.encode(value)).bytes)
+    .replaceAll('=', '');
+
+/// [vary], Vary values as an entry of a version before 0.2.1 kept them
+/// (the values themselves), with the hash of each value (see
+/// [varyValueHash]) in its place: not of an absent header (null), nor of
+/// the mark of a stored response to a POST request
+/// ([CacheEntry.postRequest]), which is not a header value.
+@internal
+Map<String, String?> hashVaryValues(Map<String, String?> vary) => {
+  for (final MapEntry(:key, :value) in vary.entries)
+    key: value == null || key == CacheEntry.postRequest
+        ? value
+        : varyValueHash(value),
+};
+
 /// The default cache key of [url]: the URL with its scheme and host in
 /// lower case, without the default port and the fragment, and with an empty
 /// path written as `/`. The query is kept as it is.

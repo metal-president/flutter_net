@@ -28,7 +28,17 @@ import 'replaced_files.dart';
 part 'disk_index.dart';
 
 const _formatName = 'net_cache.disk';
-const _formatVersion = 8;
+const _formatVersion = 9;
+
+/// The version of the index files of net_cache 0.1.0 and 0.2.0, which the
+/// store reads and writes anew as [_formatVersion] when it opens: the same
+/// records, with the Vary values themselves in place of their hashes.
+const _formatVersionBefore = 8;
+
+/// The version of the metadata of a part of a download that the store
+/// keeps (see [DiskStore._loadPartials]): that of net_cache 0.1.0 and
+/// 0.2.0 has none, and holds the Vary values themselves.
+const _partialFormatVersion = 1;
 // Bodies are read in chunks that grow from 64 KB to 1 MB: the first bytes
 // arrive soon, and a large body needs few reads.
 const _firstReadChunk = 64 * 1024;
@@ -194,6 +204,12 @@ final class DiskStore extends CacheStore {
   @internal
   @visibleForTesting
   bool get debugIndexOpenForAppend => _journal != null;
+
+  /// Whether the store is to flush by itself (see [flushDelay]). For
+  /// tests.
+  @internal
+  @visibleForTesting
+  bool get debugFlushScheduled => _flushTimer != null;
 
   /// How many scans pin the index of the entries now (a listing, a
   /// compaction of the index file): while there is one, the index is not
@@ -768,11 +784,22 @@ final class DiskStore extends CacheStore {
       await _deleteIndexFilesOfEarlierRuns();
       await _load();
       await _loadPartials();
-      _journal = await _openIndexToAppend();
+      // Not an index file that cannot be relied on, or one of the version
+      // before (see _rewriteIndexOfVersionBefore): the next flush writes
+      // it anew, and opens it.
+      if (!_indexStale && _journal == null) {
+        _journal = await _openIndexToAppend();
+      }
       _background = _removeOrphans();
+      // Only once the store is open: a flush that started while it opened
+      // could write the index of a directory that the store then did not
+      // open (see _rewriteIndexOfVersionBefore).
+      if (_indexStale) _scheduleFlush();
     } on Object catch (error, stack) {
-      await _releaseLock();
+      _flushTimer?.cancel();
+      _flushTimer = null;
       _directoryNotOpened = true;
+      await _releaseLock();
       if (!fallbackToMemory) rethrow;
       final hint = error is NetCacheStoreLockedException && Platform.isWindows
           ? ' On Windows, a hot restart can leave the lock held by the old '
@@ -1132,7 +1159,40 @@ final class DiskStore extends CacheStore {
         StackTrace.current,
       );
     }
-    if (damaged > 0 || !data.complete) await _rewriteIndex();
+    if (data.migrated) {
+      await _rewriteIndexOfVersionBefore();
+    } else if (damaged > 0 || !data.complete) {
+      await _rewriteIndex();
+    }
+  }
+
+  /// Writes anew, in the form of this version, the index file of the
+  /// version before that [_load] read (see [_formatVersionBefore]), whose
+  /// Vary values are the values themselves. No record is ever added to
+  /// that file: a store that read it then would take the hashes that
+  /// those records hold for values, and hash them again. When it cannot
+  /// be written now, the store opens all the same and adds nothing to it
+  /// until a flush has written it anew (see [_indexStale]); if the app
+  /// ends before, the next start reads the file of the version before
+  /// again.
+  Future<void> _rewriteIndexOfVersionBefore() async {
+    try {
+      await _rewriteIndex();
+    } on FileSystemException catch (error, stack) {
+      // The flush that writes it anew is scheduled once the store is
+      // open (see _open), not now: the directory may yet not be opened.
+      _markIndexStale(schedule: false);
+      _report(
+        NetCacheStoreException(
+          'The index of the disk cache in ${directory.path} is of an '
+          'earlier version, and could not be written in the form of this '
+          'version: nothing is added to the index file until it can be, and '
+          'the store tries again at each flush',
+          error,
+        ),
+        stack,
+      );
+    }
   }
 
   /// Whether [object] can be sent to another isolate.
@@ -1537,9 +1597,10 @@ final class DiskStore extends CacheStore {
     } on Object catch (error, stack) {
       final failure = _staleIndexFailure = NetCacheStoreException(
         'The index of the disk cache in ${directory.path} could not be '
-        'written again after a clear or a write to it that failed, or '
-        'after it could not be opened to add to it: nothing is added to '
-        'the index file until it can be',
+        'written again after a clear or a write to it that failed, after '
+        'it could not be opened to add to it, or after the store found it '
+        'in the form of an earlier version: nothing is added to the index '
+        'file until it can be',
         error,
       );
       if (!_staleIndexLogged) {
@@ -1563,6 +1624,11 @@ final class DiskStore extends CacheStore {
   }();
 
   Future<void> _flushPending() async {
+    // A store that could not open its directory writes nothing to it, at
+    // close too: the index there may be another store's now, and what it
+    // read of it before it failed may be what a sign-out removed since
+    // (see _open and beforeClear).
+    if (_directoryNotOpened) return;
     // Not to the index of a store of another process (see _ownsDirectory),
     // and no compaction, which only a flush starts: the next operation
     // restores the directory, and writes the index from the entries.
@@ -1688,12 +1754,13 @@ final class DiskStore extends CacheStore {
 
   /// Marks the index file as one that cannot be relied on (see
   /// [_indexStale]), and has the store flush by itself, which writes the
-  /// index anew: also when nothing changes the store afterwards. A
+  /// index anew: also when nothing changes the store afterwards (unless
+  /// not to [schedule] it: the caller does, later). A
   /// compaction in progress stops, however the file came to be marked: it
   /// began from the entries of before, and would put them in place of the
   /// index written anew, without what the records dropped since say (see
   /// [_takeEntriesForNewIndex]).
-  void _markIndexStale() {
+  void _markIndexStale({bool schedule = true}) {
     // Newly marked: the attempts start after the usual interval, also
     // when flushes that could not tell whose the directory is had widened
     // it (see _flushAgainLater). Not when the index is marked already:
@@ -1704,7 +1771,7 @@ final class DiskStore extends CacheStore {
     _indexStale = true;
     _indexMarks++;
     _generation++;
-    _scheduleFlush();
+    if (schedule) _scheduleFlush();
   }
 
   /// After a write to the index file failed: the file lacks the records
@@ -2707,6 +2774,12 @@ final class DiskStore extends CacheStore {
       if (item is! File || !item.path.endsWith('.json')) continue;
       try {
         final json = jsonDecode(await item.readAsString()) as Map;
+        // A part of a download of an earlier version, whose metadata holds
+        // the Vary values themselves, is deleted below, and the download
+        // starts again.
+        if (json['format'] != _partialFormatVersion) {
+          throw const FormatException('partial body of an earlier version');
+        }
         final entry = CacheEntry.fromJson(
           (json['entry'] as Map).cast<String, Object?>(),
         );
@@ -2788,6 +2861,9 @@ final class DiskStore extends CacheStore {
     try {
       await tmp.writeAsString(
         jsonEncode({
+          // One of 0.1.0 or 0.2.0 has none, and holds the Vary values
+          // themselves (see _loadPartials).
+          'format': _partialFormatVersion,
           'body': target.uri.pathSegments.last,
           'entry': partial.toJson(),
         }),

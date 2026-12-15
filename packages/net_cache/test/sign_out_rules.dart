@@ -60,11 +60,6 @@ abstract class RulesPlatform {
   /// before a `MemoryStore`, which is in memory itself).
   bool get layered => true;
 
-  /// Whether what the store wrote of a removed entry stays until it
-  /// writes it anew (the index file of a `DiskStore`, to which records are
-  /// added).
-  bool get keepsRemovedRecords => false;
-
   Future<void> setUp() async {}
 
   /// Opens the store: the first one of a test, or the next one, once the
@@ -101,10 +96,6 @@ abstract class RulesPlatform {
 /// (`dart test --run-skipped` runs it). No test is left with it when the
 /// version is published.
 String? pending(String work) => 'Fails until $work';
-
-/// The skip of the tests that fail until the values of Vary are stored
-/// hashed.
-final _hashed = pending('the values of Vary are stored hashed');
 
 const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
@@ -968,30 +959,21 @@ void defineSignOutRules(RulesPlatform platform) {
       expect(entries, hasLength(1));
       expect('${entries.single.varyValues}', isNot(contains(secret)));
       expect('${entries.single}', isNot(contains(secret)));
-    }, skip: _hashed);
+    });
 
     if (!platform.scans) return;
 
     test('the store holds them nowhere while the user is signed '
         'in', () async {
       expect(await platform.holding(secret), isEmpty);
-    }, skip: _hashed);
+    });
 
     for (final signOut in _signOuts) {
-      test(
-        'the store holds them nowhere once ${signOut.name} has '
-        'returned',
-        () async {
-          await signOut.run(world.cache);
-          expect(await platform.holding(secret), isEmpty);
-          // What holds today: a store that removes its records (an
-          // IndexedDbStore), and a clear, after which a DiskStore writes its
-          // index anew.
-        },
-        skip: signOut.name == 'clear' || !platform.keepsRemovedRecords
-            ? null
-            : _hashed,
-      );
+      test('the store holds them nowhere once ${signOut.name} has '
+          'returned', () async {
+        await signOut.run(world.cache);
+        expect(await platform.holding(secret), isEmpty);
+      });
     }
   });
 }

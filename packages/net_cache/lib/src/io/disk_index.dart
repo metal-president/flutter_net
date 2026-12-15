@@ -361,6 +361,52 @@ bool _hasPlainNames(Uint8List bytes, int start) {
   return id != null && _arePlainNames(id, reader.next());
 }
 
+/// The [packed] entry of an index file of the version before
+/// ([_formatVersionBefore]), whose Vary values are the values themselves,
+/// with their hashes (see `varyValueHash`) instead: the same bytes
+/// otherwise. [packed] itself when it has no Vary values to hash.
+Uint8List _withHashedVary(Uint8List packed) {
+  var at = _fixedBytes;
+  int readLength() {
+    var length = 0;
+    var shift = 0;
+    for (;;) {
+      final byte = packed[at++];
+      length |= (byte & 0x7f) << shift;
+      if (byte < 0x80) break;
+      shift += 7;
+    }
+    return length;
+  }
+
+  // Past the id, key, URL, reason and headers.
+  for (var i = 0; i < 5; i++) {
+    final length = readLength();
+    if (length > 0) at += length - 1;
+  }
+  final varyStart = at;
+  final length = readLength();
+  if (length == 0) return packed;
+  final valueStart = at;
+  final varyEnd = at + length - 1;
+  final joined = utf8.decode(
+    Uint8List.sublistView(packed, valueStart, varyEnd),
+    allowMalformed: true,
+  );
+  final hashed = utf8.encode(_joinVary(hashVaryValues(_splitVary(joined))));
+  final out = Uint8List(
+    varyStart +
+        _varintLength(hashed.length + 1) +
+        hashed.length +
+        (packed.length - varyEnd),
+  )..setRange(0, varyStart, packed);
+  final next = _putVarint(out, varyStart, hashed.length + 1);
+  out
+    ..setRange(next, next + hashed.length, hashed)
+    ..setRange(next + hashed.length, out.length, packed, varyEnd);
+  return out;
+}
+
 /// Whether `bytes[start..end)` is a packed entry: the fixed fields and
 /// its strings, which end exactly at [end], with an id, a key and headers.
 bool _isPacked(Uint8List bytes, int start, int end) {
@@ -1447,10 +1493,17 @@ final class _IndexData {
     this.damaged = 0,
     this.undecryptable = 0,
     this.complete = true,
+    this.migrated = false,
   });
 
   /// False when the file is empty or has another format or version.
   final bool valid;
+
+  /// Whether the file is of the version before ([_formatVersionBefore]):
+  /// its entries were read with the hashes of their Vary values (see
+  /// [_withHashedVary]), and the file is to be written anew before
+  /// anything is added to it.
+  final bool migrated;
 
   /// The live entries packed by [_Entries.packLive], when the file was read
   /// in another isolate.
@@ -1528,6 +1581,7 @@ _IndexData _parseIndexFile(String path, StoreCipher? cipher) {
     damaged: data.damaged,
     undecryptable: data.undecryptable,
     complete: data.complete,
+    migrated: data.migrated,
   );
 }
 
@@ -1565,6 +1619,10 @@ final class _IndexReplay {
   var _complete = true;
   var _valid = true;
   var _done = false;
+
+  /// Whether the file is of the version before (see
+  /// [_IndexData.migrated]).
+  var _migrating = false;
 
   /// Replays records for at most about [microseconds] (or all of them when
   /// null). Returns whether every record has been replayed.
@@ -1627,11 +1685,13 @@ final class _IndexReplay {
       }
       if (header is! Map ||
           header['format'] != _formatName ||
-          header['version'] != _formatVersion ||
+          (header['version'] != _formatVersion &&
+              header['version'] != _formatVersionBefore) ||
           header['cipher'] != _cipher?.id) {
         _valid = false;
         return false;
       }
+      _migrating = header['version'] == _formatVersionBefore;
       return true;
     }
     if (!valid || length == 0) {
@@ -1672,7 +1732,8 @@ final class _IndexReplay {
       case _putRecord
           when _isPacked(bytes, start + 1, end) &&
               _hasPlainNames(bytes, start + 1):
-        _entries.add(Uint8List.sublistView(bytes, start + 1, end));
+        final packed = Uint8List.sublistView(bytes, start + 1, end);
+        _entries.add(_migrating ? _withHashedVary(packed) : packed);
       case _deleteRecord:
         final pos = _entries.find(idAt(start + 1));
         if (pos != null) _entries.remove(pos);
@@ -1695,6 +1756,7 @@ final class _IndexReplay {
           damaged: _damaged,
           undecryptable: _undecryptable,
           complete: _complete,
+          migrated: _migrating,
         );
 }
 

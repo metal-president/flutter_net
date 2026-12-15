@@ -14,13 +14,19 @@ import '../cache_info.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
+import '../keys.dart';
 import '../logging.dart';
 import '../memory_store.dart';
 import '../store.dart';
 import '../store_cipher.dart';
 
 const _formatName = 'net_cache.idb';
-const _formatVersion = 2;
+const _formatVersion = 3;
+
+/// The version of the index of net_cache 0.1.0 and 0.2.0, which the store
+/// writes anew as [_formatVersion] when it opens it: the same records,
+/// with the Vary values themselves in place of their hashes.
+const _formatVersionBefore = 2;
 
 const _indexStore = 'index';
 const _bodyStore = 'bodies';
@@ -64,10 +70,13 @@ const _minimumBytes = 1024 * 1024;
 /// the README).
 ///
 /// The store works in windows and in workers. When IndexedDB cannot be
-/// used (disabled, blocked, or in some private windows), the store works in memory instead, with a warning in the log
-/// and a call to [onError]; [isUsingMemoryFallback] tells. At a sign-out or
-/// a clear of the cache, it then empties the database, when it can open it
-/// at that moment (see [beforeClear]).
+/// used (disabled, blocked, or in some private windows), or the database
+/// that net_cache 0.1.0 or 0.2.0 wrote cannot be written anew with the
+/// hashes of the Vary values (see `CacheEntry.varyValues`), the store
+/// works in memory instead, with a warning in the log and a call to
+/// [onError]; [isUsingMemoryFallback] tells. At a sign-out or a clear of
+/// the cache, it then empties the database, when it can open it at that
+/// moment (see [beforeClear]).
 ///
 /// With a [cipher], the store encrypts the bodies and the index records,
 /// and the keys of both object stores are an HMAC of the entry ids (see
@@ -219,6 +228,16 @@ final class IndexedDbStore extends CacheStore {
   @visibleForTesting
   static bool debugFailOpen = false;
 
+  /// Aborts the transaction that writes anew an index of the version
+  /// before (see [_formatVersionBefore]), for tests.
+  @visibleForTesting
+  static bool debugFailUpgrade = false;
+
+  /// Called, and waited for, before the transaction that writes anew an
+  /// index of the version before, for tests.
+  @visibleForTesting
+  static Future<void> Function()? debugBeforeUpgrade;
+
   /// Opens the database at its current version (which another version of
   /// the package may have raised), and adds the object stores when they
   /// are missing.
@@ -337,8 +356,10 @@ final class IndexedDbStore extends CacheStore {
   }
 
   /// Reads the index into memory, or empties the database when its header
-  /// is missing or of another format or cipher.
-  Future<void> _load() async {
+  /// is missing or of another format or cipher. An index of the version
+  /// before (see [_formatVersionBefore]) is written anew first, with the
+  /// hashes of its Vary values (see [_upgrade]), and read then.
+  Future<void> _load({bool upgraded = false}) async {
     final tx = await _transaction([_indexStore], 'readonly');
     final store = tx.objectStore(_indexStore);
     final keysRequest = store.getAllKeys();
@@ -347,7 +368,8 @@ final class IndexedDbStore extends CacheStore {
     final values = (await _result(valuesRequest))! as JSArray<JSAny?>;
     final keyList = keys.toDart;
     final valueList = values.toDart;
-    var headerValid = false;
+    int? headerVersion;
+    final records = <(String, _Record)>[];
     final damaged = <String>[];
     var undecryptable = 0;
     final cipher = this.cipher;
@@ -355,7 +377,7 @@ final class IndexedDbStore extends CacheStore {
       final key = (keyList[i]! as JSString).toDart;
       final bytes = _bytesOf(valueList[i]);
       if (key == _headerKey) {
-        headerValid = bytes != null && _isHeader(bytes);
+        headerVersion = bytes == null ? null : _versionOf(bytes);
         continue;
       }
       if (bytes == null) {
@@ -379,11 +401,25 @@ final class IndexedDbStore extends CacheStore {
         damaged.add(key);
         continue;
       }
-      _index(record);
+      records.add((key, record));
     }
-    if (!headerValid) {
+    if (headerVersion != _formatVersion &&
+        headerVersion != _formatVersionBefore) {
       await _reset();
       return;
+    }
+    if (headerVersion == _formatVersionBefore) {
+      // Once: the upgrade wrote the header of this version, or failed.
+      if (upgraded) {
+        throw NetCacheStoreException(
+          'The index of the database $name stayed of the version before',
+        );
+      }
+      await _upgrade();
+      return _load(upgraded: true);
+    }
+    for (final (_, record) in records) {
+      _index(record);
     }
     if (undecryptable > 0) {
       _warn(
@@ -402,16 +438,65 @@ final class IndexedDbStore extends CacheStore {
     }
   }
 
-  bool _isHeader(Uint8List bytes) {
+  /// The version of the header [bytes], or null when it is not a header
+  /// of this format and cipher.
+  int? _versionOf(Uint8List bytes) {
     try {
       final header = jsonDecode(utf8.decode(bytes));
-      return header is Map &&
-          header['format'] == _formatName &&
-          header['version'] == _formatVersion &&
-          header['cipher'] == cipher?.id;
+      if (header is! Map ||
+          header['format'] != _formatName ||
+          header['cipher'] != cipher?.id) {
+        return null;
+      }
+      return switch (header['version']) {
+        final int version => version,
+        _ => null,
+      };
     } on FormatException {
-      return false;
+      return null;
     }
+  }
+
+  /// Writes anew an index of the version before (see
+  /// [_formatVersionBefore]), in one transaction: each record with the
+  /// hashes of the Vary values of its entry, and the header of this
+  /// version. The records are read in that transaction, so that what
+  /// another tab changed since [_load] read them is kept: a record that it
+  /// removed (at a sign-out) is not written back, and an index that it
+  /// wrote anew meanwhile (its header is of this version) is left as it
+  /// is. Records that cannot be read are left to [_load]. When the
+  /// transaction fails, nothing of the index changed: the store works in
+  /// memory (see [_open]), and the next start tries again.
+  Future<void> _upgrade() async {
+    await debugBeforeUpgrade?.call();
+    final tx = await _transaction([_indexStore], 'readwrite');
+    final index = tx.objectStore(_indexStore);
+    final header = index.get(_headerKey.toJS);
+    final keys = index.getAllKeys();
+    final values = index.getAll();
+    // The requests run in order: the three results are in when the last
+    // succeeds, while the transaction is still active.
+    values.onsuccess = (web.Event _) {
+      final bytes = _bytesOf(header.result);
+      if (bytes == null || _versionOf(bytes) != _formatVersionBefore) return;
+      final keyList = (keys.result! as JSArray<JSAny?>).toDart;
+      final valueList = (values.result! as JSArray<JSAny?>).toDart;
+      for (var i = 0; i < keyList.length; i++) {
+        final key = keyList[i];
+        if (!key.isA<JSString>()) continue;
+        final name = (key! as JSString).toDart;
+        if (name == _headerKey) continue;
+        final record = _openRecord(_bytesOf(valueList[i]));
+        if (record == null || _keyOf(record.entry.id) != name) continue;
+        final hashed = record.withHashedVary();
+        if (!identical(hashed, record)) {
+          index.put(_buffer(_sealRecord(hashed)), key);
+        }
+      }
+      index.put(_buffer(_header()), _headerKey.toJS);
+      if (debugFailUpgrade) tx.abort();
+    }.toJS;
+    await _complete(tx, 'upgrade of the index');
   }
 
   Uint8List _header() => utf8.encode(
@@ -1103,6 +1188,15 @@ final class IndexedDbStore extends CacheStore {
 /// An entry with the size of its stored (perhaps encrypted) body.
 final class _Record {
   _Record(this.entry, this.storedSize);
+
+  /// This record with the hashes of the Vary values of its entry in place
+  /// of the values (see `hashVaryValues`).
+  _Record withHashedVary() => entry.varyValues.isEmpty
+      ? this
+      : _Record(
+          entry.copyWith(varyValues: hashVaryValues(entry.varyValues)),
+          storedSize,
+        );
 
   /// Reads a record written by [encode], or returns null.
   static _Record? decode(Uint8List bytes) {

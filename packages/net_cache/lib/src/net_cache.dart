@@ -1816,11 +1816,18 @@ class NetCache {
     final declaredLength = encoded ? null : response.contentLength;
     final tooLarge = declaredLength != null && declaredLength > _largestBody;
 
+    // The id comes from the values as they are, so that it stays the
+    // one of the versions before; the entry keeps their hashes only.
+    final sentVary = _varyValues(headers['vary'], sentHeaders);
     final varyValues = {
-      ..._varyValues(headers['vary'], sentHeaders),
+      for (final MapEntry(:key, :value) in sentVary.entries)
+        key: value == null ? null : varyValueHash(value),
       if (post != null) CacheEntry.postRequest: post.marker,
     };
-    final id = entryId(r.key, varyValues);
+    final id = entryId(r.key, {
+      ...sentVary,
+      if (post != null) CacheEntry.postRequest: post.marker,
+    });
     final url = r.resolvedUrl ?? r.url;
     var entry = CacheEntry(
       id: id,
@@ -4905,8 +4912,12 @@ class NetCache {
     String? post,
   ]) {
     CacheEntry? best;
+    // The hashes of the values of the request, by header name: each is
+    // computed once for the variants (and kept no longer than this).
+    final hashes = <String, String?>{};
     for (final variant in variants) {
-      if (!_matches(variant, headers, post) || _sharedForbids(variant)) {
+      if (!_matches(variant, headers, post, hashes) ||
+          _sharedForbids(variant)) {
         continue;
       }
       if (best == null || variant.responseTime.isAfter(best.responseTime)) {
@@ -4916,7 +4927,16 @@ class NetCache {
     return best;
   }
 
-  bool _matches(CacheEntry entry, Map<String, String> headers, [String? post]) {
+  /// Whether a request with [headers] (and [post]) selects [entry]: the
+  /// hash of each of its values that the `Vary` of [entry] names is the
+  /// one that [entry] keeps (see [varyValueHash]). [hashes] keeps the
+  /// hashes of a lookup that compares several entries.
+  bool _matches(
+    CacheEntry entry,
+    Map<String, String> headers, [
+    String? post,
+    Map<String, String?>? hashes,
+  ]) {
     final vary = entry.headers['vary'];
     if (vary != null && splitHeaderList(vary).any((v) => v.trim() == '*')) {
       return false;
@@ -4924,9 +4944,19 @@ class NetCache {
     if (entry.varyValues[CacheEntry.postRequest] != post) return false;
     for (final MapEntry(:key, :value) in entry.varyValues.entries) {
       if (key == CacheEntry.postRequest) continue;
-      if (_normalizeHeaderValue(headers[key]) != value) return false;
+      final hash = hashes == null
+          ? _varyHashOf(headers[key])
+          : hashes.putIfAbsent(key, () => _varyHashOf(headers[key]));
+      if (hash != value) return false;
     }
     return true;
+  }
+
+  /// The hash that an entry keeps of the value [value] of a request
+  /// header (see [varyValueHash]), or null when the header is absent.
+  static String? _varyHashOf(String? value) {
+    final normalized = _normalizeHeaderValue(value);
+    return normalized == null ? null : varyValueHash(normalized);
   }
 
   bool _acceptsFresh(CacheControl requestCc, Freshness fr) {

@@ -246,14 +246,27 @@ The details:
   directory at all and the app ends before it can again, the next start
   may still find them: call `clear` again).
 
-A store keeps, with each entry, the values of the request headers that
-its response names in `Vary`, to match later requests. With
-`Vary: Authorization` or `Vary: Cookie`, that value is the credential
-itself: a `DiskStore` without a `cipher` writes it to its index file as it
-is, and it stays in that file after the entry is removed (by
-`clearAuthorized` too) until the store writes its index anew, which a
-`clear` does. Give the store a `cipher` (see [Encryption](#encryption))
-when the cache directory must not hold credentials.
+A store keeps, with each entry, the SHA-256 hash of each value of the
+request headers that its response names in `Vary`, to match later
+requests, and never the value: with `Vary: Authorization` or
+`Vary: Cookie`, that value is the credential itself. The hash is not
+salted, so a value that can be guessed (a short or common one) can be
+found from it by trying values. It can be found in the same way from
+the id of the entry, which is made from its key and those values, and
+which names the files of a `DiskStore` and the records of an
+`IndexedDbStore` without a `cipher`. A `DiskStore` keeps the hashes and
+the id of a removed entry (by `clearAuthorized` too) in its index file
+until it writes the file anew (when it compacts it, and at a `clear`).
+Give the store a `cipher` (see [Encryption](#encryption)) when the cache
+must not hold them either.
+
+Before 0.2.1 the values themselves were kept. A `DiskStore` or an
+`IndexedDbStore` of an earlier version is written anew with the hashes
+when 0.2.1 opens it. When it cannot be written (a full disk, for
+example), the values stay in it until it can be: a `DiskStore` tries
+again at each flush, an `IndexedDbStore` at the next page load. A store
+of your own keeps what an earlier version gave it until each entry is
+replaced or removed, and such an entry no longer matches a request.
 
 `storeAuthorizedResponses` chooses where these responses go:
 `AuthorizedStorage.store` (the default; on disk with a `DiskStore`),

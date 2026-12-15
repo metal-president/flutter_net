@@ -37,9 +37,6 @@ final class _Disk extends RulesPlatform {
   bool get hasFiles => true;
 
   @override
-  bool get keepsRemovedRecords => true;
-
-  @override
   Future<void> setUp() async {
     _root = Directory.systemTemp.createTempSync('net_cache_rules');
   }

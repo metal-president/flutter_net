@@ -49,6 +49,13 @@
   as it fell back, also when the delete that the fallback started for
   that file found none and returned after the update. Before, that file
   could be left in the directory of the other store.
+- The values of the request headers that a response names in `Vary` (with
+  `Vary: Authorization` or `Vary: Cookie`, the credential itself) are no
+  longer kept: an entry keeps the SHA-256 hash of each, in the memory
+  layer and in every store. Before, a `DiskStore` without a `cipher`
+  wrote them to its index file as they were, and they stayed there after
+  the entry was removed (by `clearAuthorized` too) until the index was
+  written anew; an `IndexedDbStore` kept them in its records.
 
 ### New
 
@@ -64,6 +71,21 @@
 
 ### Behaviour changes
 
+- `CacheEntry.varyValues` holds the hash of each value (see Fixes), as
+  base64url without padding; a header that the request did not send is
+  still null, and the mark of a response to a POST request is unchanged.
+  `CacheEntry.id` is made from the values, as before. A `DiskStore`
+  directory (index format 8 to 9) and an `IndexedDbStore` database
+  (format 2 to 3) of 0.1.0 or 0.2.0 are written anew with the hashes when
+  0.2.1 opens them, and the parts of interrupted downloads that those
+  versions kept are deleted (those downloads start again). When that
+  cannot be written, a `DiskStore` adds nothing to its index file and
+  tries again at each flush, and an `IndexedDbStore` works in memory
+  until the next page load. A store of your own keeps the values that an
+  earlier version gave it until each entry is replaced or removed; such
+  an entry no longer matches a request. A `DiskStore` or an
+  `IndexedDbStore` that an earlier version opens after 0.2.1 starts
+  empty.
 - `clearAuthorized` returns how many entries it removed: one that the
   store could not remove is no longer counted. `clearAuthorizedKeys`
   still returns the key of each entry, those too. The failures of those

@@ -119,8 +119,10 @@ final class CacheEntry implements EvictionCandidate {
     );
   }
 
-  /// A unique identifier of this variant, derived from [key] and
-  /// [varyValues]. Stores use it as the file name of the body.
+  /// A unique identifier of this variant, derived from [key] and the
+  /// values of the request headers whose hashes [varyValues] holds (not
+  /// from the hashes), and from the mark of a response to a POST request
+  /// ([postRequest]). Stores use it as the file name of the body.
   @override
   final String id;
 
@@ -147,10 +149,20 @@ final class CacheEntry implements EvictionCandidate {
   /// them.
   final bool hasAllHeaders;
 
-  /// The values of the request headers named by the response's `Vary`
-  /// field (the secondary key). Null means the header was absent. For a
-  /// response to a POST request (see `CachePost`), [postRequest] identifies
-  /// the request body.
+  /// What the cache keeps of the values of the request headers named by
+  /// the response's `Vary` field (the secondary key): the SHA-256 of each
+  /// value, normalized (its list items trimmed and joined with `, `), as
+  /// UTF-8, in base64url without padding. The values themselves, which
+  /// with `Vary: Authorization` or `Vary: Cookie` are credentials, are
+  /// kept nowhere; a request matches when the hashes of its values are
+  /// the same. Null means the header was absent. For a response to a POST
+  /// request (see `CachePost`), [postRequest] identifies the request body.
+  ///
+  /// Versions before 0.2.1 kept the values themselves. A `DiskStore` and
+  /// an `IndexedDbStore` replace them with their hashes when they open
+  /// what such a version wrote; a store of your own keeps them until each
+  /// entry is stored again or removed, and no request matches such an
+  /// entry meanwhile.
   final Map<String, String?> varyValues;
 
   /// The name in [varyValues] that marks a stored response to a POST
