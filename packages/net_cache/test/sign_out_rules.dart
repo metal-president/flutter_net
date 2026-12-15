@@ -735,59 +735,49 @@ void defineSignOutRules(RulesPlatform platform) {
           }
 
           if (platform.hasTabs && layers.stores) {
-            test(
-              '$rule another tab that had read it gets nothing of it once '
-              'the call has returned',
-              () async {
-                world.open();
-                await world.storeForA(use);
-                final tab = _World(platform, layers)
-                  ..open(over: platform.beside());
-                expect(await tab.ask(use, credentials: _a), _bodyOf(_a));
-                // Read from the store (a response that is always
-                // revalidated asks the network once, which answers 304).
-                expect(
-                  tab.network.requests,
-                  hasLength(use == _checked ? 1 : 0),
-                  reason: 'the requests of the other tab',
-                );
-                await signOut.run(world.cache);
-                tab.arrive(use);
-                await tab.expectNothingOfA(use);
-                expect(world.errors, isEmpty);
-                expect(tab.errors, isEmpty);
-              },
-              // What holds today: without a memory layer, the other tab
-              // finds no body in the database (a lookup still tells of a
-              // response that it would revalidate).
-              skip: layers.memoryMaxBytes == 0 && use != _checked
-                  ? null
-                  : pending(
-                      'a sign-out reaches the other tabs of an IndexedDbStore',
-                    ),
-            );
+            // Two stores of one page stand for two tabs. The call does not
+            // wait for the other tabs (see On the web in the README): each
+            // test waits until the other store has heard of it.
+            test('$rule another tab that had read it gets nothing of it once '
+                'it has heard of the call', () async {
+              world.open();
+              await world.storeForA(use);
+              final beside = platform.beside();
+              final tab = _World(platform, layers)..open(over: beside);
+              final heard = beside.clearedElsewhere.first;
+              expect(await tab.ask(use, credentials: _a), _bodyOf(_a));
+              // Read from the store (a response that is always
+              // revalidated asks the network once, which answers 304).
+              expect(
+                tab.network.requests,
+                hasLength(use == _checked ? 1 : 0),
+                reason: 'the requests of the other tab',
+              );
+              await signOut.run(world.cache);
+              await heard.timeout(const Duration(seconds: 5));
+              tab.arrive(use);
+              await tab.expectNothingOfA(use);
+              expect(world.errors, isEmpty);
+              expect(tab.errors, isEmpty);
+            });
           }
 
           if (platform.hasTabs && !layers.stores) {
-            test(
-              '$rule another tab that holds it in its memory gets nothing '
-              'of it once the call has returned',
-              () async {
-                world.open();
-                final tab = _World(platform, layers)
-                  ..open(over: platform.beside());
-                await tab.storeForA(use);
-                expect(tab.network.requests, isNotEmpty);
-                await signOut.run(world.cache);
-                tab.arrive(use);
-                await tab.expectNothingOfA(use);
-                expect(world.errors, isEmpty);
-                expect(tab.errors, isEmpty);
-              },
-              skip: pending(
-                'a sign-out reaches the other tabs of an IndexedDbStore',
-              ),
-            );
+            test('$rule another tab that holds it in its memory gets nothing '
+                'of it once it has heard of the call', () async {
+              world.open();
+              final beside = platform.beside();
+              final tab = _World(platform, layers)..open(over: beside);
+              final heard = beside.clearedElsewhere.first;
+              await tab.storeForA(use);
+              expect(tab.network.requests, isNotEmpty);
+              await signOut.run(world.cache);
+              await heard.timeout(const Duration(seconds: 5));
+              tab.arrive(use);
+              await tab.expectNothingOfA(use);
+              expect(world.errors, isEmpty);
+              expect(tab.errors, isEmpty);
+            });
           }
 
           // (With the responses of authorized requests in memory, the

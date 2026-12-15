@@ -211,6 +211,19 @@ final class MemoryFrontStore extends CacheStore {
   @override
   Future<void> clearsDone() => inner.clearsDone();
 
+  /// Those of [inner]; the bodies of their scope that this layer keeps are
+  /// forgotten first.
+  @override
+  Stream<CacheClearScope> get clearedElsewhere =>
+      inner.clearedElsewhere.map((scope) {
+        for (final MapEntry(key: id, value: body) in _bodies.entries.toList()) {
+          if (scope == CacheClearScope.all || body.authorized) {
+            _forget(id);
+          }
+        }
+        return scope;
+      });
+
   @override
   bool get keepsEvictionOrder => inner.keepsEvictionOrder;
 
@@ -241,12 +254,16 @@ final class MemoryFrontStore extends CacheStore {
 final class _Body {
   _Body(CacheEntry entry, this.headers, this.bytes)
     : storedAt = entry.storedAt.millisecondsSinceEpoch,
-      digest = entry.digest;
+      digest = entry.digest,
+      authorized = entry.authorized;
 
   /// The version of the entry that the body is of: when it was stored (to
   /// the millisecond, as the stores keep it), and the digest of the body.
   final int storedAt;
   final String? digest;
+
+  /// Whether the entry is of an authorized request.
+  final bool authorized;
   final Map<String, String> headers;
   final Uint8List bytes;
 

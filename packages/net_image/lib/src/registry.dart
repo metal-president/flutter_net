@@ -156,6 +156,49 @@ abstract final class NetImageRegistry {
     binding.ensureVisualUpdate();
   }
 
+  /// The caches whose clears [watchClears] watches.
+  static final _watchedClears = Expando<bool>();
+
+  /// Watches the clears of [cache] that no `NetImage.clearAuthorized` or
+  /// `NetImage.clearAll` makes: a `clearAuthorized` or `clear` that the
+  /// app calls on the cache itself, and a sign-out or a clear that another
+  /// tab of the site makes, which the cache follows (with an
+  /// `IndexedDbStore`: see `CacheStore.clearedElsewhere`). Once the cache
+  /// has removed, what is decoded goes as at a sign-out: Flutter's
+  /// `ImageCache` is emptied, and the widgets that show an image of the
+  /// cache stored for an authorized request (after a clear: every image
+  /// of the cache) show it no more, and load again after the next frame.
+  /// A load of an authorized request that goes on keeps its image: its
+  /// request was sent before.
+  static void watchClears(NetCache cache) {
+    if (_watchedClears[cache] ?? false) return;
+    _watchedClears[cache] = true;
+    cache.updates.listen((change) {
+      if (change.type == CacheChangeType.cleared) {
+        _clearedOutside(cache, change.scope);
+      }
+    }, onError: (Object _) {});
+  }
+
+  static void _clearedOutside(NetCache cache, CacheClearScope? scope) {
+    // `NetImage.clearAuthorized` and `NetImage.clearAll` forget what is
+    // decoded themselves.
+    if (signingOut) return;
+    // (Null where no binding exists: nothing is decoded or shown there.)
+    final imageCache = imageCacheOrNull;
+    if (imageCache == null) return;
+    imageCache
+      ..clear()
+      ..clearLiveImages();
+    final all = scope != CacheClearScope.authorized;
+    for (final client in allClients) {
+      if (!identical(client.imageCache, cache)) continue;
+      if (all || (client.shownInfo?.storedWithAuthorization ?? false)) {
+        client.signedOut();
+      }
+    }
+  }
+
   /// Records a key that may be in the `ImageCache`: when a provider
   /// makes the key, and again when its load starts (a key that was
   /// forgotten between the two, while the load was deferred, is recorded

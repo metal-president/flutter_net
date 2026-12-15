@@ -153,8 +153,10 @@ response is stored as usual. `peek` and `contains` wait in the same way,
 and find nothing after that time.
 
 On the web, the browser keeps an HTTP cache of its own, which the call
-does not empty, and the tabs of a site share an `IndexedDbStore`, each
-with its own copy of the index: see [On the web](#on-the-web) for both.
+does not empty, and the tabs of a site share the database of an
+`IndexedDbStore`: the call removes what every tab stored there, and the
+other open tabs sign out too, once they learn of it. See
+[On the web](#on-the-web) for both.
 
 What the call does:
 
@@ -1076,17 +1078,29 @@ rules of RFC 9111 for shared caches:
     whose body another tab removed is a miss and leaves the index. When
     another tab upgrades the database, the store closes it and opens it
     again.
-  - For a sign-out, this means that `clearAuthorized` in one tab removes
-    only the entries that this tab's copy of the index knows: what another
-    tab stored since this tab opened the store stays in the database
-    unless that tab removes it itself (a tab that was closed since
-    cannot), and a later page load finds it. `clear` empties the
-    database, with what every tab stored; a store that is opened for the
-    sign-out reads the index as it is then, so its `clearAuthorized`
-    removes what every tab stored until then. A tab that stays open can
-    still answer with what it holds in memory until it signs out itself
-    or is loaded again. Where several tabs can be open, sign out with
-    `clear`, in each open tab.
+  - A sign-out reaches every tab. Before `clearAuthorized` removes, the
+    store reads the index of the database again, so that the call also
+    removes what the other tabs stored since this tab read it (tabs that
+    have closed since too). With 1,000 entries, this took about 0.1 s in
+    Chrome on the Linux VM of [Performance](#performance), and 0.8 s with
+    10,000, in slices. `clear` empties the database, with what every tab
+    stored.
+  - When the call starts, the store tells the other open tabs of the
+    site whose store uses the same database (with a `BroadcastChannel`).
+    Each of them signs out as well, and its `updates` get a `cleared`
+    change: at a `clearAuthorized`, it no longer returns what it holds in
+    memory of the user, and removes what its copy of the index lists of
+    authorized requests (a cache with `shared` does nothing then, as at
+    its own `clearAuthorized`); at a `clear`, it forgets its copy of the
+    index and what it holds in memory. A request that it starts once it
+    learnt of the call waits for its removal, as during a sign-out of its
+    own. The call does not wait for the other tabs: until the message
+    reaches a tab, it may still answer from what it holds in memory. In
+    Chrome, a tab that the browser froze in the background learns of it
+    at once, and removes when it runs again. Where the browser gives no
+    `BroadcastChannel`, the other tabs learn of nothing: one that stays
+    open can still answer with what it holds in memory until it signs out
+    itself or is loaded again.
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
@@ -1236,7 +1250,9 @@ them in the background.
 An `IndexedDbStore` that could not open its database does the same with
 the database: at those calls it opens it, if it can at that moment, and
 empties it (for every tab of the site), and it works in memory until the
-page reloads.
+page reloads. It tells the other tabs of those calls, and learns of
+theirs, as a store that uses the database does (see
+[On the web](#on-the-web)).
 
 A store that left its directory while it ran deletes the files of its
 entries there, those of earlier runs included, once each, and no other
@@ -1268,7 +1284,10 @@ to pass `CacheStore.clearsDone` on as well, which the cache calls once
 its removals are written: without it, a `DiskStore` keeps the file
 `pending-clear` of a removal (see [Signing out](#signing-out)) until its
 next start, which removes that scope again, and what was stored after
-the sign-out in that scope is downloaded again.
+the sign-out in that scope is downloaded again. And it has to pass
+`CacheStore.clearedElsewhere` on, through which an `IndexedDbStore` tells
+the sign-outs of the other tabs: without it, the cache of this tab does
+not sign out with them (see [On the web](#on-the-web)).
 
 ### Encryption
 

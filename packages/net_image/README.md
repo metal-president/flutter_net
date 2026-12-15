@@ -511,10 +511,19 @@ from it for the next one. Have the server send `Vary: Authorization` or
 `Cache-Control: no-store` with the images that differ by user.
 
 With `webPersistentCache`, the tabs of the site share the stored images,
-and `NetImage.clearAuthorized()` in one tab leaves what another tab
-stored since this tab opened the cache. `NetImage.clearAll()` empties
-the store, with what every tab stored. A tab that stays open can still
-show what it holds in memory: sign out there too, or load it again.
+and a sign-out reaches every tab: `NetImage.clearAuthorized()` in one tab
+also removes what the other tabs stored, and tells the other open tabs
+of the site (see On the web in the
+[`net_cache` README](https://pub.dev/packages/net_cache#on-the-web)).
+Once the cache of another tab has removed, that tab empties Flutter's
+`ImageCache`, and its widgets that show an image of an authorized request
+show it no more and load again after the next frame;
+`NetImage.clearAll()` does the same with every image. Until the message
+reaches a tab (or where the browser gives no `BroadcastChannel`), it can
+still show what it holds in memory. The same happens in a tab whose app
+calls `clearAuthorized` or `clear` itself on a cache that images load
+through, instead of `NetImage.clearAuthorized()` or
+`NetImage.clearAll()`.
 
 An image that the browser shows itself (an `<img>` element: see
 [On the web](#on-the-web)) is fetched by the browser, with its cookies
@@ -732,8 +741,10 @@ stays stored, since another download would give the same result.
   The cache then holds up to 50 MB (`diskCacheBytes`), or less when the
   browser grants less, and `NetImageMode.disk` becomes the default mode.
   Tabs of the same site share it, without following each other's changes
-  while open. In a private window or when storage is blocked, it works in
-  memory, with a warning. Call it before the first image loads.
+  while open, except a sign-out or a clear, which reaches every open tab
+  (see [Signing out](#signing-out)). In a private window or when storage
+  is blocked, it works in memory, with a warning. Call it before the
+  first image loads.
 
 ## Notes
 

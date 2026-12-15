@@ -17,6 +17,7 @@ import '../errors.dart';
 import '../keys.dart';
 import '../logging.dart';
 import '../memory_store.dart';
+import '../slices.dart';
 import '../store.dart';
 import '../store_cipher.dart';
 
@@ -38,6 +39,14 @@ const _headerKey = '#header';
 /// The lowest byte limit that the browser's estimate sets, so that writes
 /// are still tried (and the estimate read again when one is refused).
 const _minimumBytes = 1024 * 1024;
+
+/// The longest slice of work, in microseconds, between two returns to the
+/// event loop when the store reads its index again.
+const _sliceMicroseconds = 500;
+
+/// What a store tells the other stores of its database when a removal of
+/// a scope starts: this, followed by the name of the scope.
+const _clearedMessage = 'net_cache.cleared:';
 
 /// A [CacheStore] that keeps bodies and metadata in the browser's
 /// IndexedDB, so that they survive reloads and new visits. For the web
@@ -63,11 +72,12 @@ const _minimumBytes = 1024 * 1024;
 /// copy of the index, which does not follow the writes of other tabs: an
 /// entry whose body another tab removed is a miss and leaves the index.
 /// When another tab upgrades the database, the store closes it and opens
-/// it again on its next operation. For a sign-out, this means that
-/// `NetCache.clearAuthorized` in one tab removes the entries that this
-/// tab's copy knows, and leaves what another tab stored since, while
-/// `NetCache.clear` empties the database for every tab (see On the web in
-/// the README).
+/// it again on its next operation. A sign-out reaches every tab: before
+/// `NetCache.clearAuthorized` removes, the store reads the index again
+/// (see [beforeClear]), and `NetCache.clear` empties the database. When
+/// either starts, the store tells the stores of the other tabs (on a
+/// `BroadcastChannel`; see [clearedElsewhere]), and their caches sign out
+/// as well (see On the web in the README).
 ///
 /// The store works in windows and in workers. When IndexedDB cannot be
 /// used (disabled, blocked, or in some private windows), or the database
@@ -155,6 +165,30 @@ final class IndexedDbStore extends CacheStore {
   Timer? _flushTimer;
   Future<void>? _background;
 
+  /// The channel on which the stores of the database, in the other tabs
+  /// of the site (and in this page), tell each other of their sign-outs
+  /// and clears; null before the store opens, once it closed, and where
+  /// the browser gives no `BroadcastChannel`.
+  web.BroadcastChannel? _channel;
+
+  /// The clears that the other stores told (see [clearedElsewhere]).
+  final _clearsElsewhere = StreamController<CacheClearScope>.broadcast(
+    sync: true,
+  );
+
+  /// How many times the index in memory was emptied: by [_reset], or at a
+  /// clear that another store told (see [_heard]). A reading again of the
+  /// index that sees this change ([_readIndexAgain]) leaves the index as
+  /// it is.
+  int _emptied = 0;
+
+  /// While [_readIndexAgain] runs: the ids that the store indexed or
+  /// removed meanwhile; null otherwise.
+  Set<String>? _changedMeanwhile;
+
+  /// Serializes [_readIndexAgain].
+  Future<void> _readingAgain = Future<void>.value();
+
   late final Hmac? _namer = switch (cipher) {
     null => null,
     final cipher => Hmac(sha256, cipher.nameKey),
@@ -168,6 +202,20 @@ final class IndexedDbStore extends CacheStore {
 
   @override
   Duration? get maxUnusedAge => _maxUnusedAge;
+
+  /// The sign-outs and clears of the other stores of the database: those
+  /// of the other tabs of the site, and of another store of the same
+  /// [name] in this page. Each store tells the others, on a
+  /// `BroadcastChannel`, when a removal starts: a sign-out (its
+  /// [beforeClear] with [CacheClearScope.authorized]) or a clear (its
+  /// [clear], or [beforeClear] while it works in memory). A store learns
+  /// of them once it has opened, until it closes, also while it works in
+  /// memory; not of its own. Before it tells a clear here, a store that
+  /// uses its database forgets the entries it knows (the other store
+  /// empties the database); at a sign-out, the cache removes those of
+  /// authorized requests that the store lists.
+  @override
+  Stream<CacheClearScope> get clearedElsewhere => _clearsElsewhere.stream;
 
   /// Whether the store works in memory because IndexedDB could not be
   /// used. Known after the first operation; see [isAvailable].
@@ -197,6 +245,9 @@ final class IndexedDbStore extends CacheStore {
   }
 
   Future<void> _open() async {
+    // First: a clear that another tab makes while this store reads the
+    // index is not missed.
+    _listen();
     try {
       await _load();
     } on Object catch (error, stack) {
@@ -509,10 +560,7 @@ final class IndexedDbStore extends CacheStore {
 
   /// Empties the database and writes the header.
   Future<void> _reset() async {
-    _entries.clear();
-    _byKey.clear();
-    _bytes = 0;
-    _pendingTouches.clear();
+    _forgetIndex();
     final tx = await _transaction([_indexStore, _bodyStore], 'readwrite');
     final index = tx.objectStore(_indexStore);
     tx.objectStore(_bodyStore).clear();
@@ -569,13 +617,25 @@ final class IndexedDbStore extends CacheStore {
   }
 
   void _index(_Record record) {
-    _unindex(record.entry.id);
+    _changedMeanwhile?.add(record.entry.id);
+    _indexQuietly(record);
+  }
+
+  _Record? _unindex(String id) {
+    _changedMeanwhile?.add(id);
+    return _unindexQuietly(id);
+  }
+
+  /// [_index] and [_unindex], which [_readIndexAgain] does not take for
+  /// the changes of the store meanwhile.
+  void _indexQuietly(_Record record) {
+    _unindexQuietly(record.entry.id);
     _entries[record.entry.id] = record;
     (_byKey[record.entry.key] ??= {}).add(record.entry.id);
     _bytes += record.storedSize;
   }
 
-  _Record? _unindex(String id) {
+  _Record? _unindexQuietly(String id) {
     final record = _entries.remove(id);
     if (record == null) return null;
     _bytes -= record.storedSize;
@@ -1041,11 +1101,22 @@ final class IndexedDbStore extends CacheStore {
     await _ensureReady();
     final fallback = _fallback;
     if (fallback != null) return fallback.clear();
+    _tell(CacheClearScope.all);
     await _reset();
   }
 
   /// Before the cache removes the entries of [scope] (at a sign-out, or a
   /// `clear` of the cache).
+  ///
+  /// A store that uses its database tells the other stores of it of a
+  /// sign-out ([CacheClearScope.authorized]; see [clearedElsewhere]), and
+  /// reads its index records again, so that the cache then removes, of
+  /// what this store lists, what the other tabs stored since it read them
+  /// too, and not what they removed. When the records cannot be read, this
+  /// throws a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to [scope], and what the
+  /// other tabs stored may stay. Before a clear, it does nothing here: its
+  /// [clear] tells the other stores, and empties the database.
   ///
   /// A store that could not open its database works in memory (see
   /// [isUsingMemoryFallback]): it never read what earlier page loads
@@ -1058,13 +1129,202 @@ final class IndexedDbStore extends CacheStore {
   /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
   /// set to [scope], and the store tries again at the next call of this
   /// method and when it closes. Where the browser gives no IndexedDB at
-  /// all, nothing was stored, and this returns. A store that uses its
-  /// database does nothing here.
+  /// all, nothing was stored, and this returns. Before it empties the
+  /// database, it tells the other stores of [scope] (also of a clear).
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     await _ensureReady();
-    if (_fallback == null) return;
-    await _emptyDatabase(scope);
+    if (_fallback != null) {
+      _tell(scope);
+      await _emptyDatabase(scope);
+      return;
+    }
+    if (scope != CacheClearScope.authorized) return;
+    _tell(scope);
+    await _readIndexAgain();
+  }
+
+  /// Called, and waited for, once [_readIndexAgain] has read the index
+  /// records, before it compares them with the index in memory, for
+  /// tests.
+  @visibleForTesting
+  static Future<void> Function()? debugBeforeReconcile;
+
+  /// Reads the index records of the database again before a sign-out, so
+  /// that what the cache then removes of what the store lists includes
+  /// what the other tabs of the site stored since this store read the
+  /// index (tabs that have closed since too): adds the entries that it
+  /// does not know, and the other version of an entry that another tab
+  /// stored again; removes from memory those that are no longer in the
+  /// database. What the store itself indexed or removed meanwhile stays as
+  /// it is, and the index stays as it is when it was emptied meanwhile. In
+  /// slices, between which the store goes on working. Throws a
+  /// [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to
+  /// [CacheClearScope.authorized] when the records cannot be read.
+  Future<void> _readIndexAgain() {
+    final run = _readingAgain.then((_) => _readIndexOnce());
+    _readingAgain = run.then<void>((_) {}, onError: (Object _) {});
+    return run;
+  }
+
+  Future<void> _readIndexOnce() async {
+    // A removal of this store that started before has its deletion in a
+    // transaction made before the one that reads here, which IndexedDB
+    // runs first: the records read do not have it. One that starts later
+    // takes the entry out of the index first, which [changed] notes.
+    final changed = _changedMeanwhile = <String>{};
+    final emptied = _emptied;
+    bool stale() => _closed || _emptied != emptied;
+    try {
+      final tx = await _transaction([_indexStore], 'readonly');
+      final index = tx.objectStore(_indexStore);
+      final keysRequest = index.getAllKeys();
+      final valuesRequest = index.getAll();
+      final keyList = ((await _result(keysRequest))! as JSArray<JSAny?>).toDart;
+      final valueList =
+          ((await _result(valuesRequest))! as JSArray<JSAny?>).toDart;
+      await debugBeforeReconcile?.call();
+      final watch = Stopwatch()..start();
+      // The keys of the records in the database, also of those that this
+      // store cannot read: an entry of it with such a key stays.
+      final present = <String>{};
+      final found = <_Record>[];
+      for (var i = 0; i < keyList.length; i++) {
+        if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+          await _yieldSlice(watch);
+          watch.reset();
+        }
+        final jsKey = keyList[i];
+        if (!jsKey.isA<JSString>()) continue;
+        final key = (jsKey! as JSString).toDart;
+        final bytes = _bytesOf(valueList[i]);
+        if (key == _headerKey) continue;
+        present.add(key);
+        final record = _openRecord(bytes);
+        if (record != null && _keyOf(record.entry.id) == key) {
+          found.add(record);
+        }
+      }
+      if (stale()) {
+        endSlice(watch);
+        return;
+      }
+      for (final record in found) {
+        if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+          await _yieldSlice(watch);
+          watch.reset();
+          if (stale()) return;
+        }
+        final id = record.entry.id;
+        if (changed.contains(id)) continue;
+        final known = _entries[id];
+        if (known != null) {
+          if (_sameVersion(known, record)) continue;
+          if (known.entry.lastAccessedAt.isAfter(record.entry.lastAccessedAt)) {
+            record.entry = record.entry.copyWith(
+              lastAccessedAt: known.entry.lastAccessedAt,
+            );
+          }
+        }
+        _indexQuietly(record);
+      }
+      for (final id in _entries.keys.toList()) {
+        if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+          await _yieldSlice(watch);
+          watch.reset();
+          if (stale()) return;
+        }
+        if (changed.contains(id) || !_entries.containsKey(id)) continue;
+        if (present.contains(_keyOf(id))) continue;
+        _unindexQuietly(id);
+      }
+      endSlice(watch);
+    } on Object catch (error, stack) {
+      Error.throwWithStackTrace(
+        NetCacheStoreException.incompleteClear(
+          'The index of the IndexedDB database $name could not be read '
+          'again: what other tabs stored since this one read it may not be '
+          'removed',
+          CacheClearScope.authorized,
+          error,
+        ),
+        stack,
+      );
+    } finally {
+      _changedMeanwhile = null;
+    }
+  }
+
+  /// Empties the index in memory.
+  void _forgetIndex() {
+    _entries.clear();
+    _byKey.clear();
+    _bytes = 0;
+    _pendingTouches.clear();
+    _emptied++;
+  }
+
+  /// Opens [_channel], where the browser gives a `BroadcastChannel`.
+  void _listen() {
+    if (!globalContext.has('BroadcastChannel')) return;
+    try {
+      _channel = web.BroadcastChannel('net_cache:$name')
+        ..onmessage = (web.MessageEvent event) {
+          final scope = _scopeOf(event.data);
+          if (scope != null) _heard(scope);
+        }.toJS;
+    } on Object catch (error, stack) {
+      // Refused here (an opaque origin, for example): the store tells and
+      // learns of no clear.
+      _log(LogLevel.debug, 'No BroadcastChannel: $error', error, stack);
+    }
+  }
+
+  /// The scope that a message on [_channel] tells, or null.
+  static CacheClearScope? _scopeOf(JSAny? data) {
+    if (data == null || !data.isA<JSString>()) return null;
+    final text = (data as JSString).toDart;
+    for (final scope in CacheClearScope.values) {
+      if (text == '$_clearedMessage${scope.name}') return scope;
+    }
+    return null;
+  }
+
+  /// A removal of [scope] that another store of the database started.
+  void _heard(CacheClearScope scope) {
+    // (Not once the store closed: [_stopListening] takes the handler away
+    // as it closes.)
+    // The other store empties the database: what this one knows of it is
+    // gone (and a reading again that runs leaves the index as it is).
+    if (scope == CacheClearScope.all && _fallback == null) _forgetIndex();
+    _clearsElsewhere.add(scope);
+  }
+
+  /// Tells the other stores of the database that a removal of [scope]
+  /// starts.
+  void _tell(CacheClearScope scope) {
+    try {
+      _channel?.postMessage('$_clearedMessage${scope.name}'.toJS);
+    } on Object catch (error, stack) {
+      _log(
+        LogLevel.debug,
+        'The other tabs were not told: $error',
+        error,
+        stack,
+      );
+    }
+  }
+
+  /// Closes [_channel] and [clearedElsewhere].
+  void _stopListening() {
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) {
+      channel.onmessage = null;
+      channel.close();
+    }
+    unawaited(_clearsElsewhere.close());
   }
 
   /// Empties the database, which this store could not open (see
@@ -1161,6 +1421,7 @@ final class IndexedDbStore extends CacheStore {
         }
       }
       _closed = true;
+      _stopListening();
       await fallback.close();
       return;
     }
@@ -1173,6 +1434,7 @@ final class IndexedDbStore extends CacheStore {
       await _background;
     }
     _closed = true;
+    _stopListening();
     final database = _database;
     _database = null;
     if (database != null) {
@@ -1244,6 +1506,30 @@ final class _IndexedDbWriter implements CacheWriter {
     _done = true;
     _body.clear();
   }
+}
+
+/// Reports the slice measured by [watch] (see `yieldSlice`), and returns
+/// to the event loop on a message to a port of its own: the browser runs
+/// it as the next task, where it delays a timer of zero duration that
+/// follows others to 4 ms. With `debugWorkWithoutTimers`, only lets the
+/// microtasks run. The caller resets [watch] afterwards.
+Future<void> _yieldSlice(Stopwatch watch) {
+  endSlice(watch);
+  if (debugWorkWithoutTimers) return Future<void>.value();
+  final web.MessageChannel channel;
+  try {
+    channel = web.MessageChannel();
+  } on Object {
+    return afterEventLoop();
+  }
+  final returned = Completer<void>();
+  channel.port1.onmessage = (web.MessageEvent _) {
+    channel.port1.close();
+    channel.port2.close();
+    returned.complete();
+  }.toJS;
+  channel.port2.postMessage(null);
+  return returned.future;
 }
 
 /// The bytes of a stored `ArrayBuffer`, or null for anything else.

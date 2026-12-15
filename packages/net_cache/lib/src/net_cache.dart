@@ -244,7 +244,12 @@ class NetCache {
        _limiter = ConcurrencyLimiter(
          maxPerHost: maxConnectionsPerHost,
          maxTotal: maxConnections,
-       );
+       ) {
+    _clearsElsewhere = _store.clearedElsewhere.listen(
+      _onClearedElsewhere,
+      onError: (Object _, StackTrace _) {},
+    );
+  }
 
   static NetCache? _instance;
 
@@ -483,7 +488,10 @@ class NetCache {
 
   /// Changes to entries: responses stored, replaced, confirmed unchanged,
   /// invalidated or evicted, and one change for each [clear] or
-  /// [clearAuthorized]. Delivered asynchronously. A response is stored
+  /// [clearAuthorized], and for each sign-out or clear of another tab of
+  /// the site that the store tells (with an `IndexedDbStore`: see
+  /// `CacheStore.clearedElsewhere`), once the cache has removed what it
+  /// keeps of it. Delivered asynchronously. A response is stored
   /// after its body ended: its change comes after that (call [flush] to
   /// wait for it, for example before subscribing in a test).
   Stream<CacheChange> get updates => _changes.stream;
@@ -3345,8 +3353,11 @@ class NetCache {
   /// open its database, deletes there what earlier runs stored; a
   /// `DiskStore` that uses its directory deletes again the files of the
   /// parts of interrupted downloads that it removed before and could not
-  /// delete then (of any request). When that
-  /// fails, [onError] gets a [NetCacheStoreException] with
+  /// delete then (of any request); an `IndexedDbStore` that uses its
+  /// database reads its index again, so that the call also removes what
+  /// the other tabs of the site stored since, and tells the other open
+  /// tabs, whose caches sign out as well (see On the web in the README).
+  /// When that fails, [onError] gets a [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear], and the call goes on and
   /// returns (see "A sign-out while the store works in memory" in the
   /// README).
@@ -3481,8 +3492,14 @@ class NetCache {
     return (removed, count);
   }
 
-  /// The removal of [_clearAuthorizedRunning], one of [_removals].
-  Future<(List<String>, int)> _removeForSignOut() async {
+  /// The removal of [_clearAuthorizedRunning], one of [_removals]; with
+  /// [elsewhere], that of a sign-out that another store of the same
+  /// storage started (see [_onClearedElsewhere]): the store is not asked
+  /// to prepare it ([_beforeClear]), which would tell the other stores
+  /// again.
+  Future<(List<String>, int)> _removeForSignOut({
+    bool elsewhere = false,
+  }) async {
     _authorizedGeneration++;
     _negative.removeWhere((_, e) => e.authorized);
     // The responses of authorized requests that were read and are not
@@ -3496,7 +3513,9 @@ class NetCache {
     final left = _Leftovers();
     var count = 0;
     final removed = await _afterStoppingWrites(() async {
-      final before = await _beforeClear(CacheClearScope.authorized);
+      final before = elsewhere
+          ? null
+          : await _beforeClear(CacheClearScope.authorized);
       final tried = await _removeAuthorized(left);
       final removed = tried.values.toList();
       // The entries removed, and the responses not stored yet of the keys
@@ -4212,8 +4231,12 @@ class NetCache {
     );
   }
 
-  /// The removal of [clear], one of [_removals].
-  Future<void> _removeForClear() async {
+  /// The removal of [clear], one of [_removals]; with [elsewhere], that
+  /// of a clear that another store of the same storage started (see
+  /// [_onClearedElsewhere]): the other store empties the storage, and
+  /// this removes what the store still lists (what it keeps in memory,
+  /// or what was stored since), one by one, instead of clearing it again.
+  Future<void> _removeForClear({bool elsewhere = false}) async {
     // Like clearAuthorized: authorized requests in progress do not store.
     _authorizedGeneration++;
     // Nor do the downloads that ended and are not stored yet (see
@@ -4221,6 +4244,10 @@ class NetCache {
     _cacheGeneration++;
     _negative.clear();
     _protected.clear();
+    if (elsewhere) {
+      await _afterStoppingWrites(_removeAllListed);
+      return;
+    }
     await _afterStoppingWrites(() async {
       if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
         _reportError(e, s);
@@ -4250,6 +4277,81 @@ class NetCache {
         rethrow;
       }
     });
+  }
+
+  /// Removes, under the write lock, every entry that the store lists, for
+  /// [_removeForClear] with `elsewhere`: those of authorized requests as a
+  /// sign-out removes them (what it cannot remove is not returned, and is
+  /// told; see [_removeAuthorized]), then the others. The first failure
+  /// of those goes to [onError], with how many are left.
+  Future<void> _removeAllListed() async {
+    final left = _Leftovers();
+    await _removeAuthorized(left);
+    _keepLeftovers(left);
+    _tellLeftovers(left, closing: false);
+    if (_storeClosing) return;
+    final ids = await _store.findIds((_) => true);
+    Object? failure;
+    StackTrace? failureStack;
+    var failed = 0;
+    for (final id in ids) {
+      if (_storeClosing) return;
+      try {
+        await _store.remove(id);
+      } on Object catch (error, stack) {
+        failed++;
+        failure ??= error;
+        failureStack ??= stack;
+      }
+    }
+    if (failure != null) {
+      _reportError(
+        NetCacheStoreException.incompleteClear(
+          'After a clear in another tab, $failed stored '
+          '${failed == 1 ? 'response' : 'responses'} could not be removed',
+          CacheClearScope.all,
+          failure,
+        ),
+        failureStack!,
+      );
+    }
+  }
+
+  /// The subscription to `CacheStore.clearedElsewhere` of [_store].
+  late final StreamSubscription<CacheClearScope> _clearsElsewhere;
+
+  /// A sign-out or a clear that another store of the same storage
+  /// started (another tab of the site, with an `IndexedDbStore`), which
+  /// the store tells when it learns of it: the cache signs out as well, as
+  /// [clearAuthorized] or [clear] would, without telling the store a
+  /// removal (so that the other stores are not told again). Requests wait
+  /// for it as for a sign-out of this cache (see [_removals]), and
+  /// [updates] receive a [CacheChangeType.cleared] change at its end. A
+  /// [shared] cache does nothing at a sign-out, as at its own
+  /// [clearAuthorized].
+  void _onClearedElsewhere(CacheClearScope scope) {
+    if (_closed) return;
+    if (scope == CacheClearScope.authorized && shared) return;
+    unawaited(_clearElsewhere(scope));
+  }
+
+  Future<void> _clearElsewhere(CacheClearScope scope) async {
+    _clearsRunning++;
+    try {
+      await _asRemoval(
+        () => scope == CacheClearScope.all
+            ? _removeForClear(elsewhere: true)
+            : _removeForSignOut(elsewhere: true),
+      );
+    } on Object catch (error, stack) {
+      // A cache that closed meanwhile.
+      if (!_closed) _reportError(error, stack);
+      return;
+    } finally {
+      _clearsRunning--;
+    }
+    if (_closed) return;
+    _emit(CacheChange(key: null, type: CacheChangeType.cleared, scope: scope));
   }
 
   /// Lets the store remove, before the removal of [scope] and under the
@@ -4897,6 +4999,7 @@ class NetCache {
     if (_closed) return;
     _closed = true;
     _closing.complete();
+    unawaited(_clearsElsewhere.cancel());
     // The requests that wait for the removal of a sign-out stop waiting
     // (see _removalsEnded), and fail as cancelled.
     for (final wait in [..._removalWaits]) {

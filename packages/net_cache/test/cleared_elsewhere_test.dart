@@ -1,0 +1,346 @@
+// A clear that another store of the same storage made (another tab of a
+// site, with an IndexedDbStore): the store tells it on
+// CacheStore.clearedElsewhere, and the cache removes what it keeps of
+// that scope as at a sign-out of its own, without telling the store a
+// removal again.
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:net_cache/net_cache.dart';
+import 'package:net_cache/src/memory_front.dart';
+import 'package:net_cache/testing.dart';
+import 'package:test/test.dart';
+
+const _a = {'authorization': 'Bearer A'};
+final _mine = Uri.parse('https://example.com/me');
+final _open = Uri.parse('https://example.com/news');
+
+/// A store in memory that another store shares: [elsewhere] tells the
+/// clears of the other one.
+final class _Shared extends CacheStore {
+  final inner = MemoryStore(maxBytes: 1 << 20);
+
+  // Closed by the tear-down of each test.
+  // ignore: close_sinks
+  final elsewhere = StreamController<CacheClearScope>.broadcast();
+  final events = <String>[];
+
+  /// While set, removals wait for it.
+  Completer<void>? holdRemovals;
+
+  /// Whether removals throw.
+  var refuseRemovals = false;
+
+  @override
+  Stream<CacheClearScope> get clearedElsewhere => elsewhere.stream;
+
+  @override
+  int get maxBytes => inner.maxBytes;
+  @override
+  int? get maxEntries => inner.maxEntries;
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+  @override
+  Future<void> remove(String id) async {
+    events.add('remove');
+    await holdRemovals?.future;
+    if (refuseRemovals) throw StateError('refused');
+    await inner.remove(id);
+  }
+
+  @override
+  Future<void> clear() async {
+    events.add('clear');
+    await inner.clear();
+  }
+
+  @override
+  Future<void> beforeClear(CacheClearScope scope) async {
+    events.add('beforeClear ${scope.name}');
+  }
+
+  @override
+  Future<void> clearsDone() async {
+    events.add('clearsDone');
+  }
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+  @override
+  Future<void> flush() async {
+    events.add('flush');
+    await inner.flush();
+  }
+
+  @override
+  Future<void> close() => inner.close();
+}
+
+void main() {
+  late _Shared store;
+  late FakeNetwork network;
+  late List<Object> errors;
+  late List<CacheChange> changes;
+
+  setUp(() {
+    store = _Shared();
+    addTearDown(() => store.elsewhere.close());
+    errors = [];
+    changes = [];
+    network = FakeNetwork(
+      fallback: (request) => FakeResponse(
+        200,
+        body: 'of ${request.headers['authorization'] ?? 'anyone'}',
+        headers: {'cache-control': 'max-age=600'},
+      ),
+    );
+  });
+
+  NetCache open({
+    int memoryMaxBytes = 0,
+    AuthorizedStorage storage = AuthorizedStorage.store,
+    bool shared = false,
+  }) {
+    final cache = NetCache(
+      store: store,
+      client: network,
+      memoryMaxBytes: memoryMaxBytes,
+      storeAuthorizedResponses: storage,
+      shared: shared,
+      retry: RetryOptions.none,
+      logLevel: LogLevel.none,
+      onError: (error, _) => errors.add(error),
+    );
+    cache.updates.listen(changes.add);
+    addTearDown(() async {
+      store.holdRemovals?.complete();
+      await cache.close();
+    });
+    return cache;
+  }
+
+  Future<String?> stored(NetCache cache, Uri url) async {
+    final response = await cache.get(url, policy: CachePolicy.cacheOnly);
+    return response.statusCode == 200 ? response.body : null;
+  }
+
+  /// Stores a response of user A and one without credentials.
+  Future<void> storeBoth(NetCache cache) async {
+    expect((await cache.get(_mine, headers: _a)).body, 'of Bearer A');
+    expect((await cache.get(_open)).body, 'of anyone');
+    await cache.flush();
+    // Read once more: from the memory layer, when there is one.
+    expect(await stored(cache, _mine), 'of Bearer A');
+    changes.clear();
+    store.events.clear();
+  }
+
+  /// Lets the cache handle what the store told.
+  Future<void> settle() => pumpEventQueue();
+
+  for (final memory in [0, 1 << 20]) {
+    final layer = memory == 0 ? 'without' : 'with';
+
+    test('$layer a memory layer: a clear of the responses of authorized '
+        'requests elsewhere removes those that the store still lists, '
+        'keeps the others, and tells the updates of the cache, without '
+        'telling the store a removal of its own', () async {
+      final cache = open(memoryMaxBytes: memory);
+      await storeBoth(cache);
+      store.elsewhere.add(CacheClearScope.authorized);
+      await settle();
+      expect(changes.map((c) => (c.type, c.scope)), [
+        (CacheChangeType.cleared, CacheClearScope.authorized),
+      ]);
+      expect(store.events, ['remove']);
+      expect(await stored(cache, _mine), isNull);
+      expect(await stored(cache, _open), 'of anyone');
+      expect(errors, isEmpty);
+    });
+
+    test('$layer a memory layer: a clear of everything elsewhere removes '
+        'what the store still lists, and does not clear the store '
+        'again', () async {
+      final cache = open(memoryMaxBytes: memory);
+      await storeBoth(cache);
+      store.elsewhere.add(CacheClearScope.all);
+      await settle();
+      expect(changes.map((c) => (c.type, c.scope)), [
+        (CacheChangeType.cleared, CacheClearScope.all),
+      ]);
+      expect(store.events, ['remove', 'remove']);
+      expect(await stored(cache, _mine), isNull);
+      expect(await stored(cache, _open), isNull);
+      expect(errors, isEmpty);
+    });
+  }
+
+  test('a response of an authorized request that the cache keeps only in '
+      'memory is removed', () async {
+    final cache = open(storage: AuthorizedStorage.memoryOnly);
+    await storeBoth(cache);
+    expect(await store.inner.entryCount(), 1, reason: 'the other one');
+    store.elsewhere.add(CacheClearScope.authorized);
+    await settle();
+    expect(await stored(cache, _mine), isNull);
+    expect(await stored(cache, _open), 'of anyone');
+    expect(changes.map((c) => c.scope), [CacheClearScope.authorized]);
+  });
+
+  test('a download of an authorized request that is in progress when the '
+      'clear comes is not stored', () async {
+    final cache = open();
+    final body = StreamController<List<int>>();
+    network.on(_mine, (_) {
+      return FakeResponse(
+        200,
+        body: body.stream,
+        headers: {'cache-control': 'max-age=600'},
+      );
+    });
+    final response = await cache.send(
+      http.Request('GET', _mine)..headers.addAll(_a),
+    );
+    store.elsewhere.add(CacheClearScope.authorized);
+    await settle();
+    body.add('of Bearer A'.codeUnits);
+    unawaited(body.close());
+    expect(await response.stream.bytesToString(), 'of Bearer A');
+    await cache.flush();
+    expect(await store.inner.entryCount(), 0);
+    expect(await stored(cache, _mine), isNull);
+  });
+
+  test('a request that starts while the cache removes waits for the '
+      'removal', () async {
+    final cache = open();
+    await storeBoth(cache);
+    store.holdRemovals = Completer<void>();
+    store.elsewhere.add(CacheClearScope.authorized);
+    await settle();
+    final sent = network.requests.length;
+    var answered = false;
+    final asked = cache
+        .get(_mine, policy: CachePolicy.cacheOnly)
+        .whenComplete(() => answered = true);
+    await settle();
+    expect(answered, isFalse);
+    expect(network.requests, hasLength(sent));
+    store.holdRemovals!.complete();
+    store.holdRemovals = null;
+    expect((await asked).statusCode, isNot(200));
+  });
+
+  test('a shared cache leaves its responses at a clear of the responses of '
+      'authorized requests elsewhere, as at its own clearAuthorized, and '
+      'removes them at a clear of everything', () async {
+    final cache = open(shared: true);
+    expect((await cache.get(_open)).body, 'of anyone');
+    await cache.flush();
+    store.events.clear();
+    changes.clear();
+    store.elsewhere.add(CacheClearScope.authorized);
+    await settle();
+    expect(changes, isEmpty);
+    expect(store.events, isEmpty);
+    expect(await stored(cache, _open), 'of anyone');
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    expect(await stored(cache, _open), isNull);
+    expect(changes.map((c) => c.scope), [CacheClearScope.all]);
+  });
+
+  test('a removal that fails goes to onError, as at a sign-out of its '
+      'own', () async {
+    final cache = open();
+    await storeBoth(cache);
+    store.refuseRemovals = true;
+    store.elsewhere.add(CacheClearScope.authorized);
+    await settle();
+    expect(errors, [
+      isA<NetCacheStoreException>().having(
+        (e) => e.incompleteClear,
+        'incompleteClear',
+        CacheClearScope.authorized,
+      ),
+    ]);
+    // Not returned all the same.
+    expect(await stored(cache, _mine), isNull);
+    store.refuseRemovals = false;
+  });
+
+  test('a closed cache does nothing with it, and no longer listens', () async {
+    final cache = open();
+    await storeBoth(cache);
+    expect(store.elsewhere.hasListener, isTrue);
+    await cache.close();
+    expect(store.elsewhere.hasListener, isFalse);
+    store.events.clear();
+    changes.clear();
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    expect(changes, isEmpty);
+    expect(store.events, isEmpty);
+    expect(errors, isEmpty);
+  });
+
+  group('MemoryFrontStore', () {
+    CacheEntry entryOf(String id, {required bool authorized}) => CacheEntry(
+      id: id,
+      key: 'https://example.com/$id',
+      url: Uri.parse('https://example.com/$id'),
+      statusCode: 200,
+      headers: const {},
+      requestTime: DateTime.utc(2026),
+      responseTime: DateTime.utc(2026),
+      storedAt: DateTime.utc(2026),
+      lastAccessedAt: DateTime.utc(2026),
+      size: 4,
+      authorized: authorized,
+    );
+
+    Future<void> write(CacheStore front, CacheEntry entry) async {
+      final writer = await front.openWrite(entry);
+      writer.add(Uint8List.fromList([1, 2, 3, 4]));
+      await writer.commit(entry);
+    }
+
+    test('passes the clears on, and forgets the bodies of their scope that '
+        'it keeps', () async {
+      final front = MemoryFrontStore(store, memoryMaxBytes: 1 << 20);
+      final told = <CacheClearScope>[];
+      final listening = front.clearedElsewhere.listen(told.add);
+      addTearDown(listening.cancel);
+      await write(front, entryOf('a', authorized: true));
+      await write(front, entryOf('b', authorized: false));
+      expect(front.memoryBytes, 8);
+      store.elsewhere.add(CacheClearScope.authorized);
+      await settle();
+      expect(told, [CacheClearScope.authorized]);
+      expect(front.memoryBytes, 4);
+      store.elsewhere.add(CacheClearScope.all);
+      await settle();
+      expect(told, [CacheClearScope.authorized, CacheClearScope.all]);
+      expect(front.memoryBytes, 0);
+    });
+  });
+
+  test('a store tells no clear elsewhere by default', () async {
+    expect(await MemoryStore().clearedElsewhere.isEmpty, isTrue);
+  });
+}

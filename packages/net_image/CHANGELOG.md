@@ -38,6 +38,18 @@
   `NetImage.prefetch` of one, still loads meanwhile, but its cache now
   reads nothing of its store before it has removed the responses (see
   `net_cache` 0.2.1): until then, the image stays on its placeholder.
+- With `webPersistentCache`, a sign-out in another tab of the site
+  (`NetImage.clearAuthorized` or `NetImage.clearAll` there) reaches this
+  tab: its cache removes the images of the user who signed out (see
+  `net_cache` 0.2.1), and once it has, Flutter's `ImageCache` is emptied,
+  and the widgets that show an image of that cache stored for an
+  authorized request (after a `NetImage.clearAll`: every image of that
+  cache) show it no more and load again after the next frame. The same
+  happens when the app calls `clearAuthorized` or `clear` of a cache
+  that images load through itself, instead of those of `NetImage`.
+  Before, the other tab went on showing those images, and its
+  `ImageCache` kept them, until it signed out itself or was loaded
+  again.
 - `NetImage.configure` takes `onCacheError`, called with the errors of
   the default caches that fail no load: those that their `NetCache` gives
   its `onError`, and those that the store of the default disk cache gives

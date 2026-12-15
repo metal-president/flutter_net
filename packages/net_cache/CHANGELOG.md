@@ -40,6 +40,18 @@
   it reads nothing of the store (neither a stored response nor the part
   of an interrupted download) and goes to the network. `peek` and
   `contains` wait in the same way, and find nothing after that time.
+- A sign-out with an `IndexedDbStore` reaches the other tabs of the site
+  that use its database. `clearAuthorized` reads the index of the
+  database again before it removes, so that it also removes what the
+  other tabs stored since this tab read the index (tabs that have closed
+  since too). And when it starts, the store tells the other open tabs
+  (with a `BroadcastChannel`): each signs out as well, so that it no
+  longer returns what it holds in memory of the user who signed out, and
+  its `updates` get a `cleared` change. At a `clear`, the other tabs
+  forget their copies of the index and what they hold in memory. Before,
+  `clearAuthorized` removed only what this tab's copy of the index knew,
+  and another tab that stayed open answered from what it held in memory
+  until it signed out itself or was loaded again.
 - An `IndexedDbStore` whose database refuses the removal of an entry
   (also one that it removes to make room) keeps the entry, and throws.
   Before, it no longer listed the entry while the database still had it,
@@ -132,12 +144,22 @@
   has to pass it on, as it does `beforeClear`: else that file stays until
   the next start, which removes that scope again. A store written with
   `implements CacheStore` has to add it.
+- `CacheStore.clearedElsewhere`: the sign-outs and clears that another
+  store of the same storage tells (an `IndexedDbStore` in another tab of
+  the site), at which the cache signs out as well. Empty by default. A
+  store of your own that wraps another store has to pass it on, as it
+  does `beforeClear`. A store written with `implements CacheStore` has to
+  add it.
 - `NetCacheStoreException.incompleteClear` (and the constructor of the
   same name): set on the error of a `clearAuthorized` or a `clear` that
   could not remove everything it removes.
 
 ### Behaviour changes
 
+- `clearAuthorized` with an `IndexedDbStore` reads the index of the
+  database again before it removes (see Fixes): with 1,000 entries, this
+  took about 0.1 s in Chrome on the Linux VM of the README's Performance
+  section, and 0.8 s with 10,000, in slices.
 - During `clearAuthorized` and `clear`, requests, `peek` and `contains`
   wait for the removal before they read the store (see Fixes), for
   `responseTimeout` + `idleTimeout` at most: with a store that takes long

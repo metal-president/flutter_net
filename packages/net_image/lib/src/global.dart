@@ -7,6 +7,7 @@ import 'defaults.dart';
 import 'exceptions.dart';
 import 'fake.dart';
 import 'format.dart';
+import 'registry.dart';
 import 'store_web.dart' if (dart.library.io) 'store_io.dart';
 import 'types.dart';
 
@@ -290,16 +291,19 @@ abstract final class NetImageGlobals {
         return true;
       }());
       _noteOwnCache(cache);
+      NetImageRegistry.watchClears(cache);
       return cache;
     }
     final memoryOnly = kIsWeb && !webPersistentCache;
     final effective =
         mode ?? (memoryOnly ? NetImageMode.memory : NetImageMode.disk);
-    return switch (effective) {
+    final chosen = switch (effective) {
       NetImageMode.memory => memoryCache,
       NetImageMode.disk ||
       NetImageMode.none => memoryOnly ? memoryCache : diskCache,
     };
+    NetImageRegistry.watchClears(chosen);
+    return chosen;
   }
 
   /// Logs [message] from [package] when [level] is enabled by [logLevel],

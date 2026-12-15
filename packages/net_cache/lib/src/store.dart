@@ -168,6 +168,23 @@ abstract class CacheStore {
   /// Does nothing by default.
   Future<void> clearsDone() async {}
 
+  /// The removals that another store of the same storage starts, as this
+  /// store learns of them: for a store whose storage other stores use at
+  /// the same time (the tabs of a site share the database of an
+  /// `IndexedDbStore`), a sign-out ([CacheClearScope.authorized]) or a
+  /// clear ([CacheClearScope.all]) of the other store. The cache listens:
+  /// it signs out as well (it stops the writes of authorized requests,
+  /// forgets what it holds in memory of the scope, removes the entries of
+  /// the scope that the store lists, and its `updates` receive a
+  /// [CacheChangeType.cleared] change), without calling [beforeClear],
+  /// [clear] or [flush] for it, and requests wait for that removal as for
+  /// a sign-out of its own. A store that is told a clear forgets what it
+  /// lists of the storage that the other store empties before it tells it
+  /// here. A store that wraps another one passes it on.
+  ///
+  /// Empty by default.
+  Stream<CacheClearScope> get clearedElsewhere => const Stream.empty();
+
   /// The bytes that the stored bodies take: the sum of their sizes, or
   /// more for a store that keeps them encoded (such as `DiskStore` with a
   /// cipher). Compared with [maxBytes].
