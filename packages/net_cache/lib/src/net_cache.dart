@@ -1729,7 +1729,11 @@ class NetCache {
         !kept &&
         await _writeLock.run(() async {
           if (_closed || _signedOutSince(r, authorized)) return false;
-          // Unless the entry was replaced meanwhile by another version.
+          // Unless the entry was replaced meanwhile by another version, or
+          // marked by a 304 of an authorized request since it was read:
+          // updated from what was read, it would lose the mark, and keep
+          // the headers of that 304 where the store reads them from the
+          // version stored now (see CacheStore.readHeaders).
           final current = await _guardStore(
             () => _store.get(entry.id),
             null,
@@ -1737,7 +1741,8 @@ class NetCache {
           );
           if (current == null ||
               current.storedAt != entry.storedAt ||
-              current.digest != entry.digest) {
+              current.digest != entry.digest ||
+              current.authorized != entry.authorized) {
             return false;
           }
           await _guardStore(
@@ -1894,7 +1899,7 @@ class NetCache {
       varyValues: varyValues,
       requestTime: network.requestTime,
       responseTime: network.responseTime,
-      storedAt: network.responseTime,
+      storedAt: _storedAtFor(network.responseTime),
       lastAccessedAt: network.responseTime,
       fileExtension: fileExtension(
         preferred: r.fileExtension,
@@ -4272,8 +4277,28 @@ class NetCache {
   Future<void> _afterSuperseding(bool superseded) =>
       superseded ? _writeLock.run(() async {}) : Future<void>.value();
 
+  /// The last time of storing that [_storedAtFor] gave, in milliseconds
+  /// since the epoch.
+  int _lastStoredAt = 0;
+
+  /// The time of storing of a new version of an entry, made at [time]: in
+  /// whole milliseconds, as the stores keep it, and later than every one
+  /// that this cache gave before. A version is told by its id, this time
+  /// and its body (see [_versionOf], and the stores' own checks), so two
+  /// responses for one URL that arrive in the same millisecond with the
+  /// same body, one of an authorized request and one without credentials
+  /// or those of two users, are not taken for one: a 304 for one is not
+  /// applied to the other, a request that holds one does not take the 304
+  /// of the other, and a body that a store keeps in memory for one does
+  /// not stand for the other.
+  DateTime _storedAtFor(DateTime time) {
+    final ms = max(time.millisecondsSinceEpoch, _lastStoredAt + 1);
+    _lastStoredAt = ms;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+  }
+
   /// The version of [entry]: an entry stored again with the same id is
-  /// another version.
+  /// another version (see [_storedAtFor]).
   static String _versionOf(CacheEntry entry) =>
       '${entry.id} ${entry.storedAt.millisecondsSinceEpoch} ${entry.digest}';
 
@@ -4648,7 +4673,7 @@ class NetCache {
       },
       requestTime: time,
       responseTime: time,
-      storedAt: time,
+      storedAt: _storedAtFor(time),
       lastAccessedAt: time,
       fileExtension:
           plainFileExtension(fileExtension) ??

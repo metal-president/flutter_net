@@ -207,7 +207,12 @@ final class CacheInfo {
   /// The current age of the response (RFC 9111 4.2.3).
   final Duration? age;
 
-  /// When the response was stored.
+  /// When the response was stored, in whole milliseconds. A cache gives no
+  /// two responses that it stores the same time: when several arrive in
+  /// the same millisecond, or while the clock stands still or goes back,
+  /// each gets a millisecond after the one before. Another cache, such as
+  /// the one of the next start or of another tab, takes its times from the
+  /// clock anew.
   final DateTime? storedAt;
 
   /// When the stored response was last used before this request.
