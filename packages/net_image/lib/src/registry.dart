@@ -54,14 +54,54 @@ abstract final class NetImageRegistry {
 
   static final _authorized = <String>{};
 
+  /// The keys of images that were requested with credentials since the
+  /// last sign-out without `cache` (see [requestedWithCredentials]).
+  static final _requestedWithCredentials = <String>{};
+
   /// Records that the image with [cacheKey] was loaded with an authorized
-  /// request, so that `NetImage.clearAuthorized` evicts its variants.
+  /// request, so that `NetImage.clearAuthorized` evicts its variants, and
+  /// removes what `NetImage.put` stored under it (see
+  /// [requestedWithCredentials]).
   static void markAuthorized(String cacheKey) {
+    _requestedWithCredentials.add(cacheKey);
     if (_authorized.add(cacheKey)) _maybePrune();
   }
 
+  /// Records that the image with [cacheKey] was requested with credentials
+  /// without being decoded (`NetImage.prefetch`): `NetImage.clearAuthorized`
+  /// removes what `NetImage.put` stored under it.
+  static void markRequestedWithCredentials(String cacheKey) {
+    _requestedWithCredentials.add(cacheKey);
+  }
+
+  /// The keys of the images that were requested with credentials, or
+  /// answered with the response of such a request, since the last
+  /// sign-out without `cache` (since the app started, before the first
+  /// one): a sign-out removes what `NetImage.put` stored under them,
+  /// without the mark of an authorized request. Unlike the keys that
+  /// [takeAuthorized] returns, they are not forgotten when nothing of
+  /// their image is decoded or shown any more, nor by a sign-out with
+  /// `cache`, which removes them from that cache only (see
+  /// [forgetRequestedWithCredentials]).
+  static Set<String> get requestedWithCredentials => {
+    ..._requestedWithCredentials,
+  };
+
+  /// Forgets [keys] from [requestedWithCredentials]: a sign-out without
+  /// `cache` removed what was stored under them from every cache that it
+  /// asked. A key recorded since that sign-out read them is kept.
+  static void forgetRequestedWithCredentials(Iterable<String> keys) {
+    _requestedWithCredentials.removeAll(keys);
+  }
+
+  /// The set behind [requestedWithCredentials], for tests.
+  @visibleForTesting
+  static Set<String> get debugRequestedWithCredentials =>
+      _requestedWithCredentials;
+
   /// Notes that the user signed out (`NetImage.clearAuthorized`), and
-  /// returns and forgets the keys recorded by [markAuthorized].
+  /// returns and forgets the keys recorded by [markAuthorized] (those of
+  /// [requestedWithCredentials] are kept).
   static Set<String> takeAuthorized() {
     _signOuts++;
     final keys = {..._authorized};
@@ -394,6 +434,8 @@ abstract final class NetImageRegistry {
     _pruneAt = _minPruneAt;
     _variants.clear();
     _clients.clear();
+    _authorized.clear();
+    _requestedWithCredentials.clear();
     for (final sub in _subscriptions.values) {
       unawaited(sub.cancel());
     }

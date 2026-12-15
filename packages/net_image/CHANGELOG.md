@@ -52,6 +52,15 @@
   default ones were done, and one first used while the call ran was not
   asked: a request through one of them meanwhile could get the response
   of the user who signed out.
+- `NetImage.clearAuthorized` and `NetImage.clearAll` remove what
+  `NetImage.put` stored under the URL of an image that was loaded with
+  credentials also once that image is no longer shown or in memory, and
+  also when a call with `cache` came before: such a call removes it from
+  that cache only, and no longer makes the next call without `cache`
+  forget that URL, so the two calls can come in either order. A
+  `NetImage.prefetch` with the headers of an authorized request now
+  counts as such a load too. Before, such an image could stay in the
+  default caches and be shown to the next user.
 - With `webPersistentCache`, a sign-out in another tab of the site
   (`NetImage.clearAuthorized` or `NetImage.clearAll` there) reaches this
   tab: its cache removes the images of the user who signed out (see

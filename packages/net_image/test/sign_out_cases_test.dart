@@ -187,6 +187,7 @@ void main() {
     images = FakeNetImage();
     NetImage.debugOverride = images;
     NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
     sent = [];
     sentOther = [];
     token = 'Bearer a';

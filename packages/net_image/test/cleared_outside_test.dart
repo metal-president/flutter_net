@@ -96,6 +96,7 @@ void main() {
 
   setUp(() {
     NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
     store = _Shared();
     token = 'Bearer a';
     sent = [];

@@ -89,6 +89,7 @@ void main() {
     images = FakeNetImage();
     NetImage.debugOverride = images;
     NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
     sent = [];
     token = _a;
     images.network.on(_url, (request) {

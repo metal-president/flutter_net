@@ -124,6 +124,7 @@ void main() {
     images = FakeNetImage();
     NetImage.debugOverride = null;
     NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
     for (final url in [_url, _other]) {
       images.network.on(url, (request) {
         final user = request.headers['authorization'];

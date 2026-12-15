@@ -191,6 +191,7 @@ void main() {
     NetImage.debugOverride = images;
     // The keys that the tests before noted as authorized are forgotten.
     NetImageRegistry.takeAuthorized();
+    NetImageRegistry.debugRequestedWithCredentials.clear();
     sent = [];
     token = 'Bearer a';
   });

@@ -404,13 +404,14 @@ Future<void> signOut() async {
   of the removal to the store (within a second with the default disk
   cache); `flush()` on the cache writes it at once. `clearAuthorized()`
   is certain to remove such an image by itself only in one case: since
-  the last call of `clearAuthorized` or `clearAll` (since the app
-  started, before the first such call), a widget or a provider
-  (`NetImage`, `NetImageProvider`, `NetImage.precache`; not
-  `NetImage.prefetch`) loaded its URL with `headers` that hold
-  credentials, sent credentials that its `headersBuilder` returned, or
-  was answered with the response of a request with credentials, and that
-  image is still shown or in memory. A widget with a `headersBuilder`
+  the last call of `clearAuthorized` or `clearAll` without `cache`
+  (since the app started, before the first such call), a widget or a
+  provider (`NetImage`, `NetImageProvider`, `NetImage.precache`) loaded
+  its URL with `headers` that hold credentials, sent credentials that
+  its `headersBuilder` returned, or was answered with the response of a
+  request with credentials, or `NetImage.prefetch` requested it with such
+  `headers` (a call with `cache` removes the image from that cache
+  only). A widget with a `headersBuilder`
   does not count while the cache answers it, without asking the server,
   with the image that `put` stored (it sends nothing); nor does a widget
   that finds the image already decoded (it loads nothing). What
@@ -438,10 +439,10 @@ await NetImage.clearAuthorized();
 await NetImage.clearAuthorized(cache: avatars);
 ```
 
-Keep this order, the call without `cache` first: a call with `cache`
-uses up the note of the URLs that were loaded with credentials, and a
-later call without it then leaves the images that `NetImage.put` stored
-under them in the default caches.
+The two calls can come in either order: a call with `cache` removes the
+images that `NetImage.put` stored under the URLs that were loaded with
+credentials from that cache only, and the call without `cache` still
+removes them from the default caches.
 
 Clear such a cache through `NetImage` (`clearAuthorized(cache: ...)`,
 `clearAll(cache: ...)`), not with its own `clear` or `clearAuthorized`:
