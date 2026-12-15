@@ -8,8 +8,8 @@
 //
 // Use a compiled executable (AOT, as in a release app) for numbers to
 // publish; `dart run` (JIT) is slower and only good for a quick check.
-// Each load of an index runs in a new process of this program, so that
-// nothing is loaded or warm beforehand.
+// Each load of an index, and each first hit after a restart, runs in a new
+// process of this program, so that nothing is loaded or warm beforehand.
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,6 +20,17 @@ Future<void> main(List<String> args) async {
   if (args.isNotEmpty && args[0] == '--serve') return serveOrigin();
   if (args.isNotEmpty && args[0] == '--first-bytes') {
     return measureFirstBytes(args.sublist(1));
+  }
+  if (args.length >= 4 && args[0] == '--first-hit') {
+    // The child process of a first hit after a restart.
+    final ms = await measureFirstHit(
+      Directory(args[1]),
+      args[2],
+      int.parse(args[3]),
+      storeOpen: args.contains('--store-open'),
+    );
+    stdout.writeln(jsonEncode({'ms': ms}));
+    return;
   }
   if (args.length >= 3 && args[0] == '--load') {
     // The child process of a load measurement.
@@ -59,6 +70,7 @@ Future<void> main(List<String> args) async {
           root: root,
           quick: quick,
           load: _loadInNewProcess,
+          firstHit: _firstHitInNewProcess,
           onResult: stdout.writeln,
         ).run(),
       );
@@ -122,6 +134,34 @@ Future<List<double>> _firstBytesInNewProcess(List<String> urls) async {
   final json =
       jsonDecode((result.stdout as String).trim().split('\n').last) as List;
   return [for (final ms in json) (ms as num).toDouble()];
+}
+
+Future<double> _firstHitInNewProcess(
+  Directory directory,
+  String url,
+  int size, {
+  bool storeOpen = false,
+}) async {
+  final result = await Process.run(Platform.resolvedExecutable, [
+    ..._self,
+    '--first-hit',
+    directory.path,
+    url,
+    '$size',
+    if (storeOpen) '--store-open',
+  ]);
+  if (result.exitCode != 0) {
+    throw ProcessException(
+      Platform.resolvedExecutable,
+      const [],
+      '${result.stderr}',
+      result.exitCode,
+    );
+  }
+  final json = jsonDecode(
+    (result.stdout as String).trim().split('\n').last,
+  ) as Map<String, Object?>;
+  return (json['ms']! as num).toDouble();
 }
 
 Future<LoadTiming> _loadInNewProcess(
