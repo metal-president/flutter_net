@@ -78,6 +78,7 @@ final class GatedStore extends CacheStore {
   Completer<void>? removing;
   Completer<void>? writing;
   Completer<void>? clearing;
+  Completer<void>? flushing;
 
   /// How many times the entries were listed.
   var listed = 0;
@@ -88,7 +89,7 @@ final class GatedStore extends CacheStore {
   /// Ends the waits: a test that fails while it holds the store does not
   /// leave the cache waiting when it is closed.
   void release() {
-    for (final held in [gate, removing, writing, clearing]) {
+    for (final held in [gate, removing, writing, clearing, flushing]) {
       if (held != null && !held.isCompleted) held.complete();
     }
   }
@@ -145,7 +146,11 @@ final class GatedStore extends CacheStore {
   @override
   Future<int> totalBytes() => inner.totalBytes();
   @override
-  Future<void> flush() => inner.flush();
+  Future<void> flush() async {
+    await flushing?.future;
+    return inner.flush();
+  }
+
   @override
   Future<void> close() => inner.close();
 }
@@ -1870,21 +1875,30 @@ void main() {
       ('no headers and no headersBuilder', null),
       ('fixed headers without credentials', {'accept': 'image/png'}),
     ]) {
-      testWidgets('an image with $name loads at once, during the call', (
-        tester,
-      ) async {
+      testWidgets('an image with $name loads during the call, once its '
+          'cache has removed the responses', (tester) async {
         serve();
         slowCache();
         try {
+          // The call is held while it lists the entries, then while it
+          // writes the removal.
+          store.flushing = Completer<void>();
           final signingOut = await heldCall(tester);
           await tester.pumpWidget(
             app(NetImage(url, cache: slow, headers: headers)),
           );
           await load(tester);
           await tester.pumpAndSettle();
+          // Its cache reads nothing before the removal has ended (see the
+          // Signing out section of the net_cache README).
+          expect(sent, isEmpty);
+          expect(widths(tester), isEmpty);
+          store.gate!.complete();
+          await load(tester);
+          await tester.pumpAndSettle();
           expect(sent, [null]);
           expect(widths(tester), [16]);
-          store.gate!.complete();
+          store.flushing!.complete();
           await completed(tester, signingOut);
           await load(tester);
           await tester.pumpAndSettle();
@@ -2160,10 +2174,12 @@ void main() {
       ('headers without credentials', {'accept': 'image/png'}),
     ]) {
       testWidgets('NetImage.prefetch with $name sends its request during '
-          'the call, and returns true', (tester) async {
+          'the call, once its cache has removed the responses, and returns '
+          'true', (tester) async {
         serve();
         slowCache();
         try {
+          store.flushing = Completer<void>();
           final signingOut = await heldCall(tester);
           bool? prefetched;
           final prefetching = NetImage.prefetch(
@@ -2172,11 +2188,14 @@ void main() {
             cache: slow,
           ).then((ok) => prefetched = ok);
           await load(tester);
-          expect(sent, [null]);
+          expect(sent, isEmpty);
           store.gate!.complete();
-          await completed(tester, signingOut);
+          await load(tester);
+          expect(sent, [null]);
           await completed(tester, prefetching);
           expect(prefetched, isTrue);
+          store.flushing!.complete();
+          await completed(tester, signingOut);
           expect(sent, [null]);
         } finally {
           store.release();

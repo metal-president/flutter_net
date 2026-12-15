@@ -334,8 +334,9 @@ Future<void> signOut() async {
   credentials of the user who signs out. A `NetImage` of such an image
   that is made meanwhile stays on its placeholder until the call has
   ended (also one whose `headersBuilder` returns no credentials; images
-  without headers load as usual, except one with the same URL and size
-  as an image that waits, which shares that load and waits with it), and
+  without headers load as usual, once their cache has removed the
+  responses, except one with the same URL and size as an image that
+  waits, which shares that load and waits with it), and
   `NetImage.prefetch` with such `headers` sends nothing and returns
   false.
 - The `NetImage` widgets that show or load an image of the user who signs

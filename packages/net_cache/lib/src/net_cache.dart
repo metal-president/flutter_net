@@ -899,6 +899,9 @@ class NetCache {
         throw NetCacheCancelledException(r.url);
       }
     }
+    // Nothing of a user who signs out meanwhile is read. Without a
+    // sign-out, no wait at all (not even a turn of the microtasks).
+    if (_removals.isNotEmpty) await _afterRemovals(r);
     final headers = r.headers;
     var requestCc = CacheControl.parse(headers['cache-control']);
     if (requestCc.isEmpty &&
@@ -930,6 +933,7 @@ class NetCache {
     final policy = r.policy;
     final readAllowed =
         !requestCc.noStore &&
+        !r.skipsStore &&
         (policy == CachePolicy.standard ||
             policy == CachePolicy.revalidate ||
             policy == CachePolicy.cacheOnly);
@@ -1421,6 +1425,7 @@ class NetCache {
     if (!resume.enabled ||
         !_store.keepsPartialBodies ||
         !r.writeAllowed ||
+        r.skipsStore ||
         r.post != null ||
         sent.containsKey('range') ||
         // The response of an authorized request may not go where the
@@ -3051,13 +3056,20 @@ class NetCache {
   /// `http.BaseRequest` (whose headers select among `Vary` variants).
   /// Returns null when nothing is stored. A key or URL whose only stored
   /// responses answer POST requests (see [CachePost]) gives the newest of
-  /// them; a request gives only a response to GET.
+  /// them; a request gives only a response to GET. During a
+  /// [clearAuthorized] or a [clear], waits for its removal first, for
+  /// [responseTimeout] + [idleTimeout] at most, and returns null after
+  /// that time.
   Future<CacheInfo?> peek(Object target) async {
     _checkOpen();
     // All of them: a commit of another key may evict this one.
     await _afterCommits('peek');
+    // Nothing of a user who signs out meanwhile is found (see
+    // _afterRemovals): nothing, when that does not end in time.
+    final ended = _removals.isEmpty || await _removalsEnded();
     // The cache may have closed meanwhile.
     _checkOpen();
+    if (!ended) return null;
     final entry = await _lookup(target);
     if (entry == null) return null;
     return _infoFor(entry, _freshnessOf(entry, now()), CacheSource.cache);
@@ -3302,7 +3314,11 @@ class NetCache {
   /// but many do not). Authorized requests still in progress do not store
   /// their responses. Clear or replace the credentials before the call,
   /// and start the requests of the next user when it has returned (see
-  /// Signing out in the README).
+  /// Signing out in the README). A request made during the call waits
+  /// for the removal before it reads the store, for [responseTimeout] +
+  /// [idleTimeout] at most; after that time, it reads nothing of the
+  /// store and goes to the network. [peek] and [contains] wait in the same
+  /// way, and find nothing after that time.
   ///
   /// A body of such a request that is being downloaded, or that was read
   /// and is not stored yet, is no longer written from this call on, and
@@ -3447,6 +3463,26 @@ class NetCache {
 
   /// [_clearAuthorized] while [_clearsRunning] counts it.
   Future<(List<String>, int)> _clearAuthorizedRunning() async {
+    final (removed, count) = await _asRemoval(_removeForSignOut);
+    _emit(
+      const CacheChange(
+        key: null,
+        type: CacheChangeType.cleared,
+        scope: CacheClearScope.authorized,
+      ),
+    );
+    // Written before this returns: an app that ends right after it does
+    // not find, at its next start, a response of the user who signed out
+    // (one whose files could not be deleted yet, or the version before of
+    // an entry that was stored again and is not written yet). A failure
+    // goes to onError, like that of flush: the keys are still returned,
+    // for the layers that remove their own data by key.
+    await _guardStore(_store.flush, null, 'write the cache');
+    return (removed, count);
+  }
+
+  /// The removal of [_clearAuthorizedRunning], one of [_removals].
+  Future<(List<String>, int)> _removeForSignOut() async {
     _authorizedGeneration++;
     _negative.removeWhere((_, e) => e.authorized);
     // The responses of authorized requests that were read and are not
@@ -3486,20 +3522,6 @@ class NetCache {
           if (!removed.contains(key)) key,
       ];
     });
-    _emit(
-      const CacheChange(
-        key: null,
-        type: CacheChangeType.cleared,
-        scope: CacheClearScope.authorized,
-      ),
-    );
-    // Written before this returns: an app that ends right after it does
-    // not find, at its next start, a response of the user who signed out
-    // (one whose files could not be deleted yet, or the version before of
-    // an entry that was stored again and is not written yet). A failure
-    // goes to onError, like that of flush: the keys are still returned,
-    // for the layers that remove their own data by key.
-    await _guardStore(_store.flush, null, 'write the cache');
     return (removed, count);
   }
 
@@ -3822,6 +3844,75 @@ class NetCache {
   /// their removal in the queue of the write lock yet.
   final _signOutsStarting = <Future<void>>{};
 
+  /// The removals of the sign-outs in progress ([clearAuthorized] and
+  /// [clear]): each from the moment its call stops the writes of
+  /// authorized requests ([_authorizedGeneration] changes) to the end of
+  /// what it removes (not of the write of that removal). A request that
+  /// would read the store meanwhile waits for them (see [_afterRemovals]).
+  final _removals = <Future<void>>{};
+
+  /// Runs [removal] as one of [_removals]. Synchronously up to the first
+  /// await of [removal]: a request that starts after the call of the
+  /// sign-out, in the same turn, waits for it.
+  Future<T> _asRemoval<T>(Future<T> Function() removal) async {
+    final done = Completer<void>();
+    final future = done.future;
+    _removals.add(future);
+    try {
+      return await removal();
+    } finally {
+      _removals.remove(future);
+      done.complete();
+    }
+  }
+
+  /// Before [r] reads the store: waits for [_removals] (see
+  /// [_removalsEnded]). When they did not end in time, [r] reads nothing
+  /// of the store ([_Request.skipsStore]): it goes to the network, and
+  /// its response is stored as usual. Throws when the cache closes, or
+  /// [r] is aborted, meanwhile.
+  Future<void> _afterRemovals(_Request r) async {
+    var aborted = false;
+    final ended = await _removalsEnded(r.abort.then((_) => aborted = true));
+    _checkOpenOrCancel(r);
+    if (aborted) throw NetCacheCancelledException(r.url);
+    if (!ended) r.skipsStore = true;
+  }
+
+  /// The waits of [_removalsEnded] in progress, which [close] ends at
+  /// once.
+  final _removalWaits = <Completer<void>>{};
+
+  /// Waits for [_removals], so that nothing of the user who signs out is
+  /// found, also for those of a sign-out that starts meanwhile: for the
+  /// time a sign-out waits for the writes that it stops at most
+  /// (`responseTimeout` + `idleTimeout`), until [abort], or until the
+  /// cache closes. Returns whether they ended.
+  Future<bool> _removalsEnded([Future<void>? abort]) async {
+    if (_removals.isEmpty) return true;
+    if (_closed) return false;
+    final limit = Completer<void>();
+    _removalWaits.add(limit);
+    final timer = Timer(responseTimeout + idleTimeout, () {
+      if (!limit.isCompleted) limit.complete();
+    });
+    var stopped = false;
+    final stop = Future.any<void>([limit.future, ?abort])
+        .then((_) => stopped = true);
+    try {
+      while (_removals.isNotEmpty && !stopped) {
+        await Future.any<void>([
+          Future.wait([..._removals]),
+          stop,
+        ]);
+      }
+    } finally {
+      timer.cancel();
+      _removalWaits.remove(limit);
+    }
+    return _removals.isEmpty;
+  }
+
   /// What [clearAuthorizedKeys] and [clear] do to the store: stops the
   /// writes of authorized downloads (see [_stopAuthorizedWrites]), then
   /// runs [removal] under the write lock.
@@ -4055,8 +4146,9 @@ class NetCache {
   /// still arriving: its response is stored when it ends.
   /// When this signs a user out, the order of [clearAuthorized] holds:
   /// the credentials cleared or replaced before the call, the requests of
-  /// the next user started when it has returned. As [clearAuthorized]
-  /// does, it first lets the store remove what it keeps that its clear
+  /// the next user started when it has returned (a request made during
+  /// the call waits for the removal, as during [clearAuthorized]). As
+  /// [clearAuthorized] does, it first lets the store remove what it keeps that its clear
   /// does not reach (`CacheStore.beforeClear`); when that fails, [onError]
   /// gets a [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
@@ -4104,44 +4196,9 @@ class NetCache {
   /// many are left then.
   Future<void> clear() async {
     _checkOpen();
-    // Like clearAuthorized: authorized requests in progress do not store.
-    _authorizedGeneration++;
-    // Nor do the downloads that ended and are not stored yet (see
-    // _supersededSince): nothing to wait for.
-    _cacheGeneration++;
-    _negative.clear();
-    _protected.clear();
     _clearsRunning++;
     try {
-      await _afterStoppingWrites(() async {
-        if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
-          _reportError(e, s);
-        }
-        try {
-          await _store.clear();
-          // Nothing is left of what a sign-out could not remove.
-          _forgetLeftovers();
-        } on Object catch (error, stack) {
-          // In the same turn of the lock: a close that was called
-          // meanwhile closes the store after this, as it does after the
-          // clear.
-          await _removeAuthorizedAfterFailedClear();
-          // The caller gets the failure, and onError too, for an app that
-          // watches incompleteClear there.
-          _reportError(
-            error is NetCacheStoreException && error.incompleteClear != null
-                ? error
-                : NetCacheStoreException.incompleteClear(
-                    'The store could not be emptied: what it keeps may not '
-                    'all be removed (the clear threw this failure)',
-                    CacheClearScope.all,
-                    error,
-                  ),
-            stack,
-          );
-          rethrow;
-        }
-      });
+      await _asRemoval(_removeForClear);
     } finally {
       _clearsRunning--;
     }
@@ -4153,6 +4210,46 @@ class NetCache {
         scope: CacheClearScope.all,
       ),
     );
+  }
+
+  /// The removal of [clear], one of [_removals].
+  Future<void> _removeForClear() async {
+    // Like clearAuthorized: authorized requests in progress do not store.
+    _authorizedGeneration++;
+    // Nor do the downloads that ended and are not stored yet (see
+    // _supersededSince): nothing to wait for.
+    _cacheGeneration++;
+    _negative.clear();
+    _protected.clear();
+    await _afterStoppingWrites(() async {
+      if (await _beforeClear(CacheClearScope.all) case (final e, final s)?) {
+        _reportError(e, s);
+      }
+      try {
+        await _store.clear();
+        // Nothing is left of what a sign-out could not remove.
+        _forgetLeftovers();
+      } on Object catch (error, stack) {
+        // In the same turn of the lock: a close that was called
+        // meanwhile closes the store after this, as it does after the
+        // clear.
+        await _removeAuthorizedAfterFailedClear();
+        // The caller gets the failure, and onError too, for an app that
+        // watches incompleteClear there.
+        _reportError(
+          error is NetCacheStoreException && error.incompleteClear != null
+              ? error
+              : NetCacheStoreException.incompleteClear(
+                  'The store could not be emptied: what it keeps may not '
+                  'all be removed (the clear threw this failure)',
+                  CacheClearScope.all,
+                  error,
+                ),
+          stack,
+        );
+        rethrow;
+      }
+    });
   }
 
   /// Lets the store remove, before the removal of [scope] and under the
@@ -4800,6 +4897,11 @@ class NetCache {
     if (_closed) return;
     _closed = true;
     _closing.complete();
+    // The requests that wait for the removal of a sign-out stop waiting
+    // (see _removalsEnded), and fail as cancelled.
+    for (final wait in [..._removalWaits]) {
+      if (!wait.isCompleted) wait.complete();
+    }
     // One limit for every wait below.
     final limit = Completer<void>();
     final timer = Timer(const Duration(seconds: 5), limit.complete);
@@ -5408,6 +5510,11 @@ final class _Request {
   CacheControl requestCc = CacheControl.empty;
   bool writeAllowed = false;
 
+  /// Whether the request reads nothing of the store: it came during the
+  /// removal of a sign-out that did not end in time (see
+  /// `NetCache._afterRemovals`).
+  bool skipsStore = false;
+
   /// The value of `_authorizedGeneration` when the request was made.
   int authorizedGeneration = 0;
 
@@ -5463,6 +5570,7 @@ final class _Request {
       ..keepsFailure = keepsFailure
       ..requestCc = requestCc
       ..writeAllowed = writeAllowed
+      ..skipsStore = skipsStore
       ..resolvedUrl = resolvedUrl
       ..authorizedGeneration = authorizedGeneration
       ..lowPriority = lowPriority

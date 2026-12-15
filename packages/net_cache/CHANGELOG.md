@@ -32,6 +32,14 @@
   its caller gets the failure (as before, `onError` gets nothing then).
   Before, a request of the next user for the same URL could get such a
   response.
+- A request made while `clearAuthorized` or `clear` removed the stored
+  responses (from the call until that removal ended) could be answered
+  from them: the next user could get a response of the user who signed
+  out. Such a request now waits for that removal before it reads the
+  store, for `responseTimeout` + `idleTimeout` at most; after that time,
+  it reads nothing of the store (neither a stored response nor the part
+  of an interrupted download) and goes to the network. `peek` and
+  `contains` wait in the same way, and find nothing after that time.
 - An `IndexedDbStore` whose database refuses the removal of an entry
   (also one that it removes to make room) keeps the entry, and throws.
   Before, it no longer listed the entry while the database still had it,
@@ -130,6 +138,10 @@
 
 ### Behaviour changes
 
+- During `clearAuthorized` and `clear`, requests, `peek` and `contains`
+  wait for the removal before they read the store (see Fixes), for
+  `responseTimeout` + `idleTimeout` at most: with a store that takes long
+  to remove (many entries, for example), they take longer than before.
 - A `clear` that the store cannot empty still throws what the store
   threw, and now gives `onError` that failure as well, once: as a
   `NetCacheStoreException` whose `incompleteClear` is

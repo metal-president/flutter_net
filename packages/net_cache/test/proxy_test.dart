@@ -997,16 +997,28 @@ void main() {
           expect((await fetch(play, range: 'bytes=3-5')).$1.statusCode, 403);
           expect((await fetch(unused, method: 'HEAD')).$1.statusCode, 403);
           // The next user already has URLs that work, also with the same
-          // headers: they name another origin of the proxy.
+          // headers: they name another origin of the proxy. Their
+          // answers come once the removal ended (nothing of the user who
+          // signs out is read before).
           final again = localProxy.urlFor(
             mine.replace(query: 'again'),
             headers: a,
           );
           expect(again.pathSegments[1], isNot(play.pathSegments[1]));
-          expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
+          final fetchedAgain = fetch(again);
+          var answered = false;
+          unawaited(
+            fetchedAgain.then<void>(
+              (_) => answered = true,
+              onError: (Object _) {},
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          expect(answered, isFalse, reason: 'it waits for the removal');
 
           store.gate!.complete();
           await signOut;
+          expect(utf8.decode((await fetchedAgain).$2), 'of Bearer a');
           expect((await fetch(play)).$1.statusCode, 403);
           expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
           // Nothing was sent for the refused requests (those that were

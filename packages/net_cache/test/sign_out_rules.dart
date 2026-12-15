@@ -700,53 +700,38 @@ void defineSignOutRules(RulesPlatform platform) {
               ? signOut.partHolds
               : signOut.holds;
           for (final hold in holds) {
-            // What holds today: a response that is revalidated (its 304
-            // waits for the removal, and the request then asks again), a
-            // request that comes when the removal of the responses is done,
-            // and the part of a download once it is removed.
-            final holdsToday =
-                use == _checked ||
-                hold == 'flush' ||
-                (use.breaksOff && hold == 'findIds');
-            test(
-              '$rule a request that the next user starts while the call '
-              'waits for the store ($hold) gets nothing of it',
-              () async {
-                world.open(held: true);
-                await world.storeForA(use);
-                final reached = world.store.holdAt(hold);
-                final signingOut = signOut.run(world.cache);
-                await reached.timeout(
-                  const Duration(seconds: 10),
-                  onTimeout: () => fail('The call did not come to $hold'),
+            test('$rule a request that the next user starts while the call '
+                'waits for the store ($hold) gets nothing of it', () async {
+              world.open(held: true);
+              await world.storeForA(use);
+              final reached = world.store.holdAt(hold);
+              final signingOut = signOut.run(world.cache);
+              await reached.timeout(
+                const Duration(seconds: 10),
+                onTimeout: () => fail('The call did not come to $hold'),
+              );
+              world.arrive(use);
+              final sent = world.network.requests.length;
+              final asked = world.ask(use);
+              await settle();
+              // While the call removes, the request waits before it reads
+              // the store: it asks nothing of the network yet. (At the
+              // flush, the removal is done.)
+              if (hold != 'flush') {
+                expect(
+                  world.network.requests,
+                  hasLength(sent),
+                  reason:
+                      'the requests of the next user, while the call '
+                      'removes',
                 );
-                world.arrive(use);
-                final sent = world.network.requests.length;
-                final asked = world.ask(use);
-                await settle();
-                // While the call waits: a response that is always
-                // revalidated asks the network first.
-                if (use == _checked) {
-                  expect(
-                    world.network.requests.length,
-                    greaterThan(sent),
-                    reason:
-                        'the request of the next user, while the call '
-                        'waits',
-                  );
-                }
-                world.store.release();
-                expect(await asked, use.answered ? _bodyOf(_b) : isNull);
-                await signingOut;
-                await world.expectNothingOfA(use, stored: true);
-                expect(world.errors, isEmpty);
-              },
-              skip: holdsToday
-                  ? null
-                  : pending(
-                      'requests that start during a sign-out wait for it',
-                    ),
-            );
+              }
+              world.store.release();
+              expect(await asked, use.answered ? _bodyOf(_b) : isNull);
+              await signingOut;
+              await world.expectNothingOfA(use, stored: true);
+              expect(world.errors, isEmpty);
+            });
           }
 
           if (platform.hasTabs && layers.stores) {

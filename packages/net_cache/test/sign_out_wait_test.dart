@@ -1,0 +1,237 @@
+// A request (and a peek) that comes while a sign-out removes the
+// responses of the user before waits for that removal before it reads
+// the store, for `responseTimeout` + `idleTimeout` at most: after that, it
+// reads nothing of the store, and goes to the network.
+import 'dart:async';
+
+import 'package:net_cache/net_cache.dart';
+import 'package:net_cache/testing.dart';
+import 'package:test/test.dart';
+
+const _a = {'authorization': 'Bearer A'};
+const _b = {'authorization': 'Bearer B'};
+final _url = Uri.parse('https://example.com/me');
+
+/// A store in memory whose removals of an entry wait at [gate] while it
+/// is set.
+final class _Gated extends CacheStore {
+  final inner = MemoryStore(maxBytes: 1 << 20);
+  Completer<void>? gate;
+  final reached = Completer<void>();
+
+  @override
+  int get maxBytes => inner.maxBytes;
+  @override
+  int? get maxEntries => inner.maxEntries;
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+  @override
+  Future<CacheEntry?> get(String id) => inner.get(id);
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+  @override
+  Future<void> remove(String id) async {
+    if (!reached.isCompleted) reached.complete();
+    await gate?.future;
+    await inner.remove(id);
+  }
+
+  @override
+  Future<void> clear() async {
+    if (!reached.isCompleted) reached.complete();
+    await gate?.future;
+    await inner.clear();
+  }
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+  @override
+  Future<void> flush() => inner.flush();
+  @override
+  Future<void> close() => inner.close();
+}
+
+void main() {
+  late _Gated store;
+  late NetCache cache;
+  late FakeNetwork network;
+  late List<Object> errors;
+
+  /// A cache over [store] that waits [limit] in all (`responseTimeout` +
+  /// `idleTimeout`) for what a sign-out waits for.
+  NetCache open({Duration limit = const Duration(seconds: 20)}) {
+    final half = limit ~/ 2;
+    final opened = NetCache(
+      store: store,
+      client: network,
+      memoryMaxBytes: 0,
+      retry: RetryOptions.none,
+      responseTimeout: half,
+      idleTimeout: half,
+      logLevel: LogLevel.none,
+      onError: (error, _) => errors.add(error),
+    );
+    addTearDown(() async {
+      final gate = store.gate;
+      if (gate != null && !gate.isCompleted) gate.complete();
+      store.gate = null;
+      await opened.close();
+    });
+    return opened;
+  }
+
+  setUp(() {
+    store = _Gated();
+    errors = [];
+    network = FakeNetwork(
+      fallback: (request) => FakeResponse(
+        200,
+        body: 'of ${request.headers['authorization'] ?? 'nobody'}'.codeUnits,
+        headers: {'cache-control': 'max-age=600'},
+      ),
+    );
+  });
+
+  Future<String?> body(
+    NetCache cache, {
+    Map<String, String>? headers,
+    CachePolicy policy = CachePolicy.standard,
+  }) async {
+    final response = await cache.get(_url, headers: headers, policy: policy);
+    return response.statusCode == 200 ? response.body : null;
+  }
+
+  /// Signs user A out, with the store held at the removal: returns the
+  /// call, once the store got there.
+  Future<Future<Object?>> signingOut(
+    NetCache cache, {
+    bool clear = false,
+  }) async {
+    expect(await body(cache, headers: _a), 'of Bearer A');
+    // Stored: the call removes it.
+    await cache.flush();
+    store.gate = Completer<void>();
+    final Future<Object?> call = clear
+        ? cache.clear()
+        : cache.clearAuthorized();
+    await store.reached.future;
+    return call;
+  }
+
+  for (final clear in [false, true]) {
+    final name = clear ? 'clear' : 'clearAuthorized';
+
+    test('$name: a request in the same turn as the call gets nothing of '
+        'the user before', () async {
+      cache = open();
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final call = clear ? cache.clear() : cache.clearAuthorized();
+      final asked = body(cache, headers: _b);
+      final none = body(cache, policy: CachePolicy.cacheOnly);
+      expect(await asked, 'of Bearer B');
+      expect(await none, isNot('of Bearer A'));
+      await call;
+      expect(errors, isEmpty);
+    });
+
+    test('$name: a request that waits longer than the limit reads nothing '
+        'of the store: it gets its own response from the network, which '
+        'reaches it, and no error', () async {
+      cache = open(limit: const Duration(milliseconds: 200));
+      final call = await signingOut(cache, clear: clear);
+      final sent = network.requests.length;
+      expect(await body(cache, headers: _b), 'of Bearer B');
+      expect(await body(cache, policy: CachePolicy.cacheOnly), isNull);
+      // Sent to the network as it is: neither a validator nor a range.
+      final request = network.requests.skip(sent).single;
+      expect(request.headers.keys, isNot(contains('if-none-match')));
+      expect(request.headers.keys, isNot(contains('range')));
+      store.gate!.complete();
+      await call;
+      expect(
+        await body(cache, policy: CachePolicy.cacheOnly),
+        isNot('of Bearer A'),
+      );
+      expect(errors, isEmpty);
+    });
+
+    test('$name: a peek while the call removes waits for it, and finds '
+        'nothing then', () async {
+      cache = open();
+      final call = await signingOut(cache, clear: clear);
+      var peeked = false;
+      final peek = cache.peek(_url).whenComplete(() => peeked = true);
+      await pumpEventQueue();
+      expect(peeked, isFalse);
+      store.gate!.complete();
+      expect(await peek, isNull);
+      await call;
+    });
+
+    test('$name: a peek that waits longer than the limit finds '
+        'nothing', () async {
+      cache = open(limit: const Duration(milliseconds: 200));
+      final call = await signingOut(cache, clear: clear);
+      expect(await cache.peek(_url), isNull);
+      store.gate!.complete();
+      await call;
+    });
+  }
+
+  test('a request aborted while it waits fails as cancelled, and the '
+      'sign-out goes on', () async {
+    cache = open();
+    final call = await signingOut(cache);
+    final sent = network.requests.length;
+    final abort = Completer<void>();
+    final asked = cache.get(_url, headers: _b, abortTrigger: abort.future);
+    await pumpEventQueue();
+    abort.complete();
+    await expectLater(asked, throwsA(isA<NetCacheCancelledException>()));
+    expect(network.requests, hasLength(sent), reason: 'not sent');
+    store.gate!.complete();
+    expect(await call, 1);
+    expect(errors, isEmpty);
+  });
+
+  test('a close while a request and a peek wait ends both at once, also '
+      'while the removal goes on, and returns', () async {
+    cache = open();
+    final call = await signingOut(cache);
+    final asked = expectLater(
+      cache.get(_url, headers: _b),
+      throwsA(isA<NetCacheCancelledException>()),
+    );
+    final peeked = expectLater(cache.peek(_url), throwsStateError);
+    await pumpEventQueue();
+    final closing = cache.close();
+    // The store still removes: neither waits for it.
+    await asked.timeout(const Duration(seconds: 2));
+    await peeked.timeout(const Duration(seconds: 2));
+    store.gate!.complete();
+    store.gate = null;
+    await closing;
+    await call;
+  });
+
+  test('a request without a sign-out does not wait', () async {
+    cache = open();
+    expect(await body(cache, headers: _a), 'of Bearer A');
+    await cache.flush();
+    store.gate = Completer<void>();
+    // Nothing waits at the gate: no removal comes.
+    expect(await body(cache, headers: _a), 'of Bearer A');
+    expect(network.requests, hasLength(1));
+  });
+}

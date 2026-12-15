@@ -33,6 +33,11 @@
   of a `NetImage.clearAuthorized` or `NetImage.clearAll` whose removal was
   not written when the app ended (the file `pending-clear` of `net_cache`
   0.2.1).
+- During `NetImage.clearAuthorized` and `NetImage.clearAll`, an image
+  without headers (or with headers without credentials), and
+  `NetImage.prefetch` of one, still loads meanwhile, but its cache now
+  reads nothing of its store before it has removed the responses (see
+  `net_cache` 0.2.1): until then, the image stays on its placeholder.
 - `NetImage.configure` takes `onCacheError`, called with the errors of
   the default caches that fail no load: those that their `NetCache` gives
   its `onError`, and those that the store of the default disk cache gives

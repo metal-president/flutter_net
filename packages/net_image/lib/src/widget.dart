@@ -828,8 +828,10 @@ class NetImage extends StatefulWidget {
   /// made meanwhile stays on its placeholder until the call has ended
   /// (however long the caches take; with calls that overlap, until all
   /// of them have ended). Images without headers load as usual
-  /// meanwhile, except one with the same URL and size as an image that
-  /// waits: it shares that load, and waits with it. Flutter's
+  /// meanwhile, once their cache has removed the responses (a request
+  /// that starts during `NetCache.clearAuthorized` waits for that before
+  /// it reads the cache's store), except one with the same URL and size
+  /// as an image that waits: it shares that load, and waits with it. Flutter's
   /// `ImageCache` is emptied, at the call and at its
   /// end: every decoded image that it keeps, of other providers too, is
   /// decoded again when it is needed next (a decoded image of the user

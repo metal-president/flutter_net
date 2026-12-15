@@ -145,8 +145,12 @@ Clear or replace the credentials before the call. From the call on, make
 no request with the old ones, and no URL of `NetCacheProxy.urlFor` with
 them: for the cache, such a request is one of the next user, and its
 response is stored. Start the requests of the next user when the call has
-returned: until then, a request can still be answered from what the
-previous user stored.
+returned. One that starts during the call still gets nothing that the
+previous user stored: it waits for the call to remove that before it
+reads the store, for `responseTimeout` + `idleTimeout` at most. After
+that time, it reads nothing of the store and goes to the network, and its
+response is stored as usual. `peek` and `contains` wait in the same way,
+and find nothing after that time.
 
 On the web, the browser keeps an HTTP cache of its own, which the call
 does not empty, and the tabs of a site share an `IndexedDbStore`, each
