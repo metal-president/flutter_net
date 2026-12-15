@@ -243,6 +243,10 @@
   to it (with `AuthorizedStorage.memoryOnly` it is kept in memory only;
   with `AuthorizedStorage.none`, and in a shared cache, it is not stored,
   and the `CacheInfo` returned says so with `NotStoredReason.authorized`).
+- `NetCache.open()`, which starts opening the store before the first
+  request (a `DiskStore` reads its index then), so that the first request
+  waits less for it, or not at all once it is done. Without it, the store
+  opens at the first call that uses it, as before.
 
 ### Behaviour changes
 

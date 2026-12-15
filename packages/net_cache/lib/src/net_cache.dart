@@ -3261,6 +3261,28 @@ class NetCache {
     return _store.totalBytes();
   }
 
+  /// Starts opening the store now, and completes once it is open: a
+  /// `DiskStore` reads its index then, and an `IndexedDbStore` opens its
+  /// database. A request that comes later waits less for that, or not at
+  /// all once it is done. It is never needed: without it, the store opens
+  /// at the first call that uses it (a request, [count], [peek],
+  /// [clearAuthorized], and so on).
+  ///
+  /// It asks the store for its number of entries
+  /// ([CacheStore.entryCount]), which opens the stores of this package. A
+  /// store of your own opens as it does at that call; by default that call
+  /// lists every entry (see [CacheStore.entries]), so a store that can
+  /// open in less time overrides it.
+  ///
+  /// It does not throw when the store cannot open: [onError] gets the error
+  /// then, as at a request (a store that works in memory instead, such as
+  /// a `DiskStore` with `fallbackToMemory`, tells of it itself). Throws a
+  /// [StateError] once the cache is closed.
+  Future<void> open() async {
+    _checkOpen();
+    await _guardStore(_store.entryCount, 0, 'open the store');
+  }
+
   /// The number of stored entries. With the responses that a sign-out could
   /// not remove (see [clearAuthorized]), which [entries] leaves out.
   Future<int> count() async {
