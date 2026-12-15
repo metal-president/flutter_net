@@ -4100,9 +4100,15 @@ void main() {
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
         await cache.getBytes(Uri.parse('https://example.com/m'));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
         bool aboutTheIndex(Object error) =>
             error is NetCacheStoreException && error.message.contains('index');
+        // The store's own attempt after that change fails (later on a
+        // machine whose file operations are slow).
+        final watch = Stopwatch()..start();
+        while (errors.where(aboutTheIndex).isEmpty &&
+            watch.elapsed < const Duration(seconds: 5)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
         expect(errors.where(aboutTheIndex), hasLength(1));
         await cache.close();
         expect(errors.where(aboutTheIndex), hasLength(1));
