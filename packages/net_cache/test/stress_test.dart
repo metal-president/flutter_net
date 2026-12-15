@@ -7,11 +7,9 @@
 //     STRESS_SEED=1234 STRESS_OPS=600 dart test -t stress  # one seed
 //     STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 \
 //         dart test -t stress                          # longer runs
-//     STRESS_STRICT_SIGN_OUT=1 dart test -t stress     # see below
 //
-// With STRESS_STRICT_SIGN_OUT, a response of a user who was signing out,
-// for a request that started during the sign-out, fails the run; without
-// it, it is counted (STRESS_VERBOSE=1 prints the count).
+// A response of a user who was signing out, for a request that started
+// during the sign-out, fails the run.
 //
 // See docs/development.md.
 @TestOn('vm')
@@ -188,6 +186,5 @@ void main() {
         'STRESS_SEED=$seed STRESS_OPS=$operations '
         'dart test -t stress -N "$variant"',
     verbose: _env['STRESS_VERBOSE'] != null,
-    strictSignOut: _env['STRESS_STRICT_SIGN_OUT'] != null,
   );
 }

@@ -296,7 +296,6 @@ void defineStressTests(
   required int operations,
   required String Function(int seed, String variant) replay,
   bool verbose = false,
-  bool strictSignOut = false,
 }) {
   for (final variant in variants) {
     for (final seed in seeds) {
@@ -309,7 +308,6 @@ void defineStressTests(
           operations,
           replay: replay,
           verbose: verbose,
-          strictSignOut: strictSignOut,
         ).run(),
         timeout: const Timeout(Duration(minutes: 10)),
       );
@@ -329,7 +327,6 @@ final class _Run {
     this.operations, {
     required this.replay,
     required this.verbose,
-    required this.strictSignOut,
   }) : random = Random(seed),
        server = _Server(seed + 1);
 
@@ -339,13 +336,6 @@ final class _Run {
   final int operations;
   final String Function(int seed, String variant) replay;
   final bool verbose;
-
-  /// Whether a response of a user who was signing out, for a request that
-  /// started during the sign-out, fails the run (`STRESS_STRICT_SIGN_OUT`
-  /// with test/stress_test.dart). Not by default before the cache keeps
-  /// such responses from a request that starts during a sign-out (item
-  /// 5): such a response is counted only.
-  final bool strictSignOut;
   final Random random;
   final _Server server;
   final log = <String>[];
@@ -361,11 +351,6 @@ final class _Run {
   /// The users up to this one have signed out, and their sign-out has
   /// returned (-1: none yet).
   int _signedOut = -1;
-
-  /// How many responses a request got from a user whose sign-out was
-  /// still running when the request started (printed with
-  /// STRESS_VERBOSE=1; see [strictSignOut]).
-  int _duringSignOut = 0;
 
   /// How many parts of authorized downloads the store had before the
   /// sign-outs that ran alone: what [_expectNothingOfSignedOut] checks
@@ -444,9 +429,8 @@ final class _Run {
         '${variant.name}, seed $seed: $_checked bodies checked, '
         '$_failedAsExpected requests failed as they may, '
         '${server.requests} sent, ${errors.length} store errors, '
-        '${_signedOut + 1} sign-outs, $_duringSignOut responses of a user '
-        'who was signing out, $_authorizedPartsBefore parts of authorized '
-        'downloads before a sign-out that ran alone; '
+        '${_signedOut + 1} sign-outs, $_authorizedPartsBefore parts of '
+        'authorized downloads before a sign-out that ran alone; '
         'last operations ${log.skip(max(0, log.length - 3)).join(', ')}',
       );
     }
@@ -883,8 +867,10 @@ final class _Run {
           '${response.cacheInfo.storedAt})',
         );
       }
+      // Nor of a user whose sign-out was still running when the request
+      // started: the request waited for the removal.
       if (number < asked.user) {
-        _fromSigningOut(
+        _fail(
           'A response of $user, who was signing out, for a request of '
           'u${asked.user} (status $status, '
           '${response.cacheInfo.source}, ${request.url})',
@@ -941,12 +927,11 @@ final class _Run {
               total,
               asked,
             )) {
-          _fromSigningOut(
+          _fail(
             'Byte ${start + k} of $version of $user is of a part of a user '
             'who was signing out, for a request of u${asked.user} '
             '(status $status, ${response.cacheInfo.source}, ${request.url})',
           );
-          return;
         }
         final head = String.fromCharCodes(
           bytes.take(40).map((b) {
@@ -962,14 +947,6 @@ final class _Run {
         );
       }
     }
-  }
-
-  /// A response that a request got from a user whose sign-out was still
-  /// running when the request started: counted, and a failure of the run
-  /// with [strictSignOut]. Once for each response.
-  void _fromSigningOut(String message) {
-    if (strictSignOut) _fail(message);
-    _duringSignOut++;
   }
 
   /// Whether [bytes], from byte [start] of a body of [total] bytes of

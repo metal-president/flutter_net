@@ -77,8 +77,9 @@ store closes, one body and one headers file per entry and no temporary
 file. The users of a run sign out one after the other: each
 `clearAuthorized` and each `clear` is the sign-out of the user of that
 moment, a response to an authorized request names its user, and no
-request that starts once a sign-out has returned may get a response, or
-the part of a body, of a user who had signed out by then. Each run
+request that starts once a sign-out has begun may get a response, or the
+part of a body, of a user who was signing out or had signed out by then.
+Each run
 follows a seed: the operations and the server's answers
 of a seed are the same at every run, while the timing of files and timers
 varies, so a failure may need a few runs of its seed to show again.
