@@ -703,10 +703,12 @@ class NetImage extends StatefulWidget {
   /// well. The widgets that show other images load again at once, unless
   /// they have a `headersBuilder`: those load again after the call too.
   /// Close a cache that this call clears only once the call has returned.
-  /// One that was passed as [cache] and is closed while the call runs is
-  /// emptied all the same, and warnings can be logged. A cache of the
-  /// app's own that is closed while a call without [cache] runs can keep
-  /// its responses of authorized requests.
+  /// A default one, or one that was passed as [cache], that is closed
+  /// while the call runs is emptied all the same, and a cache of the
+  /// app's own that is closed while a call without [cache] runs still
+  /// loses its responses of authorized requests (the call asked it once
+  /// it knew it, and its `close` waits for that); warnings can be
+  /// logged.
   ///
   /// When a cache cannot be cleared (its store fails), this throws that
   /// failure, once the other caches are cleared and the images of
@@ -738,10 +740,18 @@ class NetImage extends StatefulWidget {
       // after it are logged.
       Object? failure;
       StackTrace? failureStack;
-      for (final c in caches) {
-        try {
-          await c.clear();
-        } on Object catch (error, stack) {
+      // Each in the turn of the call (see _signOut), its failure kept
+      // until the ones before have ended. (One that is closed throws at
+      // once.)
+      final clears = [
+        for (final c in caches)
+          Future<void>.sync(c.clear).then<(Object, StackTrace)?>(
+            (_) => null,
+            onError: (Object error, StackTrace stack) => (error, stack),
+          ),
+      ];
+      for (final cleared in clears) {
+        if (await cleared case (final error, final stack)) {
           if (failure == null) {
             failure = error;
             failureStack = stack;
@@ -802,23 +812,24 @@ class NetImage extends StatefulWidget {
   /// user.
   /// The decoded images that count are evicted whatever [cache] is given,
   /// which only says which caches are cleared. A cache of the app's own
-  /// is known to this once an image was loaded through it. The list of
-  /// these caches is read once during the call, after the default caches
-  /// were asked: a cache that no image was loaded through by then (none
-  /// since the app started, or the first one only later, while the call
-  /// still runs) is not asked. Pass such a cache as [cache] in a call of
-  /// its own, after the call without [cache] (a call with [cache] uses up
+  /// is known to this once an image was loaded through it. Every cache
+  /// that the call clears is asked in the turn of the call, and one of
+  /// the app's own that an image is first loaded through while the call
+  /// runs is asked as soon as it is, before that image reads it: a
+  /// request through such a cache that starts after the call waits for
+  /// its removal (see `NetCache.clearAuthorized`). A cache that no image
+  /// was loaded through by the end of the call is not asked. Pass such a
+  /// cache as [cache] in a call of its own, after the call without
+  /// [cache] (a call with [cache] uses up
   /// the note of the URLs that were loaded with credentials: a later call
   /// without it leaves what [put] stored under them in the default
   /// caches). Such a cache loses its other responses of authorized
   /// requests as well (those of an API client that shares it, for
-  /// example). Close a cache
-  /// that this call clears only once the call has returned. One that was
-  /// passed as [cache] and is closed while the call runs still loses its
-  /// responses of authorized requests, but what [put] stored under their
-  /// URLs can stay, and a warning can be logged. A cache of the app's own
-  /// that is closed while a call without [cache] runs can keep its
-  /// responses of authorized requests.
+  /// example). Close a cache that this call clears only once the call
+  /// has returned. One that is closed while the call runs still loses
+  /// its responses of authorized requests (its `close` waits for their
+  /// removal), but what [put] stored under their URLs can stay, and a
+  /// warning can be logged.
   ///
   /// The sign-out lasts from the call to its end. An image that may be
   /// requested with credentials (one with a `headersBuilder`, whatever it
@@ -923,6 +934,49 @@ class NetImage extends StatefulWidget {
       }
     }
 
+    var removed = 0;
+    void failed(Object error, StackTrace stack) => NetImageGlobals.log(
+      LogLevel.warning,
+      'Removing the images of authorized requests failed for a cache',
+      error: error,
+      stackTrace: stack,
+    );
+    Future<void> removeAuthorized(NetCache c) async {
+      try {
+        final cleared = await c.clearAuthorizedKeys();
+        keys.addAll(cleared);
+        removed += cleared.length;
+      } on Object catch (error, stack) {
+        failed(error, stack);
+      }
+    }
+
+    // The caches that this call asks, the ones whose removal it started,
+    // and those removals in progress. (Each is awaited later, in turn: a
+    // failure that it would throw, of a callback of the app that logs, is
+    // not reported as unhandled meanwhile.)
+    final asked = <NetCache>[];
+    final started = <NetCache>{};
+    final removals = <Future<void>>[];
+    void ask(NetCache c) {
+      if (started.add(c)) removals.add(removeAuthorized(c)..ignore());
+    }
+
+    // Without [cache], a cache of the app's own that an image is first
+    // loaded through while the call runs (after the call read the list
+    // below) is asked then, before the image reads it: its request waits
+    // for that removal (see NetCache.clearAuthorized). Not one that the
+    // call asks already (a default cache that the app passes as `cache`),
+    // nor one that is closed. (The fake of a test stands for every
+    // cache.)
+    final ofAll = cache == null && NetImageGlobals.debugOverride == null;
+    void firstNoted(NetCache c) {
+      if (c.isClosed || asked.contains(c)) return;
+      asked.add(c);
+      ask(c);
+    }
+
+    if (ofAll) NetImageGlobals.signOutsOfAll.add(firstNoted);
     try {
       // The first failure of the two steps below is thrown once the
       // images of authorized requests were removed from every cache, and
@@ -941,67 +995,61 @@ class NetImage extends StatefulWidget {
         failureStack = stack;
       }
       final caches = _caches(cache);
-      // It fails when a cache cannot be cleared.
-      try {
-        // With nothing to do first there is no wait here: the first cache
-        // is asked in the turn of the call, also when the app closes that
-        // cache right after the call.
-        if (first != null) await first(caches);
-      } on Object catch (error, stack) {
-        if (failure == null) {
-          failure = error;
-          failureStack = stack;
-        } else {
-          NetImageGlobals.log(
-            LogLevel.warning,
-            'Clearing the caches failed too',
-            error: error,
-            stackTrace: stack,
-          );
-        }
-      }
-      var removed = 0;
-      void failed(Object error, StackTrace stack) => NetImageGlobals.log(
-        LogLevel.warning,
-        'Removing the images of authorized requests failed for a cache',
-        error: error,
-        stackTrace: stack,
-      );
-      Future<void> removeAuthorized(NetCache c) async {
-        try {
-          final cleared = await c.clearAuthorizedKeys();
-          keys.addAll(cleared);
-          removed += cleared.length;
-        } on Object catch (error, stack) {
-          failed(error, stack);
-        }
-      }
-
-      // The first of them is asked in the turn of the call.
       for (final c in caches) {
-        await removeAuthorized(c);
+        if (!asked.contains(c)) asked.add(c);
       }
-      if (caches.isEmpty) await Future<void>.value();
       // Without [cache]: also the caches of the app's own that images
-      // were loaded through, whose other responses stay. (The fake of a
-      // test stands for every cache.) They are read here, once, after
-      // the default caches were asked (after one wait when there is
-      // none): a cache that an image is first loaded through until then
-      // (in the turn of the call, by a widget that is built right after
-      // it, or while the default caches are asked) is among them. One
-      // that is first used later, while the caches of the app are asked
-      // or during the second pass, is not asked.
-      final own = cache == null && NetImageGlobals.debugOverride == null
-          ? NetImageGlobals.ownCaches
+      // were loaded through, whose other responses stay.
+      final own = ofAll
+          ? [
+              for (final c in NetImageGlobals.ownCaches)
+                if (!asked.contains(c)) c,
+            ]
           : const <NetCache>[];
-      for (final c in own) {
-        await removeAuthorized(c);
+      asked.addAll(own);
+      // Every cache is asked in the turn of the call, before the first
+      // wait, also when the app closes it right after the call: a request
+      // that starts through it after the call waits for its removal. The
+      // caches of the app's own first: [first] can load the widgets again
+      // before its first wait (when it has no cache to empty). With
+      // [first], the default caches start to be emptied in that turn, and
+      // are asked for the keys of the responses of authorized requests
+      // once that is done.
+      own.forEach(ask);
+      final firstStep = first?.call(caches);
+      if (firstStep == null) caches.forEach(ask);
+      // It fails when a cache cannot be cleared.
+      if (firstStep != null) {
+        try {
+          await firstStep;
+        } on Object catch (error, stack) {
+          if (failure == null) {
+            failure = error;
+            failureStack = stack;
+          } else {
+            NetImageGlobals.log(
+              LogLevel.warning,
+              'Clearing the caches failed too',
+              error: error,
+              stackTrace: stack,
+            );
+          }
+        }
+        caches.forEach(ask);
       }
-      final authorized = [...caches, ...own];
       // What is stored under the key of an authorized request without the
-      // mark of one: an image that [put] stored for the user who signed
-      // out.
-      for (final c in keys.isEmpty ? const <NetCache>[] : authorized) {
+      // mark of one (an image that [put] stored for the user who signed
+      // out) goes once every removal has ended, from every cache asked
+      // (also one first noted meanwhile).
+      var awaited = 0;
+      var passed = 0;
+      while (awaited < removals.length || passed < asked.length) {
+        if (awaited < removals.length) {
+          await removals[awaited++];
+          continue;
+        }
+        final c = asked[passed++];
+        if (keys.isEmpty) continue;
         try {
           final count = await c.removeWhere(
             (entry) => keys.contains(entry.key),
@@ -1018,6 +1066,9 @@ class NetImage extends StatefulWidget {
       if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
       return removed;
     } finally {
+      // (No wait from here to the end of the sign-out: a cache noted
+      // from now on is one of after it.)
+      NetImageGlobals.signOutsOfAll.remove(firstNoted);
       try {
         // Again, for what happened while the caches were cleared: the
         // sign-out lasts until here, also when it fails (a cache that

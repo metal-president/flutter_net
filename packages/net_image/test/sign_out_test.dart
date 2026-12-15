@@ -1288,15 +1288,15 @@ void main() {
       expect(built, 1);
     });
 
-    testWidgets('a load without headers that reads the stored response of '
-        'an authorized request during the call, and is still decoding when '
+    testWidgets('a load without headers that read the stored response of '
+        'an authorized request before the call, and is still decoding when '
         'the call ends, gives its image to nobody', (tester) async {
       final format = GatedFormat();
       NetImage.configure(formats: [format]);
       serve(bodyOfA: utf8.encode('TEST 8'), bodyOfB: utf8.encode('TEST 16'));
       // Two caches of their own (the fake would take the place of them):
-      // the default one, which is cleared first and slowly, and one of
-      // the app's own, which has the image.
+      // the default one, which is cleared slowly, and one of the app's
+      // own, which has the image.
       NetImage.debugOverride = null;
       final store = _GatedStore();
       NetCache make(CacheStore store) => NetCache(
@@ -1325,16 +1325,22 @@ void main() {
       // Whatever happens, the store is let go before the test ends: a
       // cache that waits for it cannot be closed.
       try {
-        final signingOut = NetImage.clearAuthorized();
-        await load(tester);
-        // No headers: the load does not wait. Its cache, which is not
-        // cleared yet, answers with the response of the user.
+        // No headers: its cache answers with the response of the user,
+        // which is being parsed when the call starts. (A load that starts
+        // during the call waits for its cache to remove it.) What the
+        // first load decoded is forgotten, so that it loads.
+        PaintingBinding.instance.imageCache
+          ..clear()
+          ..clearLiveImages();
+        NetImageRegistry.evictVariants(NetCache.keyOf(url));
         format.gate = Completer<void>();
         final direct = Direct(NetImageProvider(url, cache: own));
         addTearDown(direct.close);
         await load(tester);
         expect(format.started, hasLength(1), reason: 'it is being parsed');
         expect(sent, ['Bearer a']);
+        final signingOut = NetImage.clearAuthorized();
+        await load(tester);
         store.gate!.complete();
         await completed(tester, signingOut);
         format.gate!.complete();

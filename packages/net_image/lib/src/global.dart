@@ -262,7 +262,16 @@ abstract final class NetImageGlobals {
     _ownCaches
       ..removeWhere((ref) => ref.target == null)
       ..add(WeakReference(cache));
+    for (final told in [...signOutsOfAll]) {
+      told(cache);
+    }
   }
+
+  /// The calls of `NetImage.clearAuthorized` and `NetImage.clearAll`
+  /// without a cache that are in progress: each is told of a cache of the
+  /// app's own that is first noted (see [cacheFor]) while it runs, in the
+  /// turn in which it is, and asks that cache at once.
+  static final signOutsOfAll = <void Function(NetCache cache)>{};
 
   /// The caches of the app's own that images were loaded through since
   /// the app started, and that are still open: `NetImage.clearAuthorized`

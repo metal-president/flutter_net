@@ -1064,8 +1064,9 @@ void main() {
       expect(await completed(tester, own.count()), 1);
     });
 
-    testWidgets('a cache that is closed while the others are cleared is '
-        'passed over with a warning, and the call ends', (tester) async {
+    testWidgets('a cache that is closed while the others are cleared '
+        'still loses its responses of authorized requests: the call asked '
+        'it in its turn, and its close waits for that', (tester) async {
       serve();
       ownCache();
       final second = NetCache(
@@ -1099,8 +1100,10 @@ void main() {
         await load(tester);
         await completed(tester, second.close());
         store.gate!.complete();
-        // The response of the first cache is counted, and nothing is thrown.
-        expect(await completed(tester, signingOut), 1);
+        // The responses of both caches are counted, and nothing is
+        // thrown. (What put stored under their URLs is not looked for in
+        // the closed one: a warning is logged for it.)
+        expect(await completed(tester, signingOut), 2);
         expect(warnings(), isNotEmpty);
         expect(PaintingBinding.instance.imageCache.currentSize, 0);
       } finally {

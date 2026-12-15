@@ -38,6 +38,20 @@
   `NetImage.prefetch` of one, still loads meanwhile, but its cache now
   reads nothing of its store before it has removed the responses (see
   `net_cache` 0.2.1): until then, the image stays on its placeholder.
+- `NetImage.clearAuthorized` and `NetImage.clearAll` ask every cache
+  that they clear in the turn of the call: the default caches, and the
+  caches of the app's own that images were loaded through (`clearAll`
+  also starts to empty the default caches in that turn). A cache of the
+  app's own that an image is first loaded through while the call runs is
+  asked as soon as it is, before that image reads it. So a request that
+  starts through one of them after the call (an image without
+  credentials, or a request of the app) waits for its removal, and one
+  that the app closes while the call runs still loses its responses of
+  authorized requests (`close` waits for the removal). Before, the caches
+  were asked one after the other, those of the app's own once the
+  default ones were done, and one first used while the call ran was not
+  asked: a request through one of them meanwhile could get the response
+  of the user who signed out.
 - With `webPersistentCache`, a sign-out in another tab of the site
   (`NetImage.clearAuthorized` or `NetImage.clearAll` there) reaches this
   tab: its cache removes the images of the user who signed out (see
