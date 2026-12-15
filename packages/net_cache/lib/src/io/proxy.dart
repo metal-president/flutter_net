@@ -32,26 +32,31 @@ import '../responses.dart';
 /// Security: the proxy listens on 127.0.0.1 only, on a port the system
 /// chooses. Its URLs contain a random token (32 bytes from
 /// `Random.secure()`), and a request without it is refused with 403, since
-/// other apps on the device can connect to the port too. It fetches only
-/// from origins registered with [urlFor] (or found in an HLS playlist), so
-/// it cannot be used to reach other hosts. Headers given to [urlFor] (such
-/// as an access token) stay in the proxy and are not part of the URL.
+/// other apps on the device can connect to the port too. The proxy takes a
+/// new token at each sign-out (see below). It fetches only from origins
+/// registered with [urlFor] (or found in an HLS playlist), so it cannot be
+/// used to reach other hosts. Headers given to [urlFor] (such as an access
+/// token) stay in the proxy and are not part of the URL.
 ///
 /// Signing out: when the user signs out (`clearAuthorized` or `clear` of
 /// [cache]; of a shared cache, `clear` alone: `clearAuthorized` does
-/// nothing there), the URLs that [urlFor] made with headers stop working:
-/// from the call on, the proxy answers the requests that come for them
-/// with 403 and sends nothing for them. It closes the connections of the
-/// requests that it had accepted before the call, once the call has
-/// removed the responses from the store; a download that another request
-/// of the app shares goes on for that request. Until they are ended, the
-/// requests of the proxy can still reach the server with those headers
-/// (such as one that waited to be sent, a retry or a revalidation), and a
-/// request to the server for one of them can also start afterwards (such
-/// as a revalidation in the background); see `NetCache.clearAuthorized`
-/// for what becomes of the responses of requests in progress. Make the
-/// URLs anew, with the headers of the next user, and use them when the
-/// call has returned. A URL made without headers goes on working.
+/// nothing there), the URLs that [urlFor] made before stop working, also
+/// those made without headers: the proxy takes a new token in the call.
+/// From the call on, it answers the requests that come for them with 403
+/// and sends nothing for them. It closes the connections of the requests
+/// for URLs made with headers that it had accepted before the call, once
+/// the call has removed the responses from the store; a download that
+/// another request of the app shares goes on for that request. Until they
+/// are ended, the requests of the proxy can still reach the server with
+/// those headers (such as one that waited to be sent, a retry or a
+/// revalidation), and a request to the server for one of them can also
+/// start afterwards (such as a revalidation in the background); see
+/// `NetCache.clearAuthorized` for what becomes of the responses of
+/// requests in progress. Make the URLs anew, with the headers of the next
+/// user (and those without headers too), and use them when the call has
+/// returned. The requests for URLs made without headers that the proxy had
+/// accepted before the call go on, and the URLs of the proxy in a playlist
+/// that one of them gets have the earlier token, and are refused.
 ///
 /// A proxy URL has the form
 /// `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, where
@@ -86,7 +91,8 @@ final class NetCacheProxy {
     required this.maxPlaylistBytes,
     required this.onRestart,
     required this.onError,
-  }) : _token = _newToken();
+  }) : _token = _newToken(),
+       _tokenSignOuts = cache.signOutCount;
 
   /// Starts a proxy for [cache].
   ///
@@ -98,6 +104,8 @@ final class NetCacheProxy {
   ///   MB); a larger one is returned as it is.
   /// - [onRestart]: called with the new [port] when [ensureRunning] had to
   ///   listen on another port. URLs from [urlFor] change with the port.
+  ///   They also change at a sign-out (see "Signing out" above), which
+  ///   does not call it.
   /// - [onError]: called for errors that are not returned to the player as
   ///   a response.
   static Future<NetCacheProxy> start({
@@ -138,7 +146,28 @@ final class NetCacheProxy {
   /// Called for errors that are not returned to the player as a response.
   final void Function(Object error, StackTrace stackTrace)? onError;
 
-  final String _token;
+  /// The token of the URLs: a new one after each sign-out (see
+  /// [_currentToken]).
+  String _token;
+
+  /// `NetCache.signOutCount` of [cache] when [_token] was taken.
+  int _tokenSignOuts;
+
+  /// The token of the URLs made now, and the one that requests must have.
+  ///
+  /// Taken anew when the user signed out since [_token] was taken: from
+  /// the call of the sign-out on (the number changes in the call itself),
+  /// the URLs made before are refused, also those made without headers,
+  /// and a URL made during the call or after it has the new token.
+  String get _currentToken {
+    final signOuts = cache.signOutCount;
+    if (signOuts != _tokenSignOuts) {
+      _token = _newToken();
+      _tokenSignOuts = signOuts;
+    }
+    return _token;
+  }
+
   HttpServer? _server;
   bool _listening = false;
   bool _closed = false;
@@ -236,6 +265,12 @@ final class NetCacheProxy {
   /// The proxy URL for [url] (http or https), to give to a player.
   /// [headers] are sent with each request for it, and for the relative
   /// URLs of its playlists or manifests.
+  ///
+  /// The URL stops working at the next sign-out of [cache], which gives
+  /// the proxy a new token (see "Signing out" in [NetCacheProxy]), when
+  /// the proxy listens on another [port], when more than 1,024 other
+  /// origins were used since (see HLS in the README), and when the proxy
+  /// is closed.
   Uri urlFor(Uri url, {Map<String, String>? headers}) {
     _checkOpen();
     if (!(url.isScheme('http') || url.isScheme('https')) || url.host.isEmpty) {
@@ -248,7 +283,7 @@ final class NetCacheProxy {
         'must not contain credentials; pass them in headers',
       );
     }
-    return _proxyUrl(_register(url, headers ?? const {}), url);
+    return _proxyUrl(_register(url, headers ?? const {}), url, _currentToken);
   }
 
   /// The id of the origin of [url] with [headers]. [signOuts] is given for
@@ -296,10 +331,11 @@ final class NetCacheProxy {
     return id;
   }
 
-  Uri _proxyUrl(int origin, Uri url) {
+  /// The URL of the proxy, with [token], for [url] of [origin].
+  Uri _proxyUrl(int origin, Uri url, String token) {
     final path = url.path.isEmpty ? '/' : url.path;
     final query = url.hasQuery ? '?${url.query}' : '';
-    return Uri.parse('http://127.0.0.1:$_port/$_token/$origin$path$query');
+    return Uri.parse('http://127.0.0.1:$_port/$token/$origin$path$query');
   }
 
   Future<void> _listen(int port) async {
@@ -328,8 +364,8 @@ final class NetCacheProxy {
 
   /// Listens again when the proxy stopped listening (on iOS, after the app
   /// was in the background), on the same port when it is free. When the
-  /// port changes, [onRestart] is called. The token and the registered
-  /// origins stay.
+  /// port changes, [onRestart] is called. The token (until the next
+  /// sign-out) and the registered origins stay.
   Future<void> ensureRunning() {
     _checkOpen();
     return _restarting ??= _restart().whenComplete(() => _restarting = null);
@@ -405,10 +441,11 @@ final class NetCacheProxy {
   }
 
   bool _isToken(String given) {
-    if (given.length != _token.length) return false;
+    final token = _currentToken;
+    if (given.length != token.length) return false;
     var difference = 0;
     for (var i = 0; i < given.length; i++) {
-      difference |= given.codeUnitAt(i) ^ _token.codeUnitAt(i);
+      difference |= given.codeUnitAt(i) ^ token.codeUnitAt(i);
     }
     return difference == 0;
   }
@@ -479,14 +516,16 @@ final class NetCacheProxy {
     }
   }
 
-  /// The origin and the original URL of a proxy URL, or null when the
-  /// token or the origin is wrong.
-  (_Origin, Uri)? _targetOf(Uri uri) {
+  /// The origin, the original URL and the token of a proxy URL, or null
+  /// when the token or the origin is wrong.
+  (_Origin, Uri, String)? _targetOf(Uri uri) {
     final path = uri.path;
     if (!path.startsWith('/')) return null;
     final rest = path.substring(1);
     final slash = rest.indexOf('/');
-    if (slash < 0 || !_isToken(rest.substring(0, slash))) return null;
+    if (slash < 0) return null;
+    final token = rest.substring(0, slash);
+    if (!_isToken(token)) return null;
     final after = rest.substring(slash + 1);
     final next = after.indexOf('/');
     final id = int.tryParse(next < 0 ? after : after.substring(0, next));
@@ -496,16 +535,16 @@ final class NetCacheProxy {
     _origins[id!] = origin;
     final originalPath = next < 0 ? '/' : after.substring(next);
     final query = uri.hasQuery ? '?${uri.query}' : '';
-    return (origin, Uri.parse('${origin.base}$originalPath$query'));
+    return (origin, Uri.parse('${origin.base}$originalPath$query'), token);
   }
 
   Future<void> _serve(
     _Exchange exchange,
-    (_Origin, Uri) target, {
+    (_Origin, Uri, String) target, {
     required bool head,
     required String? range,
   }) async {
-    final (origin, url) = target;
+    final (origin, url, token) = target;
     final parsed = range == null ? null : ByteRange.parse(range);
     // A range from the start to the end of the body (players ask for one
     // after a probe such as `bytes=0-1` told them the length) is the whole
@@ -545,6 +584,7 @@ final class NetCacheProxy {
         body,
         url: url,
         origin: origin,
+        token: token,
         head: head,
         wholeRange: whole && range != null,
       );
@@ -559,6 +599,7 @@ final class NetCacheProxy {
     StreamIterator<List<int>> body, {
     required Uri url,
     required _Origin origin,
+    required String token,
     required bool head,
     required bool wholeRange,
   }) async {
@@ -602,7 +643,7 @@ final class NetCacheProxy {
           builder.add(body.current);
         }
         if (ended) {
-          playlist = _rewrite(builder.takeBytes(), upstream.url, origin);
+          playlist = _rewrite(builder.takeBytes(), upstream.url, origin, token);
         } else {
           // Too large: returned as it is.
           first
@@ -657,7 +698,13 @@ final class NetCacheProxy {
 
   /// [bytes] of a playlist fetched from [url], with its URLs pointing to
   /// the proxy (and those of keys to the server).
-  Uint8List _rewrite(Uint8List bytes, Uri url, _Origin origin) {
+  ///
+  /// The URLs get [token], that of the request of the playlist, and not
+  /// the current one: a playlist that was requested before a sign-out and
+  /// arrives after it makes URLs that are refused, also those without
+  /// headers (an earlier URL would otherwise give the token of the next
+  /// user).
+  Uint8List _rewrite(Uint8List bytes, Uri url, _Origin origin, String token) {
     final bom =
         bytes.length >= 3 &&
         bytes[0] == 0xEF &&
@@ -696,6 +743,7 @@ final class NetCacheProxy {
       return _proxyUrl(
         _register(resolved, headers, signOuts: origin.signOuts),
         resolved,
+        token,
       ).toString();
     }
 

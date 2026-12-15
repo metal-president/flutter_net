@@ -351,7 +351,8 @@ class NetCache {
   /// waits for anything: what holds the credentials of a user (a
   /// `NetCacheProxy`) compares it with the number it read when it was
   /// given them, and passes no request with them to the cache once the
-  /// two differ.
+  /// two differ. A `NetCacheProxy` also takes a new token for all its
+  /// URLs when it changes.
   @internal
   int get signOutCount => _authorizedGeneration;
 

@@ -189,6 +189,14 @@
   end of `protectFor`; and a `getFile` in progress downloaded the body again
   after the call, with the headers of the user who signed out. Since
   0.1.0.
+- A sign-out (`clearAuthorized` or `clear`; of a shared cache, `clear`
+  alone) gives each `NetCacheProxy` of the cache a new token: from the
+  call on, it refuses with 403 the URLs that it made before, also those
+  made without headers, and `urlFor` makes them with the new token.
+  Before, the token stayed for the life of the proxy: whoever had an
+  earlier URL (the player of the user who signed out, or an app that saw
+  it) could still ask the proxy for any path of the origins registered
+  without headers, and get what the cache returns for it. Since 0.1.0.
 
 ### New
 
@@ -228,6 +236,15 @@
   outlast the call before it. A `getFile` of an authorized
   request in progress at the call throws `NetCacheCancelledException`
   instead of returning a file.
+- From the call of `clearAuthorized` or `clear` on (of a shared cache,
+  `clear` alone), `NetCacheProxy` refuses the URLs that `urlFor` made
+  before the call, also those made without headers (see Fixes): a player
+  that still plays one, also media that needs no headers, gets 403 at
+  its next request (a seek, the next HLS segment, a reload of a live
+  playlist), also after a `clear` that only frees space. Make the URLs
+  anew when the call has returned. The requests for URLs made without
+  headers that the proxy had accepted before the call go on, and the URLs
+  of the proxy in an HLS playlist that one of them gets are refused.
 - An entry that `put` or `putStream` stores in place of one stored for
   an authorized request keeps that mark, so that `clearAuthorized`
   removes it: also when that response has `Vary` values, since the entry

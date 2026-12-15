@@ -283,6 +283,9 @@ The details:
   a stored file that it protects, and a `getFile` of such a request that
   is still in progress fails with `NetCacheCancelledException` (see
   [Files](#files)).
+- A `NetCacheProxy` of the cache takes a new token: from the call on, it
+  refuses the URLs that it made before, also those made without headers
+  (see [Video and audio players](#video-and-audio-players)).
 - A stored response that an authorized request revalidates, and a
   download that an authorized request started and another one continues,
   count as authorized too.
@@ -725,28 +728,32 @@ the end plays again without the network.
   chooses. Each URL contains a random token (32 bytes from
   `Random.secure()`), and requests without it get 403, since other apps on
   the device can connect to the port. The token is the same in all the
-  URLs of a proxy, also after a sign-out, and the origins of the URLs (a
-  scheme, host and port with their headers) are numbered in order:
-  whoever has one URL can ask the proxy for any path of any of these
-  origins, with its headers. Give the URLs to the player only. The proxy
-  fetches only from the origins registered with `urlFor` (or found in an
-  HLS playlist), and `headers` stay in the proxy instead of the URL.
-- **Signing out.** `clearAuthorized` and `clear` of the cache (of a
-  shared cache, `clear` alone: `clearAuthorized` does nothing there) make
-  the URLs that `urlFor` made with `headers` unusable. Stop the players
-  of the previous user before the call. A player that still uses such a
-  URL sees this: from the call on, the proxy answers its new requests
-  with 403 and sends nothing for them, and the proxy closes the
-  connections of the requests that it had accepted before the call, once
-  the call has removed the responses from the store. A download that
-  another request of the app shares goes on for that request. Until they
-  are ended, the requests of the proxy can still reach the server with
-  those headers (such as one that waited to be sent, a retry or a
+  URLs of a proxy until a sign-out, which gives the proxy a new one (see
+  **Signing out**). The origins of the URLs (a scheme, host and port with
+  their headers) are numbered in order: whoever has one URL with the
+  current token can ask the proxy for any path of any origin that it
+  keeps, with its headers, also of the origins registered without headers
+  before a sign-out. Give the URLs to the player only. The proxy fetches
+  only from the origins registered with `urlFor` (or found in an HLS
+  playlist), and `headers` stay in the proxy instead of the URL.
+- **Signing out.** `clearAuthorized` and `clear` of the cache (of a shared
+  cache, `clear` alone: `clearAuthorized` does nothing there) make the
+  URLs that `urlFor` made before unusable, also those made without
+  `headers`: the proxy takes a new token in the call. Stop the players of
+  the previous user before the call. A player that still uses such a URL
+  sees this: from the call on, the proxy answers its new requests with 403
+  and sends nothing for them, and the proxy closes the connections of the
+  requests for URLs made with `headers` that it had accepted before the
+  call, once the call has removed the responses from the store. A download
+  that another request of the app shares goes on for that request. Until
+  they are ended, the requests of the proxy can still reach the server
+  with those headers (such as one that waited to be sent, a retry or a
   revalidation), and a request to the server for one of them can also
   start afterwards (such as a revalidation in the background):
   [Signing out](#signing-out) says what becomes of the responses of
   requests in progress. Make the URLs anew, with the headers of the next
-  user, and use them when the call has returned.
+  user (and those without `headers` too), and use them when the call has
+  returned.
 
   Headers that tell users apart but that the cache does not take for
   credentials (by default it takes `Authorization` and `Cookie`) need the
@@ -756,12 +763,13 @@ the end plays again without the network.
   that the proxy ended stays after either call: a request of the next
   user for that URL can get them.
 
-  A URL made without `headers` goes on working, and its requests in
-  progress are not ended (also one that is being answered from a stored
-  response of an authorized request). **HLS** below says which URLs of a
-  playlist get the headers of the playlist (`headersForOtherHosts`). The
-  responses of those that do not are not those of an authorized request,
-  so `clearAuthorized` leaves them, and `clear` removes them.
+  The requests in progress for a URL made without `headers` are not ended
+  (also one that is being answered from a stored response of an authorized
+  request), and the URLs of the proxy in a playlist that one of them gets
+  have the earlier token, and are refused. **HLS** below says which URLs
+  of a playlist get the headers of the playlist (`headersForOtherHosts`).
+  The responses of those that do not are not those of an authorized
+  request, so `clearAuthorized` leaves them, and `clear` removes them.
 - **URLs.** A proxy URL is
   `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, with the
   original path and query, so relative URLs in playlists and manifests

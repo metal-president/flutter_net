@@ -755,12 +755,35 @@ void main() {
         expect(origin.count('/movie.mp4'), 0);
       });
 
-      test('leaves the URLs made without headers ($call)', () async {
+      test('refuses the URLs made before it without headers too ($call): '
+          'the proxy takes a new token, and a URL made anew works', () async {
         final play = movie();
+        expect((await fetch(play)).$1.statusCode, 200);
+        await stored('/movie.mp4');
+        expect(origin.count('/movie.mp4'), 1);
+
         await signOut();
-        final (response, body) = await fetch(play);
+
+        expect((await fetch(play)).$1.statusCode, 403);
+        expect((await fetch(play, method: 'HEAD')).$1.statusCode, 403);
+        expect((await fetch(play, range: 'bytes=0-')).$1.statusCode, 403);
+        expect((await fetch(play, range: 'bytes=3-5')).$1.statusCode, 403);
+        expect(origin.count('/movie.mp4'), 1);
+        final again = movie();
+        expect(again.pathSegments.first, hasLength(43));
+        expect(again.pathSegments.first, isNot(play.pathSegments.first));
+        // The same origin, with the same number: only the token changed.
+        expect(again.pathSegments.skip(1), play.pathSegments.skip(1));
+        final (response, body) = await fetch(again);
         expect(response.statusCode, 200);
         expect(body, media);
+        // Each sign-out takes a new one.
+        await signOut();
+        final third = movie();
+        expect(third.pathSegments.first, isNot(again.pathSegments.first));
+        expect(third.pathSegments.first, isNot(play.pathSegments.first));
+        expect((await fetch(again)).$1.statusCode, 403);
+        expect((await fetch(third)).$1.statusCode, 200);
       });
 
       test('ends the requests in progress for the URLs made with headers '
@@ -805,6 +828,11 @@ void main() {
           proxy.urlFor(origin.base.resolve('/movie.mp4?plain')),
         );
         await gotHalf.future;
+        // In progress: the proxy took it with the token from before the
+        // sign-out (one that came after the call would be refused).
+        while (origin.count('/movie.mp4') == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
 
         await signOut();
 
@@ -838,6 +866,7 @@ void main() {
     test('is not a removal: remove and removeWhere leave the URLs made '
         'with headers', () async {
       final play = proxy.urlFor(mine, headers: a);
+      final plain = movie();
       await fetch(play);
       await stored('/mine');
       expect(await cache.remove(mine), 1);
@@ -846,6 +875,9 @@ void main() {
       expect(response.statusCode, 200);
       expect(utf8.decode(body), 'of Bearer a');
       expect(origin.count('/mine'), 2);
+      // The token stays.
+      expect(movie(), plain);
+      expect((await fetch(plain)).$1.statusCode, 200);
     });
 
     test('headers given again afterwards make a new URL, which works: the '
@@ -872,13 +904,15 @@ void main() {
       await cache.clearAuthorized();
       expect(proxy.originCount, 1);
       // As many as the limit can be made again, and the one without
-      // headers, used meanwhile, is still there.
+      // headers, used meanwhile, is still there (with the new token).
+      final anew = movie();
+      expect(anew.pathSegments.skip(1), plain.pathSegments.skip(1));
       for (var i = 0; i < 1023; i++) {
         proxy.urlFor(mine, headers: {'authorization': 'next $i'});
-        if (i % 100 == 0) expect(movie(), plain);
+        if (i % 100 == 0) expect(movie(), anew);
       }
       expect(proxy.originCount, 1024);
-      expect((await fetch(plain)).$1.statusCode, 200);
+      expect((await fetch(anew)).$1.statusCode, 200);
 
       await cache.clear();
       // The change of a clear comes after the call returned.
@@ -894,8 +928,48 @@ void main() {
       expect(other.originCount, 1);
     });
 
-    test('the URLs of a playlist for another host: one made without the '
-        'headers goes on working, one made with them is refused', () async {
+    test('each proxy of the cache takes a new token', () async {
+      final second = await NetCacheProxy.start(cache: cache);
+      addTearDown(second.close);
+      Uri secondMovie() => second.urlFor(origin.base.resolve('/movie.mp4'));
+      final one = movie();
+      final two = secondMovie();
+      await cache.clearAuthorized();
+      expect((await fetch(one)).$1.statusCode, 403);
+      expect((await fetch(two)).$1.statusCode, 403);
+      expect((await fetch(movie())).$1.statusCode, 200);
+      expect((await fetch(secondMovie())).$1.statusCode, 200);
+    });
+
+    test('of a shared cache: clearAuthorized, which does nothing there, '
+        'keeps the token, and clear takes a new one', () async {
+      final shared = NetCache(
+        shared: true,
+        store: MemoryStore(maxBytes: 64 << 20),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(shared.close);
+      final sharedProxy = await NetCacheProxy.start(cache: shared);
+      addTearDown(sharedProxy.close);
+      Uri play() => sharedProxy.urlFor(origin.base.resolve('/movie.mp4'));
+      final before = play();
+      await shared.clearAuthorized();
+      expect(play(), before);
+      expect((await fetch(before)).$1.statusCode, 200);
+
+      await shared.clear();
+
+      expect((await fetch(before)).$1.statusCode, 403);
+      final after = play();
+      expect(after.pathSegments.first, isNot(before.pathSegments.first));
+      expect((await fetch(after)).$1.statusCode, 200);
+    });
+
+    test('the URLs of a playlist for another host: both are refused, '
+        'since the token changed; with the new token, the one made without '
+        'the headers works, and the one made with them stays '
+        'refused', () async {
       final other = Origin(host: 'localhost');
       await other.start();
       addTearDown(other.close);
@@ -916,11 +990,22 @@ void main() {
 
       await cache.clearAuthorized();
 
-      final (response, segment) = await fetch(plain);
+      expect((await fetch(plain)).$1.statusCode, 403);
+      expect((await fetch(withHeaders)).$1.statusCode, 403);
+      expect(other.requests, isEmpty);
+      // The same URLs with the current token, as a player that has it
+      // could make them.
+      Uri withToken(Uri url, NetCacheProxy of) => url.replace(
+        pathSegments: [
+          of.urlFor(origin.base).pathSegments.first,
+          ...url.pathSegments.skip(1),
+        ],
+      );
+      final (response, segment) = await fetch(withToken(plain, proxy));
       expect(response.statusCode, 200);
       expect(utf8.decode(segment), 'b');
       expect(other.requests.single.headers.value('authorization'), isNull);
-      expect((await fetch(withHeaders)).$1.statusCode, 403);
+      expect((await fetch(withToken(withHeaders, sending))).$1.statusCode, 403);
       expect(other.requests, hasLength(1));
     });
 
@@ -984,6 +1069,8 @@ void main() {
             mine.replace(query: 'unused'),
             headers: a,
           );
+          // One without headers, never requested either.
+          final plain = localProxy.urlFor(mine.replace(query: 'plain'));
           int sent(String uri) =>
               origin.requests.where((r) => '${r.uri}' == uri).length;
           expect(sent('/mine'), 1);
@@ -996,6 +1083,8 @@ void main() {
           expect((await fetch(play, range: 'bytes=0-')).$1.statusCode, 403);
           expect((await fetch(play, range: 'bytes=3-5')).$1.statusCode, 403);
           expect((await fetch(unused, method: 'HEAD')).$1.statusCode, 403);
+          // Made with the earlier token.
+          expect((await fetch(plain)).$1.statusCode, 403);
           // The next user already has URLs that work, also with the same
           // headers: they name another origin of the proxy. Their
           // answers come once the removal ended (nothing of the user who
@@ -1005,6 +1094,10 @@ void main() {
             headers: a,
           );
           expect(again.pathSegments[1], isNot(play.pathSegments[1]));
+          expect(again.pathSegments.first, isNot(play.pathSegments.first));
+          final plainAgain = localProxy.urlFor(mine.replace(query: 'plain'));
+          expect(plainAgain.pathSegments.skip(1), plain.pathSegments.skip(1));
+          expect(plainAgain.pathSegments.first, again.pathSegments.first);
           final fetchedAgain = fetch(again);
           var answered = false;
           unawaited(
@@ -1021,10 +1114,12 @@ void main() {
           expect(utf8.decode((await fetchedAgain).$2), 'of Bearer a');
           expect((await fetch(play)).$1.statusCode, 403);
           expect(utf8.decode((await fetch(again)).$2), 'of Bearer a');
+          expect(utf8.decode((await fetch(plainAgain)).$2), 'of null');
           // Nothing was sent for the refused requests (those that were
           // sent above came after them).
           expect(sent('/mine'), 1);
           expect(sent('/mine?unused'), 0);
+          expect(sent('/mine?plain'), 1);
         });
 
         test('a playlist that was requested before it, and arrives '
@@ -1059,7 +1154,99 @@ void main() {
           expect((await fetch(segment)).$1.statusCode, 403);
           expect(origin.count('/hls/next.ts'), 0);
         });
+
+        test('a playlist without headers that was requested before it, '
+            'and arrives meanwhile, makes URLs with the earlier token, '
+            'which are refused ($call)', () async {
+          final release = Completer<void>();
+          origin.routes['/open/live.m3u8'] = (request) async {
+            await release.future;
+            request.response.headers.set(
+              'content-type',
+              'application/vnd.apple.mpegurl',
+            );
+            request.response.add(utf8.encode('#EXTM3U\n#EXTINF:4,\nnext.ts\n'));
+          };
+          origin.text('/open/next.ts', 'next', contentType: 'video/mp2t');
+          final url = origin.base.resolve('/open/live.m3u8');
+          final play = localProxy.urlFor(url);
+          final playlist = fetch(play);
+          while (origin.count('/open/live.m3u8') == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+
+          final signOut = await signOutHeld(call);
+          release.complete();
+          final (response, body) = await playlist;
+          expect(response.statusCode, 200);
+          final segment = Uri.parse(utf8.decode(body).split('\n')[2]);
+          expect(segment.path, endsWith('/open/next.ts'));
+          expect(segment.pathSegments.first, play.pathSegments.first);
+          store.gate!.complete();
+          await signOut;
+
+          expect((await fetch(segment)).$1.statusCode, 403);
+          expect(origin.count('/open/next.ts'), 0);
+          // The playlist through a URL made anew gives URLs that work.
+          final (_, anew) = await fetch(localProxy.urlFor(url));
+          final next = Uri.parse(utf8.decode(anew).split('\n')[2]);
+          expect(next.pathSegments.first, isNot(play.pathSegments.first));
+          expect(utf8.decode((await fetch(next)).$2), 'next');
+        });
       }
+
+      for (final scope in CacheClearScope.values) {
+        test('a sign-out that another store of the same storage started '
+            '(${scope.name}) takes a new token in its call', () async {
+          final play = localProxy.urlFor(mine.replace(query: 'plain'));
+          expect((await fetch(play)).$1.statusCode, 200);
+          final cleared = local.updates.firstWhere(
+            (change) => change.type == CacheChangeType.cleared,
+          );
+          // The removal waits in the store: the token changed before it.
+          store.gate = Completer<void>();
+          store.elsewhere.add(scope);
+          await store.reached.future;
+          expect((await fetch(play)).$1.statusCode, 403);
+          final again = localProxy.urlFor(mine.replace(query: 'plain'));
+          expect(again.pathSegments.first, isNot(play.pathSegments.first));
+
+          store.gate!.complete();
+          await cleared;
+          expect((await fetch(play)).$1.statusCode, 403);
+          expect((await fetch(again)).$1.statusCode, 200);
+        });
+      }
+
+      test('of a shared cache: a sign-out that another store told keeps '
+          'the token, and a clear that it told takes a new one', () async {
+        final sharedStore = _GatedStore();
+        final shared = NetCache(
+          shared: true,
+          store: sharedStore,
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+        );
+        addTearDown(shared.close);
+        final sharedProxy = await NetCacheProxy.start(cache: shared);
+        addTearDown(sharedProxy.close);
+        Uri plain() => sharedProxy.urlFor(mine.replace(query: 'plain'));
+        final before = plain();
+        sharedStore.elsewhere.add(CacheClearScope.authorized);
+        // The stream delivers it in a microtask: by this timer, the cache
+        // was told (and does nothing, since it is shared).
+        await Future<void>.delayed(Duration.zero);
+        expect(plain(), before);
+        expect((await fetch(before)).$1.statusCode, 200);
+
+        final cleared = shared.updates.firstWhere(
+          (change) => change.type == CacheChangeType.cleared,
+        );
+        sharedStore.elsewhere.add(CacheClearScope.all);
+        await cleared;
+        expect((await fetch(before)).$1.statusCode, 403);
+        expect(plain().pathSegments.first, isNot(before.pathSegments.first));
+      });
     });
   });
 
@@ -1137,6 +1324,23 @@ void main() {
       expect(movie(), moved);
       final (response, _) = await fetch(moved);
       expect(response.statusCode, 200);
+    });
+
+    test('keeps the token of the last sign-out on another port', () async {
+      await cache.clearAuthorized();
+      final url = movie();
+      final previous = proxy.port;
+      await proxy.debugStopListening();
+      final blocker = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        previous,
+      );
+      addTearDown(blocker.close);
+      await proxy.ensureRunning();
+      expect(proxy.port, isNot(previous));
+      final moved = url.replace(port: proxy.port);
+      expect(movie(), moved);
+      expect((await fetch(moved)).$1.statusCode, 200);
     });
   });
 }
@@ -1232,6 +1436,12 @@ final class _GatedStore extends CacheStore {
   /// Completed when a listing or a clear waits for [gate].
   final reached = Completer<void>();
 
+  /// The sign-outs and clears of another store of the same storage.
+  final elsewhere = StreamController<CacheClearScope>.broadcast();
+
+  @override
+  Stream<CacheClearScope> get clearedElsewhere => elsewhere.stream;
+
   Future<void> _held() async {
     final gate = this.gate;
     if (gate == null || gate.isCompleted) return;
@@ -1294,5 +1504,8 @@ final class _GatedStore extends CacheStore {
   Future<void> flush() => inner.flush();
 
   @override
-  Future<void> close() => inner.close();
+  Future<void> close() async {
+    await elsewhere.close();
+    await inner.close();
+  }
 }
