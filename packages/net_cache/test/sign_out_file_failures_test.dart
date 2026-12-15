@@ -373,11 +373,48 @@ void main() {
       expect(await ofA(cache), isEmpty);
     });
 
-    // Each kind alone, and all of them together.
+    // Each kind alone, the mark with each write of the index, and all of
+    // them together.
+    final indexWrites = [
+      for (final kind in signOut.kinds)
+        if (kind.where.startsWith('index')) kind,
+    ];
+    final markAndIndex = [
+      for (final kind in indexWrites)
+        ('${_nameOf(_writeMark)} and ${_nameOf(kind)}', {_writeMark, kind}),
+    ];
     final cells = <(String, Set<_Kind>)>[
       for (final kind in signOut.kinds) (_nameOf(kind), {kind}),
+      ...markAndIndex,
       ('every file operation', signOut.kinds.toSet()),
     ];
+
+    // The mark could not be written, and then the removal could not be
+    // written to the index: clearAuthorized tells it once (the mark's
+    // failure), not once more for the index, whose failure leaves nothing
+    // that the mark would not have removed again. A clear whose new index
+    // cannot be written could not empty the store: it throws, and tells
+    // that as well (as every clear that fails does).
+    for (final (name, kinds) in markAndIndex) {
+      for (final first in [true, false]) {
+        final how = first ? 'fail once' : 'fail each time';
+        final told = signOut.name == 'clear' ? 'twice' : 'once';
+        test('${signOut.name}, when $name $how: onError is told $told that '
+            'the sign-out is not complete', () async {
+          failing = kinds;
+          once = first;
+          final threw = await signOut.run(cache);
+          failing = {};
+          final incomplete = errors.where(
+            (error) =>
+                error is NetCacheStoreException &&
+                error.incompleteClear != null,
+          );
+          expect(threw, signOut.name == 'clear');
+          expect(incomplete, hasLength(signOut.name == 'clear' ? 2 : 1));
+        });
+      }
+    }
 
     for (final (name, kinds) in cells) {
       for (final first in [true, false]) {
