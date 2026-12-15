@@ -44,7 +44,11 @@ void main() {
   var markRefused = false;
   var copies = 0;
 
-  NetCache open(Directory directory, {bool wrapped = false}) {
+  NetCache open(
+    Directory directory, {
+    bool wrapped = false,
+    bool passesClearsDone = false,
+  }) {
     var breaks = true;
     final disk = DiskStore(
       directory,
@@ -54,7 +58,9 @@ void main() {
       onError: (error, _) => errors.add(error),
     );
     final cache = NetCache(
-      store: wrapped ? _Wrapping(disk) : disk,
+      store: wrapped
+          ? _Wrapping(disk, passesClearsDone: passesClearsDone)
+          : disk,
       memoryMaxBytes: 0,
       retry: RetryOptions.none,
       resume: const ResumeOptions(minBytes: 1),
@@ -427,9 +433,28 @@ void main() {
     expect(response.body, 'B' * _length);
   });
 
-  test('behind a store of your own that passes beforeClear on, the mark '
-      'stays until the next start, which removes that scope again and '
-      'deletes it', () async {
+  test('behind a store of your own that passes beforeClear and clearsDone '
+      'on, the mark goes once the removal is written', () async {
+    await cache.close();
+    final wrapping = open(directory, wrapped: true, passesClearsDone: true);
+    await wrapping.clearAuthorized();
+    expect(errors, isEmpty);
+    expect(mark().existsSync(), isFalse);
+    await wrapping.get(_stored.first, headers: {'authorization': _b});
+    await wrapping.close();
+    final next = open(directory);
+    final response = await next.get(
+      _stored.first,
+      headers: {'authorization': _b},
+      policy: CachePolicy.cacheOnly,
+    );
+    expect(response.statusCode, 200);
+    expect(response.body, 'B' * _length);
+  });
+
+  test('behind a store of your own that passes beforeClear on and not '
+      'clearsDone, the mark stays until the next start, which removes that '
+      'scope again and deletes it', () async {
     await cache.close();
     final wrapping = open(directory, wrapped: true);
     await wrapping.clearAuthorized();
@@ -464,11 +489,18 @@ void main() {
 }
 
 /// A store of your own that passes everything on to a [DiskStore],
-/// [beforeClear] included.
+/// [beforeClear] included, and [clearsDone] when [passesClearsDone] is
+/// set.
 final class _Wrapping extends CacheStore {
-  _Wrapping(this.inner);
+  _Wrapping(this.inner, {required this.passesClearsDone});
 
   final DiskStore inner;
+  final bool passesClearsDone;
+
+  @override
+  Future<void> clearsDone() async {
+    if (passesClearsDone) await inner.clearsDone();
+  }
 
   @override
   int get maxBytes => inner.maxBytes;

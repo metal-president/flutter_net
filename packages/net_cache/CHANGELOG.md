@@ -107,6 +107,13 @@
   to pass it on (see "A sign-out while the store works in memory" in the
   README). A store written with `implements CacheStore` (instead of
   `extends`, as the class asks) has to add it.
+- `CacheStore.clearsDone`, which the cache calls once the removals of
+  its `clearAuthorized` and `clear` calls are written and none of them
+  left anything: a `DiskStore` deletes its file `pending-clear` then. It
+  does nothing by default. A store of your own that wraps another store
+  has to pass it on, as it does `beforeClear`: else that file stays until
+  the next start, which removes that scope again. A store written with
+  `implements CacheStore` has to add it.
 - `NetCacheStoreException.incompleteClear` (and the constructor of the
   same name): set on the error of a `clearAuthorized` or a `clear` that
   could not remove everything it removes.

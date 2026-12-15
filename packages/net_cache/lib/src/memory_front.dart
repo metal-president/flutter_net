@@ -209,6 +209,9 @@ final class MemoryFrontStore extends CacheStore {
   Future<void> beforeClear(CacheClearScope scope) => inner.beforeClear(scope);
 
   @override
+  Future<void> clearsDone() => inner.clearsDone();
+
+  @override
   bool get keepsEvictionOrder => inner.keepsEvictionOrder;
 
   @override

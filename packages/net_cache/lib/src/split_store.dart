@@ -270,6 +270,9 @@ final class SplitStore extends CacheStore {
   Future<void> beforeClear(CacheClearScope scope) => main.beforeClear(scope);
 
   @override
+  Future<void> clearsDone() => main.clearsDone();
+
+  @override
   bool get keepsEvictionOrder => main.keepsEvictionOrder;
 
   /// Merges the candidates of the memory part and of [main].

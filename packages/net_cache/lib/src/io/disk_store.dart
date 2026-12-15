@@ -12,7 +12,6 @@ import 'package:meta/meta.dart';
 import '../byte_range.dart';
 import '../cache_entry.dart';
 import '../cache_info.dart';
-import '../clear_marks.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
@@ -101,7 +100,7 @@ const _maxReadChunk = 1024 * 1024;
 /// With a [cipher], the store encrypts the bodies, the response headers
 /// and the records of its index, and names its files with an HMAC of their
 /// ids (see [StoreCipher]).
-final class DiskStore extends CacheStore implements ClearMarks {
+final class DiskStore extends CacheStore {
   /// Creates a store in [directory], which is created if needed and should be
   /// used by nothing else.
   ///
@@ -3638,10 +3637,10 @@ final class DiskStore extends CacheStore implements ClearMarks {
   /// `pending-clear` there, with [scope] (or the wider scope that the file
   /// holds already), and syncs it: the mark of a removal that is not
   /// written yet. It deletes the file once the cache tells it that its
-  /// removals ended and left nothing (at the end of the sign-out or
-  /// clear, at a flush that the app calls, or when the cache closes), the
-  /// index is written and synced, and no file of a partial body waits to
-  /// be deleted again. A store that opens
+  /// removals ended and left nothing ([clearsDone]: at the end of the
+  /// sign-out or clear, at a flush that the app calls, or when the cache
+  /// closes), the index is written and synced, and no file of a partial
+  /// body waits to be deleted again. A store that opens
   /// and finds the file (an earlier run ended before) removes the entries
   /// and the partial bodies of its scope again, before anything reads the
   /// store, and writes that removal to its index, as a sign-out does (a
@@ -3763,8 +3762,11 @@ final class DiskStore extends CacheStore implements ClearMarks {
         _markMayGo = false;
       });
 
-  /// Not part of the API (see `ClearMarks`): the removals of the cache
-  /// that this store marked have ended, and the cache had them written.
+  /// Lets the file `pending-clear` that [beforeClear] wrote go, once what it
+  /// marks is written: the index written and synced, and no file of a
+  /// partial body left to delete. Behind a store that wraps this one and
+  /// does not pass this call on, the file stays until the next start, which
+  /// removes that scope again.
   @override
   Future<void> clearsDone() async {
     if (_closed || _marked == null) return;

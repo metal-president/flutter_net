@@ -1242,13 +1242,14 @@ sign-out did not reach what earlier runs stored, and to call
 All of this goes through `CacheStore.beforeClear`, which the cache calls
 on its store. A store of your own that wraps a `DiskStore` or an
 `IndexedDbStore` has to pass that call on: one written for an earlier
-version does not, and then neither deletes nor tells anything. Behind
-such a store, a `DiskStore` keeps the file `pending-clear` of a removal
-(see [Signing out](#signing-out)) until its next start, which removes
-that scope again: what was stored after the sign-out in that scope is
-downloaded again. With
-such a store, treat `isDiskAvailable()` that is false after a sign-out
-as a sign-out that did not reach what earlier runs stored, as above.
+version does not, and then neither deletes nor tells anything. With such
+a store, treat `isDiskAvailable()` that is false after a sign-out as a
+sign-out that did not reach what earlier runs stored, as above. It has
+to pass `CacheStore.clearsDone` on as well, which the cache calls once
+its removals are written: without it, a `DiskStore` keeps the file
+`pending-clear` of a removal (see [Signing out](#signing-out)) until its
+next start, which removes that scope again, and what was stored after
+the sign-out in that scope is downloaded again.
 
 ### Encryption
 

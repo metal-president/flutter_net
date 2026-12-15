@@ -1,12 +1,12 @@
-// When the cache tells a store that marks its removals on its storage
-// (a DiskStore) that they ended: once no clearAuthorized or clear runs,
-// none left anything, and the last clear worked.
+// When the cache tells its store that its removals ended
+// (CacheStore.clearsDone, which lets a DiskStore delete its mark of them):
+// once no clearAuthorized or clear runs, none left anything, and the last
+// clear worked.
 import 'dart:async';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:net_cache/net_cache.dart';
-import 'package:net_cache/src/clear_marks.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -108,6 +108,49 @@ void main() {
     expect(store.events[store.events.length - 2], 'clearsDone');
   });
 
+  for (final (name, memoryMaxBytes, authorized) in [
+    ('the memory layer', 1 << 20, AuthorizedStorage.store),
+    (
+      'the memory layer that keeps authorized responses',
+      1 << 20,
+      AuthorizedStorage.memoryOnly,
+    ),
+    (
+      'the part that keeps authorized responses',
+      0,
+      AuthorizedStorage.memoryOnly,
+    ),
+  ]) {
+    test('behind $name, a sign-out tells the store', () async {
+      final behind = _Marking();
+      final layered = NetCache(
+        store: behind,
+        memoryMaxBytes: memoryMaxBytes,
+        storeAuthorizedResponses: authorized,
+        retry: RetryOptions.none,
+        logLevel: LogLevel.none,
+        onError: (_, _) {},
+        client: MockClient(
+          (request) async => http.Response(
+            'body',
+            200,
+            headers: {'cache-control': 'max-age=600'},
+            request: request,
+          ),
+        ),
+      );
+      addTearDown(layered.close);
+      await layered.clearAuthorized();
+      await layered.clear();
+      expect(behind.events, [
+        'beforeClear authorized',
+        'clearsDone',
+        'beforeClear all',
+        'clearsDone',
+      ]);
+    });
+  }
+
   test(
     'a close after a sign-out that left a response does not tell it',
     () async {
@@ -120,7 +163,7 @@ void main() {
 }
 
 /// A store in memory that records the marks the cache asks of it.
-final class _Marking extends CacheStore implements ClearMarks {
+final class _Marking extends CacheStore {
   final _inner = MemoryStore(maxBytes: 1 << 24);
 
   /// `beforeClear <scope>`, `clearsDone` and `close`, in order.

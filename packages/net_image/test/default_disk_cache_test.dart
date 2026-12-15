@@ -76,6 +76,47 @@ void main() {
     expect(await nextRunFinds(), 0);
   });
 
+  test('NetImage.clearAuthorized and NetImage.clearAll leave no mark of '
+      'their removal in the directory once it is written', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await earlierRun();
+    final mark = File('${directory()}${Platform.pathSeparator}pending-clear');
+    expect(await NetImage.clearAuthorized(), 1);
+    expect(mark.existsSync(), isFalse);
+    await NetImage.clearAll();
+    expect(mark.existsSync(), isFalse);
+    await NetImageGlobals.reset();
+    expect(mark.existsSync(), isFalse);
+  });
+
+  test('what is stored after a sign-out and a clear through the default '
+      'disk store is still there at the next start', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await earlierRun();
+    final cache = NetCache(
+      store: createDiskStore(
+        maxBytes: 1 << 20,
+        memoryBytes: 1 << 20,
+        onError: (_, _, {required usingMemory}) {},
+      ),
+      logLevel: LogLevel.none,
+      client: MockClient(
+        (request) async => http.Response(
+          'of ${request.headers['authorization']}',
+          200,
+          headers: {'cache-control': 'max-age=600'},
+        ),
+      ),
+    );
+    addTearDown(cache.close);
+    expect(await cache.clearAuthorized(), 1);
+    await cache.get(url, headers: {'authorization': 'Bearer B'});
+    await cache.clear();
+    await cache.get(url, headers: {'authorization': 'Bearer B'});
+    await cache.close();
+    expect(await nextRunFinds(), 1);
+  });
+
   test('with the binding, a directory that the platform does not give '
       'tells no sign-out as not done', () async {
     TestWidgetsFlutterBinding.ensureInitialized();

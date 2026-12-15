@@ -150,6 +150,21 @@ abstract class CacheStore {
   /// Does nothing by default.
   Future<void> beforeClear(CacheClearScope scope) async {}
 
+  /// Called by the cache once the removals that it began with
+  /// [beforeClear] have ended, the cache had the store write them
+  /// ([flush]), and the cache keeps nothing that it could not remove: at
+  /// the end of `NetCache.clearAuthorized` and `NetCache.clear` (unless
+  /// another one is running), and of `NetCache.flush` and `NetCache.close`.
+  /// It can come when nothing was removed too.
+  ///
+  /// For a store that marks a removal on its storage, so that the next
+  /// start does it again when the app ends before the removal is written
+  /// (see `DiskStore`): the store lets the mark go once what it marks is
+  /// written. A store that wraps another one passes the call on.
+  ///
+  /// Does nothing by default.
+  Future<void> clearsDone() async {}
+
   /// The bytes that the stored bodies take: the sum of their sizes, or
   /// more for a store that keeps them encoded (such as `DiskStore` with a
   /// cipher). Compared with [maxBytes].

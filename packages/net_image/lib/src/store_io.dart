@@ -203,11 +203,15 @@ final class _LazyDiskStore extends CacheStore {
       try {
         await store.beforeClear(CacheClearScope.all);
       } on Object catch (error, stack) {
-        // The store could not open its directory either, and works in
+        // When the store could not open its directory either, it works in
         // memory: it deletes that at the next sign-out or clear, or when
-        // it closes, by itself. Nothing of the disk is read meanwhile.
-        swept = false;
-        if (_telling == 0) _onError(error, stack, usingMemory: true);
+        // it closes, by itself. Nothing of the disk is read meanwhile. A
+        // store that uses its directory (it could not mark the removal,
+        // or delete a file of a partial body there) is emptied all the
+        // same.
+        final usingMemory = store.isUsingMemoryFallback;
+        swept = !usingMemory;
+        if (_telling == 0) _onError(error, stack, usingMemory: usingMemory);
       }
       if (swept) {
         try {
@@ -236,6 +240,9 @@ final class _LazyDiskStore extends CacheStore {
         }
       }
       _clearOwed = false;
+      // That removal is written: the mark of it goes (see
+      // DiskStore.beforeClear).
+      await store.clearsDone();
     }
     _switchFailure = null;
     _disk = Future.value(store);
@@ -298,6 +305,14 @@ final class _LazyDiskStore extends CacheStore {
     // What a body that was being written at the switch left there.
     if (!_closed) await _memory?.clear();
     await store.beforeClear(scope);
+  }
+
+  /// Passes the call on to the disk store, once it is used: it deletes its
+  /// mark of the removals then. The memory store keeps no mark.
+  @override
+  Future<void> clearsDone() async {
+    final disk = _disk;
+    if (disk != null) await (await disk).clearsDone();
   }
 
   @override

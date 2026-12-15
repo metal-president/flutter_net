@@ -15,7 +15,6 @@ import 'cache_entry.dart';
 import 'cache_info.dart';
 import 'cache_post.dart';
 import 'caching_client.dart';
-import 'clear_marks.dart';
 import 'errors.dart';
 import 'freshness.dart';
 import 'http_date.dart';
@@ -387,19 +386,18 @@ class NetCache {
   /// [_clearsMayBeDone]).
   int _clearsRunning = 0;
 
-  /// Tells [store], when it marks the removals of the cache on its storage
-  /// (see [ClearMarks]: a `DiskStore`), that they ended and that the cache
-  /// keeps nothing that it could not remove, so that the mark goes once
-  /// the store wrote them: unless a [clearAuthorized] or [clear] is
-  /// running ([closing] counts none: close waited for their removals), or
-  /// a sign-out left something (see [_leftovers]). (A `DiskStore` keeps
-  /// the mark of a [clear] that failed until it emptied its entries.)
+  /// Tells [store] ([CacheStore.clearsDone]) that the removals of the
+  /// cache ended and that the cache keeps nothing that it could not
+  /// remove, so that a store that marks them on its storage (a
+  /// `DiskStore`) lets the mark go once it wrote them: unless a
+  /// [clearAuthorized] or [clear] is running ([closing] counts none: close
+  /// waited for their removals), or a sign-out left something (see
+  /// [_leftovers]). (A `DiskStore` keeps the mark of a [clear] that failed
+  /// until it emptied its entries.)
   Future<void> _clearsMayBeDone({bool closing = false}) async {
-    if (store case final ClearMarks marks) {
-      if (!closing && _clearsRunning > 0) return;
-      if (_hasLeftovers) return;
-      await _guardStore(marks.clearsDone, null, 'write the cache');
-    }
+    if (!closing && _clearsRunning > 0) return;
+    if (_hasLeftovers) return;
+    await _guardStore(_store.clearsDone, null, 'write the cache');
   }
 
   /// Whether a removal of the stored responses of authorized requests left

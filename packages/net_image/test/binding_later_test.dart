@@ -79,6 +79,9 @@ void main() {
     // Found now, and emptied before it is used.
     expect(await NetImage.isDiskAvailable(), isTrue);
     expect(await NetImage.defaultCache.count(), 0);
+    // That removal is written: its mark is gone.
+    final mark = File('${directory()}${Platform.pathSeparator}pending-clear');
+    expect(mark.existsSync(), isFalse);
     await NetImageGlobals.reset();
     expect(await nextRunFinds(), 0);
   });
