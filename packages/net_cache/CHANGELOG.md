@@ -219,6 +219,11 @@
   still held, and the new store worked in memory or threw. A later call
   now returns when the first one does, once the directory is released
   (see Behaviour changes). Since 0.1.0.
+- On platforms other than Windows, a `DiskStore.close` called while a
+  `clear` that was not waited for moved the store to memory (it could not
+  lock the directory again) could return while the store still had its
+  lock file open there, or its index file while a write to it was in
+  progress. It now returns once the store closed both. Since 0.2.0.
 
 ### New
 

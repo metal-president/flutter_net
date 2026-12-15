@@ -701,21 +701,37 @@ final class DiskStore extends CacheStore {
   /// Works in memory from now on: a store of another process took the
   /// directory, or this one cannot record that the directory is its own.
   /// A write to the index file that is in progress (it holds the index
-  /// lock) still ends, into the file that this store had open; nothing
-  /// new is written after it.
+  /// lock) writes nothing once it comes to its bytes (see [_append]), unless
+  /// it began to write them before; nothing is written after it. [close]
+  /// waits until the index file is closed and the directory released.
   Future<void> _takenByAnotherStore(Object error, StackTrace stack) async {
     _fallBackToMemory(error, stack);
-    await _journalLock.run(() async {
-      await _journal?.close();
-      _journal = null;
-    });
-    await _releaseLock();
+    // Close waits for this and is not told its failure, which goes to the
+    // caller, as before.
+    final given = Completer<void>();
+    final before = _givingUp;
+    _givingUp = before == null
+        ? given.future
+        : before.then((_) => given.future);
+    try {
+      await _journalLock.run(() async {
+        await _journal?.close();
+        _journal = null;
+      });
+      await _releaseLock();
+    } finally {
+      given.complete();
+    }
   }
+
+  /// What [_takenByAnotherStore] still does (it closes the index file and
+  /// releases the directory), which [close] waits for. Never fails.
+  Future<void>? _givingUp;
 
   /// Does what the store does when it finds that a store of another
   /// process took its directory. For tests; not from a
   /// [debugBeforeFileOperation] hook of an operation under the index lock
-  /// (as in a clear), which it would wait for.
+  /// (as in a clear), which it, and a close, would wait for.
   @visibleForTesting
   Future<void> debugTakenByAnotherStore() => _takenByAnotherStore(
     NetCacheStoreLockedException(directory.path),
@@ -1687,6 +1703,9 @@ final class DiskStore extends CacheStore {
     // longer among those that wait.
     _indexUnsynced = true;
     await debugBeforeIndexAppend?.call(journal.path);
+    // A store that gave up the directory meanwhile writes nothing there:
+    // it may be another store's now.
+    if (_fallback != null) return;
     final bytes = builder.takeBytes();
     final part = debugAppendOnly;
     if (part != null) {
@@ -4765,7 +4784,8 @@ final class DiskStore extends CacheStore {
   ///
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;
-  /// a `close` called during that returns once the lock file is closed.
+  /// a `close` called during that returns once the store closed its index
+  /// file and its lock file there.
   ///
   /// A later call returns when the first one does, once the directory is
   /// released. It waits 10 seconds at most, with a warning in the log, and
@@ -4852,6 +4872,10 @@ final class DiskStore extends CacheStore {
       await _deleting;
       await _restoring;
       await _deleteOwnFilesInUse();
+      // The store gave up the directory, and may still be closing its
+      // index file and lock file there: close returns once they are
+      // closed.
+      await _givingUp;
       await _releaseLock();
       await fallback.close();
       return;
