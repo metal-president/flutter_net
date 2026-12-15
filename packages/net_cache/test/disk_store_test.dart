@@ -4407,9 +4407,13 @@ void main() {
           'index could be written, the store flushes at once again',
           () async {
             _withoutRetries();
-            shortestRetry(const Duration(milliseconds: 100));
+            // Intervals from 200 ms up to 1.6 s: on a Windows runner, the
+            // first attempt after the write that fails at the end came
+            // 0.4 s after it, which the bound there (half the longest
+            // interval) has to allow.
+            shortestRetry(const Duration(milliseconds: 200));
             final limit = DiskStore.debugIndexRetryLimit;
-            DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 800);
+            DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 1600);
             addTearDown(() => DiskStore.debugIndexRetryLimit = limit);
             final cache = open(dir(), lazily: false);
             final store = disk;
@@ -4457,10 +4461,10 @@ void main() {
             }
 
             await changesUntil(() => attempts.length >= 4);
-            // Not at each change (every 5 ms): after 100, 200 and 400 ms.
-            expect(attempts[1] - attempts[0], greaterThanOrEqualTo(95));
-            expect(attempts[2] - attempts[1], greaterThanOrEqualTo(190));
-            expect(attempts[3] - attempts[2], greaterThanOrEqualTo(380));
+            // Not at each change (every 5 ms): after 200, 400 and 800 ms.
+            expect(attempts[1] - attempts[0], greaterThanOrEqualTo(190));
+            expect(attempts[2] - attempts[1], greaterThanOrEqualTo(380));
+            expect(attempts[3] - attempts[2], greaterThanOrEqualTo(760));
             writable = true;
             await changesUntil(() => store.debugIndexOpenForAppend);
             expect(changedDuringSuccess, isTrue);
@@ -4472,8 +4476,8 @@ void main() {
             writable = false;
             final again = Stopwatch()..start();
             await changesUntil(() => attempts.isNotEmpty);
-            // (An interval left from before would be 800 ms.)
-            expect(again.elapsedMilliseconds, lessThan(400));
+            // (An interval left from before would be 1,600 ms.)
+            expect(again.elapsedMilliseconds, lessThan(800));
           },
         );
 

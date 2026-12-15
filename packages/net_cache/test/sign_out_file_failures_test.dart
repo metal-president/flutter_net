@@ -291,10 +291,12 @@ void main() {
   }
 
   /// The files of [directory] that hold bytes of a body of the user
-  /// before.
+  /// before. Not the lock file, which holds none, and which Windows does
+  /// not let another handle read while the store holds its lock.
   List<String> holdingA(Directory directory) => [
     for (final file in filesOf(directory))
-      if (latin1.decode(bytesOf(file)).contains(_bytesOfA))
+      if (file.uri.pathSegments.last != 'lock' &&
+          latin1.decode(bytesOf(file)).contains(_bytesOfA))
         file.path.substring(directory.path.length),
   ];
 

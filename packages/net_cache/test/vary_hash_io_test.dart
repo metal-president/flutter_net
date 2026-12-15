@@ -29,6 +29,9 @@ String _bodyFor(String? credentials) =>
     50;
 final _url = Uri.parse('https://example.com/me');
 
+/// The index file, as [holding] names it.
+final _index = '${Platform.pathSeparator}index';
+
 void main() {
   late Directory root;
   late Directory directory;
@@ -117,12 +120,15 @@ void main() {
       ? directory.listSync(recursive: true).whereType<File>()
       : const [];
 
-  /// The files of [directory] that hold [text].
+  /// The files of [directory] that hold [text]. Not the lock file, which
+  /// holds none, and which Windows does not let another handle read while
+  /// the store holds its lock.
   List<String> holding(String text, [Directory? at]) {
     final dir = at ?? directory;
     return [
       for (final file in filesOf(dir))
-        if (latin1.decode(file.readAsBytesSync()).contains(text))
+        if (file.uri.pathSegments.last != 'lock' &&
+            latin1.decode(file.readAsBytesSync()).contains(text))
           file.path.substring(dir.path.length),
     ];
   }
@@ -162,7 +168,7 @@ void main() {
     // The id of the versions before: made from the value.
     expect(entry.id, entryId('$_url', {'authorization': _secretOfA}));
     expect(holding('secret-of-A'), isEmpty);
-    expect(holding(varyValueHash(_secretOfA)), ['/index']);
+    expect(holding(varyValueHash(_secretOfA)), [_index]);
     await cache.clearAuthorized();
     await cache.close();
     expect(holding('secret-of-A'), isEmpty);
@@ -232,7 +238,7 @@ void main() {
       if (absent) await put('$_url', {'authorization': null});
       await store.close();
       _toVersion8(directory);
-      if (cipher == null) expect(holding('secret-of-A'), ['/index']);
+      if (cipher == null) expect(holding('secret-of-A'), [_index]);
     }
 
     test('it is written anew with the hashes when the store opens, and a '

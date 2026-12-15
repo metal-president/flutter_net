@@ -71,9 +71,12 @@ final class _Disk extends RulesPlatform {
       : const [];
 
   @override
+  // Not the lock file, which holds no response, and which Windows does
+  // not let another handle read while the store holds its lock.
   Future<List<String>> holding(String text) async => [
     for (final file in _files())
-      if (latin1.decode(_bytesOf(file)).contains(text))
+      if (file.uri.pathSegments.last != 'lock' &&
+          latin1.decode(_bytesOf(file)).contains(text))
         file.path.substring(_directory.path.length),
   ];
 
