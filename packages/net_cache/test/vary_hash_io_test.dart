@@ -50,6 +50,7 @@ void main() {
 
   tearDown(() {
     DiskStore.debugBeforeFileOperation = null;
+    DiskStore.debugRetryOnNoPlatform = false;
     try {
       root.deleteSync(recursive: true);
     } on FileSystemException {
@@ -425,8 +426,10 @@ void main() {
     });
 
     /// Refuses to put a new index file of [directory] in place, while
-    /// [refuse] says so; counts the attempts in [renames].
+    /// [refuse] says so; counts the attempts in [renames], each made once
+    /// (on Windows too, where the store retries a refused file operation).
     void refuseRenames(bool Function() refuse, List<String> renames) {
+      DiskStore.debugRetryOnNoPlatform = true;
       DiskStore.debugBeforeFileOperation = (operation, path) async {
         if (path.startsWith('${directory.path}${Platform.pathSeparator}') &&
             operation == 'rename' &&
