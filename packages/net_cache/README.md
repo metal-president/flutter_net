@@ -158,13 +158,15 @@ What the call does:
   after it.
 - When the store cannot remove some of these responses (a store of your
   own whose `remove` throws, or an `IndexedDbStore` whose database
-  refuses), or the parts of their interrupted downloads, or cannot list
-  them, the call does not throw. Those responses are not returned, and
-  those parts are not continued, while the app runs (on the web: in this
-  tab); their removal is tried again at the next `flush`,
-  `clearAuthorized`, `clear` and `close`; and `onError` gets one
-  `NetCacheStoreException` whose `incompleteClear` is set, with their
-  number, at the call and at each `flush` at which some are still there.
+  refuses), or the parts of their interrupted downloads (also a
+  `DiskStore` that cannot delete the files of a part that the call
+  removes), or cannot list them, the call does not throw. Those
+  responses are not returned, and those parts are not continued, while
+  the app runs (on the web: in this tab); their removal is tried again
+  at the next `flush`, `clearAuthorized`, `clear` and `close`; and
+  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
+  set, with their number, at the call and at each `flush` at which some
+  are still there.
   The count that the call returns leaves them out, and so do `entries()`,
   `removeWhere` and `remove` (`count()` and `totalBytes()` do not). A
   response that the cache stores for the same request (for the next
@@ -199,10 +201,18 @@ What the call does:
     its directory, deletes there what earlier runs stored only when it
     can take the directory during the call, or when it closes: see
     [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
-  - The store does not ask the operating system to write to the device
-    at once: after a power loss, or a crash of the operating system,
-    right after the call, what the call wrote may be missing, and those
-    responses may be found again.
+  - A `DiskStore` syncs its index file to the device before the call
+    returns, so that the removal stays after a power loss or a crash of
+    the operating system right after it, with two exceptions.
+    On macOS and iOS, Dart syncs without `F_FULLFSYNC`: the device may
+    still hold the bytes in its cache, and a power loss can lose them.
+    And the directory is not synced (Dart cannot open a directory to
+    sync it): when the index file was written anew shortly before the
+    power loss (by a `clear`, a compaction, the call itself after a write
+    of the index that failed, or the store when it opened or made its
+    directory again), whether its new name stays depends on the file
+    system, and the index from before can come back, with those
+    responses.
 
 Give a `DiskStore` an `onError` of its own as well: the failure of a
 flush that the store had started by itself goes to that one, and not to
@@ -1057,6 +1067,15 @@ rules of RFC 9111 for shared caches:
 - Each index record has a length and a checksum, so a record cut off by
   a crash is dropped. The index is compacted when it has more than twice
   the records it needs plus 1,000; reads and writes continue meanwhile.
+- The index file is synced to the device (`fsync`; `FlushFileBuffers`
+  on Windows) at `flush`, at `close` and at a sign-out (see
+  [Signing out](#signing-out) for the limits), and a new index file
+  before it takes the place of the index; not at the flushes that the
+  store starts by itself after a change. Bodies and their files of
+  headers are not synced: after a power loss, an entry whose body file
+  is missing or has another length than stored, or whose file of
+  headers is missing, empty or cut off, is not returned, and the
+  response is downloaded again.
 - After a write to the index file that failed (a full disk), or when the
   file cannot be opened again to add to it, nothing is added to that
   file: the next flush writes the index anew from the entries in memory,

@@ -297,6 +297,14 @@ final class DiskStore extends CacheStore {
   static final _sweeps = <String, Completer<void>>{};
   RandomAccessFile? _journal;
   final _journalLock = _Lock();
+
+  /// Whether records were added to the index file since it was last
+  /// synced (see [_sync]), or put in place. A flush that the app calls
+  /// ([flush], which a sign-out of the cache calls) and [close] sync it
+  /// then, once they added what waits: the removals of a sign-out stay
+  /// after a power loss. The flushes that the store starts by itself do
+  /// not: a sync for each response stored would make storing slower.
+  bool _indexUnsynced = false;
   final _pendingRecords = <Uint8List>[];
   final _pendingTouches = <String, int>{};
   Timer? _flushTimer;
@@ -1033,15 +1041,21 @@ final class DiskStore extends CacheStore {
     final count = await _countLeftAfterClear(left);
     // Nothing is left.
     if (count == 0) return;
-    final error = NetCacheStoreException(
-      'After a clear, $count files of the disk cache in ${directory.path} '
-      'could not be deleted. No entry names them any more. Those that '
-      'are not parts of interrupted downloads are deleted when the store '
-      'is opened next. The store tries again to delete the parts of '
-      'interrupted downloads when the app calls flush, at a sign-out and '
-      'when it closes; while one is left, the next start of the app may '
-      'continue that download',
-    );
+    final message =
+        'After a clear, $count files of the disk cache in ${directory.path} '
+        'could not be deleted. No entry names them any more. Those that '
+        'are not parts of interrupted downloads are deleted when the store '
+        'is opened next. The store tries again to delete the parts of '
+        'interrupted downloads when the app calls flush, at a sign-out and '
+        'when it closes; while one is left, the next start of the app may '
+        'continue that download';
+    // A part that is left may be continued, for the next user too: the
+    // clear is not complete. The files that no entry names are not
+    // returned.
+    final partial = '${_path('partial')}${Platform.pathSeparator}';
+    final error = _pendingDeletes.any((path) => path.startsWith(partial))
+        ? NetCacheStoreException.incompleteClear(message, CacheClearScope.all)
+        : NetCacheStoreException(message);
     logMessage(
       enabled: logLevel,
       handler: onLog,
@@ -1369,6 +1383,7 @@ final class DiskStore extends CacheStore {
     await Directory(_path('tmp')).create(recursive: true);
     _partials.clear();
     _partialFiles.clear();
+    _partsLeft.clear();
     _partialBytes = 0;
     // Except the bodies that writers append to.
     final active = {..._partialWriters.values};
@@ -1430,23 +1445,90 @@ final class DiskStore extends CacheStore {
       await _deleteNow(tmp.path);
       rethrow;
     }
-    if (refused) await _deleteNow(tmp.path);
+    if (refused) {
+      await _deleteNow(tmp.path);
+    } else {
+      // Synced before it was put in place.
+      _indexUnsynced = false;
+    }
     return !refused;
   }
 
   /// Replaces the index file with [records], atomically, by renaming the
-  /// file that they are written to.
+  /// file that they are written to, once that file is synced (see
+  /// [_sync]).
   Future<void> _replaceIndex(List<Uint8List> records) async {
     final tmp = _newIndexFile();
     final sink = openFileSink(tmp);
-    records.forEach(sink.add);
+    var length = 0;
+    for (final record in records) {
+      sink.add(record);
+      length += record.length;
+    }
     try {
       await closeFileSink(sink);
+      final handle = await _openNewIndexAgain(tmp, length);
+      try {
+        await _sync(handle);
+      } finally {
+        await _closeQuietly(handle);
+      }
     } on Object {
       await _deleteNow(tmp.path);
       rethrow;
     }
     await _installIndex(tmp);
+  }
+
+  /// Opens [file], a new index file that a sink wrote [length] bytes to
+  /// and closed, again: to sync it, and to add to it. Throws a
+  /// [PathNotFoundException] when the file is gone: when its directory
+  /// was deleted, or deleted and made again, in between (the open then
+  /// made an empty file, which the caller deletes with the name).
+  Future<RandomAccessFile> _openNewIndexAgain(File file, int length) async {
+    final handle = await file.open(mode: FileMode.append);
+    int found;
+    try {
+      found = await handle.length();
+    } on Object {
+      await _closeQuietly(handle);
+      rethrow;
+    }
+    if (found == length) return handle;
+    await _closeQuietly(handle);
+    throw PathNotFoundException(
+      file.path,
+      const OSError('The new index file was deleted'),
+      'Cannot sync the new index file',
+    );
+  }
+
+  /// Closes [handle] of a new index file. A failure is ignored: the file
+  /// is deleted, or the failure that the caller tells came first; a
+  /// rename that follows fails on Windows when the file is still open.
+  Future<void> _closeQuietly(RandomAccessFile handle) async {
+    try {
+      await handle.close();
+    } on Object {
+      // See above.
+    }
+  }
+
+  /// Syncs the file of [handle] (the index file, or a new one) to the
+  /// disk: what was written to it is kept after a power loss. Not on
+  /// macOS and iOS, where Dart syncs with `fsync` and not `F_FULLFSYNC`:
+  /// the disk may still hold the bytes in its cache, and lose them. Nor
+  /// the name of a new index file that a rename put in place: the
+  /// directory is not synced (Dart cannot open a directory as a file),
+  /// so the index from before can come back after a power loss.
+  ///
+  /// Only where a sign-out, or the app, needs what was written to stay
+  /// (see [_indexUnsynced]): not in the flushes that the store starts by
+  /// itself after each change. Not tried again after a failure: the bytes
+  /// may then be lost although a second attempt reports none.
+  Future<void> _sync(RandomAccessFile handle) async {
+    await debugBeforeFileOperation?.call('sync', handle.path);
+    await handle.flush();
   }
 
   /// Rewrites the index with one record per entry, at once: while the
@@ -1492,6 +1574,7 @@ final class DiskStore extends CacheStore {
       throw FileSystemException('No space left on device', journal.path);
     }
     await journal.writeFrom(bytes);
+    _indexUnsynced = true;
     _recordCount += records.length;
     _compactionTail?.addAll(records);
   }
@@ -1623,7 +1706,10 @@ final class DiskStore extends CacheStore {
     }
   }();
 
-  Future<void> _flushPending() async {
+  /// Writes what waits to the index file. With [sync], syncs the file
+  /// afterwards when anything was added to it since its last sync (see
+  /// [_indexUnsynced]); a sync that fails is a failure of the write.
+  Future<void> _flushPending({bool sync = false}) async {
     // A store that could not open its directory writes nothing to it, at
     // close too: the index there may be another store's now, and what it
     // read of it before it failed may be what a sign-out removed since
@@ -1686,6 +1772,18 @@ final class DiskStore extends CacheStore {
             await _abandonIndexFile(journal);
             rethrow;
           }
+        }
+        if (sync && _indexUnsynced) {
+          try {
+            await _sync(journal);
+          } on Object {
+            // What was added may not be on the disk, and a sync of the
+            // same file that worked later would not tell whether it is:
+            // the index is written anew, as after a failed write.
+            await _abandonIndexFile(journal);
+            rethrow;
+          }
+          _indexUnsynced = false;
         }
       } finally {
         // Also when the records could not be written (a full disk): the
@@ -1865,8 +1963,14 @@ final class DiskStore extends CacheStore {
     // Closed below, or in the finally block when the compaction stops.
     // ignore: close_sinks
     IOSink? sink;
+    // The new file, open again to add what was added to the index file
+    // meanwhile, and to sync it; closed as the sink above.
+    RandomAccessFile? handle;
     try {
-      sink = openFileSink(tmp)..add(_headerRecord(cipher?.id));
+      final header = _headerRecord(cipher?.id);
+      sink = openFileSink(tmp)..add(header);
+      // What the sink got, to tell the file when it is opened again.
+      var length = header.length;
       // The records are written into chunks, so that a step allocates one
       // buffer instead of an object per entry.
       const chunkBytes = 64 * 1024;
@@ -1880,6 +1984,7 @@ final class DiskStore extends CacheStore {
         final needed = sealed?.length ?? _entries.putFrameBytes(snapshot[i]);
         if (used + needed > chunk.length) {
           if (used > 0) sink.add(Uint8List.sublistView(chunk, 0, used));
+          length += used;
           chunk = Uint8List(max(chunkBytes, needed));
           used = 0;
         }
@@ -1900,7 +2005,33 @@ final class DiskStore extends CacheStore {
         }
       }
       if (used > 0) sink.add(Uint8List.sublistView(chunk, 0, used));
+      length += used;
       endSlice(watch);
+      // The entries are written, and synced (see _sync), before the index
+      // lock is taken: the sync of a large file can take long, and the
+      // flushes wait for that lock, those of a sign-out too. What was
+      // added to the index file meanwhile is written and synced under the
+      // lock, below.
+      final written = sink;
+      sink = null;
+      try {
+        await closeFileSink(written);
+      } on Object {
+        // Not written whole (a full disk, for example): not left behind.
+        await _deleteNow(tmp.path);
+        rethrow;
+      }
+      try {
+        handle = await _openNewIndexAgain(tmp, length);
+      } on Object {
+        await _deleteNow(tmp.path);
+        rethrow;
+      }
+      // From here on, deleted in the finally block when it is not put in
+      // place.
+      if (generation != _generation) return;
+      await _sync(handle);
+      if (generation != _generation) return;
       await _journalLock.run(() async {
         if (generation != _generation) return;
         // An attempt to write a marked index anew puts no file in place
@@ -1919,15 +2050,20 @@ final class DiskStore extends CacheStore {
         // file is the stale one, which has none (and stays stale until
         // this ends: nothing else writes it meanwhile).
         if (!stale && _journal == null) return;
-        final done = sink!;
-        sink = null;
         // Nothing was appended to a stale file meanwhile.
         final added = tail ?? const <Uint8List>[];
-        added.forEach(done.add);
+        final done = handle!;
+        if (added.isNotEmpty) {
+          final builder = BytesBuilder(copy: false);
+          added.forEach(builder.add);
+          // A failure: the file is deleted in the finally block.
+          await done.writeFrom(builder.takeBytes());
+          await _sync(done);
+        }
+        handle = null;
         try {
-          await closeFileSink(done);
+          await done.close();
         } on Object {
-          // Not written whole (a full disk, for example): not left behind.
           await _deleteNow(tmp.path);
           rethrow;
         }
@@ -1970,9 +2106,15 @@ final class DiskStore extends CacheStore {
       // generation all the same.)
       if (_entries.clears == pinnedAt) _entries.pins--;
       final open = sink;
-      if (open != null) {
+      final file = handle;
+      if (open != null || file != null) {
         try {
-          await open.close();
+          await open?.close();
+        } on Object {
+          // Discarded below.
+        }
+        try {
+          await file?.close();
         } on Object {
           // Discarded below.
         }
@@ -2879,6 +3021,10 @@ final class DiskStore extends CacheStore {
         _checkDirectory();
       }
       await _retry('rename', tmp.path, () => tmp.rename(meta.path));
+      // The file of before, which could not be deleted, is replaced: the
+      // new one is not deleted in its place.
+      _pendingDeletes.remove(meta.path);
+      _partsLeft[key]?.remove(meta.path);
       if (_fallback != null) {
         _deleteOwn([target.path]);
         _checkDirectory();
@@ -2997,12 +3143,54 @@ final class DiskStore extends CacheStore {
       kept.lastModified == partial.lastModified &&
       kept.size == partial.size;
 
+  /// Removes the part of an interrupted download of [key], if any. Throws
+  /// a [NetCacheStoreException] when a file of the part cannot be
+  /// deleted: the part is not continued while the store runs, but its
+  /// files may be found when it is opened next; the next call for [key]
+  /// tries again to delete them (also after a clear that could not delete
+  /// them, and forgot the part).
   @override
   Future<void> removePartial(String key) async {
     await _ensureReady();
     if (_fallback != null) return;
+    final meta = _partialMetaFile(key).path;
+    final known = _partials.containsKey(key) || _partialFiles.containsKey(key);
+    // Those that an earlier call left, and the metadata file of a part
+    // that is no longer listed but could not be deleted (by a clear that
+    // failed, for example): a part is continued from its metadata file.
+    final earlier = {
+      ...?_partsLeft.remove(key),
+      if (!known && _pendingDeletes.contains(meta)) meta,
+    };
+    // The files of the part that the store knows of, which the line
+    // below tries to delete.
+    final paths = {...earlier, if (known) meta, ?_partialFiles[key]};
     await _dropPartial(key);
+    // Those of before are tried once more here: a moment may have kept
+    // them from being deleted. (Not those that were just tried: on
+    // Windows, each try waits for the retries of a file in use.)
+    for (final path in earlier) {
+      if (_pendingDeletes.contains(path)) await _delete(File(path));
+    }
+    final left = {...paths.where(_pendingDeletes.contains)};
+    if (left.isEmpty) return;
+    // Not continued in this run: the part is no longer in the lists of
+    // the store. Its files may be found at the next start, which would
+    // continue it: the caller (a sign-out) tells it, and asks again.
+    _partsLeft[key] = left;
+    throw NetCacheStoreException(
+      '${left.length} files of the part of an interrupted download of $key '
+      'in the disk cache in ${directory.path} could not be deleted',
+    );
   }
+
+  /// The files of parts of interrupted downloads that [removePartial]
+  /// could not delete, by key: the next [removePartial] of the key tries
+  /// them again. Emptied by a clear, which deletes every part: the
+  /// metadata file of a part that it could not delete still waits to be
+  /// deleted (see [_pendingDeletes]), and the next [removePartial] of the
+  /// key finds it there.
+  final _partsLeft = <String, Set<String>>{};
 
   /// Forgets the partial body of [key] and deletes its files (the body
   /// only without [keepBody]).
@@ -3863,10 +4051,10 @@ final class DiskStore extends CacheStore {
   /// back to memory, or a write of the index that this flush waited for
   /// failed (see [_indexStale]).
   Future<void> _flushRestoring() async {
-    await _flushPending();
+    await _flushPending(sync: true);
     if (!_directoriesGone || _fallback != null) return;
     await _ensureReady();
-    if (_fallback == null) await _flushPending();
+    if (_fallback == null) await _flushPending(sync: true);
   }
 
   /// Returns the file of the body of [entry]. Returns null when the entry
@@ -3941,7 +4129,7 @@ final class DiskStore extends CacheStore {
       // store used meanwhile, is left as it is. Whether the index is open
       // is checked under its lock (a compaction closes it for the moment
       // in which it installs its file).
-      await _flushPending();
+      await _flushPending(sync: true);
     } on Object catch (error, stack) {
       _reportFlushFailure(error, stack);
     }
@@ -3976,7 +4164,7 @@ final class DiskStore extends CacheStore {
       // - marked before; the index is written anew, and the write of what
       //   was queued meanwhile fails: twice.
       try {
-        await _flushPending();
+        await _flushPending(sync: true);
       } on Object catch (error, stack) {
         _reportFlushFailure(error, stack);
       }

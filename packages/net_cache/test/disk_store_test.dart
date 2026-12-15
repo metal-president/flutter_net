@@ -811,6 +811,26 @@ void main() {
     expect((await h.get()).cacheInfo.source, CacheSource.cache);
   });
 
+  // Not synced to the device: after a power loss, the file of headers of
+  // an entry can be empty, or end early.
+  for (final (name, keep) in [('empty', 0), ('cut off', 1)]) {
+    test('a headers file that is $name drops the entry and downloads '
+        'once', () async {
+      final h = harness(store());
+      h.respond(200, body: 'x', headers: cacheable);
+      await h.get();
+      await h.cache.flush();
+      await for (final item in headersDir().list()) {
+        if (item is! File) continue;
+        final bytes = await item.readAsBytes();
+        await item.writeAsBytes(bytes.sublist(0, keep * bytes.length ~/ 2));
+      }
+      expect((await h.get()).cacheInfo.source, CacheSource.network);
+      expect(h.requests, 2);
+      expect((await h.get()).cacheInfo.source, CacheSource.cache);
+    });
+  }
+
   test('writes during a compaction are kept', () async {
     DiskStore.compactionSlack = 0;
     addTearDown(() => DiskStore.compactionSlack = 1000);
@@ -2430,8 +2450,9 @@ void main() {
         final body = response.stream.toBytes();
         source.add(Uint8List(100000));
         final watch = Stopwatch()..start();
+        // The sink may write the chunk in parts.
         while ((files('tmp').isEmpty ||
-                files('tmp').single.lengthSync() == 0) &&
+                files('tmp').single.lengthSync() < 100000) &&
             watch.elapsed < const Duration(seconds: 5)) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
         }
@@ -3616,7 +3637,8 @@ void main() {
         await cache.getBytes(last);
         await cache.flush();
         _fileOperationHook = null;
-        expect(operations, ['append']);
+        // And syncs it: a flush that the app calls.
+        expect(operations, ['append', 'sync']);
         expect(await forB(nextStart(), [...meanwhile, last]), [200, 200, 200]);
       });
 
@@ -3986,7 +4008,8 @@ void main() {
         await cache.getBytes(since);
         await cache.flush();
         _fileOperationHook = null;
-        expect(operations, ['append']);
+        // And syncs it: a flush that the app calls.
+        expect(operations, ['append', 'sync']);
         final next = nextStart();
         expect(await forB(next), everyElement(504));
         expect(await forB(next, [since]), [200]);
@@ -4182,11 +4205,12 @@ void main() {
           expect(operations.where((o) => o == 'append'), hasLength(1));
           expect(index().readAsBytesSync(), before);
           expect(disk.debugIndexOpenForAppend, isFalse);
-          // Once it can: written anew, then added to.
+          // Once it can: written anew (synced, then put in place), then
+          // added to.
           refused = (operation, path) => false;
           operations.clear();
           await cache.flush();
-          expect(operations.first, 'rename');
+          expect(operations.take(2), ['sync', 'rename']);
           expect(disk.debugIndexOpenForAppend, isTrue);
           final next = nextStart();
           expect(await forB(next, [first, second, public]), [200, 200, 200]);
@@ -5188,8 +5212,9 @@ void main() {
           writable = true;
           operations.clear();
           await cache.flush();
-          // The new index file has it all: no record is added after it.
-          expect(operations, ['rename']);
+          // The new index file has it all (synced, then put in place): no
+          // record is added after it.
+          expect(operations, ['sync', 'rename']);
           final next = nextStart();
           expect(await forB(next, stored), everyElement(200));
           expect(await next.count(), 4 + stored.length);

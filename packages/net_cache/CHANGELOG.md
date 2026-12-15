@@ -56,6 +56,23 @@
   wrote them to its index file as they were, and they stayed there after
   the entry was removed (by `clearAuthorized` too) until the index was
   written anew; an `IndexedDbStore` kept them in its records.
+- A `DiskStore` syncs its index file to the device at `flush`, at
+  `close` and at a sign-out (`clearAuthorized` and `clear` of the
+  cache), and a new index file before it takes the place of the index,
+  so that a sign-out stays after a power loss or a crash of the
+  operating system (the README says where it may not: macOS and iOS,
+  and an index file written anew shortly before). Before, the index
+  file was never synced. The flushes that the store starts by itself
+  after a change do not sync, and bodies are not synced.
+- A sign-out with a `DiskStore` that cannot delete the files of the
+  part of an interrupted download that it removes (of an authorized
+  request) is told: `clearAuthorized` gives `onError` an
+  `incompleteClear`, and tries again at the next `flush`, sign-out and
+  `close`, as for the stores that cannot remove a response; a `clear`
+  gives the `onError` of the store an `incompleteClear`. Before,
+  `clearAuthorized` told nothing, and a `clear` gave the `onError` of
+  the store an error without `incompleteClear`; the next start of the
+  app could continue that download, for the next user too.
 
 ### New
 
@@ -71,6 +88,12 @@
 
 ### Behaviour changes
 
+- `DiskStore.removePartial` throws a `NetCacheStoreException` when a
+  file of the part cannot be deleted (see Fixes); the next call for the
+  key tries again to delete it. A call of the cache that drops a part
+  (a `remove`, or a download that replaces the part, for example) and
+  cannot delete its files then gives the `onError` of the cache that
+  error; before, the store only logged a warning.
 - `CacheEntry.varyValues` holds the hash of each value (see Fixes), as
   base64url without padding; a header that the request did not send is
   still null, and the mark of a response to a POST request is unchanged.

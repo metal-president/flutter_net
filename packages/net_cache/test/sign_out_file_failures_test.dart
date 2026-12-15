@@ -44,6 +44,8 @@ const _deleteData = (operation: 'delete', where: 'data');
 const _deleteHeaders = (operation: 'delete', where: 'headers');
 const _appendIndex = (operation: 'append', where: 'index');
 const _renameIndex = (operation: 'rename', where: 'index.tmp');
+const _syncIndex = (operation: 'sync', where: 'index');
+const _syncNewIndex = (operation: 'sync', where: 'index.tmp');
 
 /// A sign-out, and the kinds of file operation that it does with a store
 /// that holds responses of authorized requests and the part of one.
@@ -78,39 +80,33 @@ const _signOuts = [
     _deleteData,
     _deleteHeaders,
     _appendIndex,
+    _syncIndex,
   ]),
   _SignOut('clear', [
     _deleteData,
     _deleteHeaders,
     _deletePartial,
+    _syncNewIndex,
     _renameIndex,
   ]),
 ];
 
 /// Why the files that a [signOut] whose [kinds] of operation fail (once,
-/// when [first]) leaves are not told yet: a part whose files cannot be
-/// deleted, and the body files of entries that it removed (no entry
-/// names them; the next start deletes them).
+/// when [first]) leaves are not told yet: the body files of entries that
+/// it removed (no entry names them; the next start deletes them).
 String? _leftUntold(_SignOut signOut, Set<_Kind> kinds, {required bool first}) {
-  final parts = kinds.contains(_deletePartial);
   final bodies = kinds.contains(_deleteData);
   // A clear that cannot rename its index throws; a clearAuthorized tries
   // a delete that failed once again before it returns.
   final untold = signOut.name == 'clear' ? kinds.length == 1 : !first;
-  if (!untold || !(parts || bodies)) return null;
-  return pending(
-    [
-      if (parts) 'a part that cannot be deleted is told',
-      if (bodies) 'the body files that removed entries leave are told',
-    ].join(' and '),
-  );
+  if (!untold || !bodies) return null;
+  return pending('the body files that removed entries leave are told');
 }
 
 /// Why an app that is killed right after a [signOut] whose [kinds] of
 /// operation fail (once, when [first]) finds something of the user
 /// before, untold, at its next start: a removal that is not in the index
-/// file (a clearAuthorized, whose index write failed), and a part whose
-/// files are still there (not when a clear throws, which tells it).
+/// file (a clearAuthorized, whose index write failed).
 String? _killedUntold(
   _SignOut signOut,
   Set<_Kind> kinds, {
@@ -119,23 +115,15 @@ String? _killedUntold(
   final writes = kinds.any(
     (kind) => kind == _appendIndex || kind == _renameIndex,
   );
-  final removal = writes && signOut.name == 'clearAuthorized';
-  final part =
-      kinds.contains(_deletePartial) &&
-      !first &&
-      (signOut.name != 'clear' || kinds.length == 1);
-  if (!removal && !part) return null;
-  return pending(
-    [
-      if (removal) 'a sign-out that is not done is marked',
-      if (part) 'a part that cannot be deleted is told',
-    ].join(' and '),
-  );
+  if (!writes || signOut.name != 'clearAuthorized') return null;
+  return pending('a sign-out that is not done is marked');
 }
 
 String _nameOf(_Kind kind) => switch (kind) {
   _appendIndex => 'the write to the index file',
   _renameIndex => 'the rename of the new index file',
+  _syncIndex => 'the sync of the index file',
+  _syncNewIndex => 'the sync of the new index file',
   _ => 'the delete in ${kind.where}',
 };
 
