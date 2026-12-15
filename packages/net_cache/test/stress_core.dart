@@ -1,6 +1,14 @@
 // The randomized concurrency test of the cache, for test/stress_test.dart
 // (disk and memory stores) and test/stress_web_test.dart (IndexedDB and
 // memory stores in a browser).
+//
+// The users of a run sign out, one after the other, in the middle of the
+// other operations: each `clearAuthorized` and each `clear` is the
+// sign-out of the user of that moment, and the authorized requests that
+// start afterwards are those of the next user. The body of a response to
+// an authorized request tells its user, and no request that starts once
+// a sign-out has returned may get a response, or a part of a body, of a
+// user who had signed out by then.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -47,6 +55,13 @@ final class _Server extends http.BaseClient {
   final cacheControls = List.filled(_urlCount, 'max-age=1');
   int requests = 0;
 
+  /// The requests that came while [recording].
+  final recorded = <http.BaseRequest>[];
+  bool recording = false;
+
+  /// Where the body of the next response breaks off, if set.
+  int? breakNextAt;
+
   static const _cacheControls = [
     'max-age=0',
     'max-age=1',
@@ -75,10 +90,16 @@ final class _Server extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     requests++;
+    if (recording) recorded.add(request);
     final i = int.parse(request.url.path.substring(2));
     final random = Random(_mix([seed, i, versions[i], ++_asked[i]]));
     final version = '${_urlOf(i)}#${versions[i]}';
-    final etag = '"${versions[i]}-$i"';
+    final user = _userOf(request.headers);
+    // The same for every user, as a version number is: the cache cannot
+    // tell the users apart by it. Where the body differs by user, it
+    // tells a response to an authorized request from one to a request
+    // without credentials, whose bodies never go together.
+    final etag = _etagOf(i, versions[i], authorized: user != null);
     final length = lengths[i];
     await _pause(random);
     if (random.nextInt(40) == 0) {
@@ -99,7 +120,10 @@ final class _Server extends http.BaseClient {
         request: request,
       );
     }
-    final body = _bodyOf(version, length);
+    // The user of an authorized request, told by the response (not by a
+    // 304: the stored response keeps the user that it was stored for).
+    if (user != null) headers[_userHeader] = user;
+    final body = _bodyOf(_bodyNameOf(i, version, user), length);
     var start = 0;
     var status = 200;
     final range = request.headers['range'];
@@ -148,16 +172,22 @@ final class _Server extends http.BaseClient {
     int end,
     Random random,
   ) async* {
-    final cutAt = random.nextInt(30) == 0
+    final randomCut = random.nextInt(30) == 0
         ? start + random.nextInt(max(1, end - start))
         : null;
+    final forced = breakNextAt;
+    final cutAt = forced ?? randomCut;
+    breakNextAt = null;
     var at = start;
     while (at < end) {
       if (cutAt != null && at >= cutAt) {
         throw http.ClientException('Connection reset');
       }
       final size = 1 + random.nextInt(32 * 1024);
-      final next = min(end, at + size);
+      var next = min(end, at + size);
+      // A break that is asked for comes where it is asked for, and not
+      // after the piece in which it falls.
+      if (forced != null && at < forced && next > forced) next = forced;
       yield Uint8List.sublistView(body, at, next);
       at = next;
       await _pause(random);
@@ -165,8 +195,33 @@ final class _Server extends http.BaseClient {
   }
 }
 
-/// The body of [version] (a URL and a number, or a stored response's
-/// name): starts with the version, and then bytes that depend on it.
+/// The header by which a response tells the user of its request.
+const _userHeader = 'x-user';
+
+/// The user of a request with [headers] (`u3` for the fourth user of a
+/// run), or null without credentials.
+String? _userOf(Map<String, String> headers) =>
+    headers['authorization']?.substring('Bearer '.length);
+
+/// The number of [user].
+int _numberOf(String user) => int.parse(user.substring(1));
+
+/// Whether the body of URL [i] differs by user. Where it does not, an
+/// authorized request and one without credentials revalidate and continue
+/// the responses of each other.
+bool _differsByUser(int i) => i.isOdd;
+
+String _etagOf(int i, int version, {required bool authorized}) =>
+    '"$version-$i${authorized && _differsByUser(i) ? 'a' : ''}"';
+
+/// What the body of [version] of URL [i] for [user] is made from (see
+/// [_bodyOf]).
+String _bodyNameOf(int i, String version, String? user) =>
+    user != null && _differsByUser(i) ? '$version$user' : version;
+
+/// The body of [version] (a URL and a number, then the user of an
+/// authorized request; or a stored response's name): starts with the
+/// version, and then bytes that depend on it.
 Uint8List _bodyOf(String version, int length) {
   final out = Uint8List(length);
   final head = utf8.encode('$version|');
@@ -241,6 +296,7 @@ void defineStressTests(
   required int operations,
   required String Function(int seed, String variant) replay,
   bool verbose = false,
+  bool strictSignOut = false,
 }) {
   for (final variant in variants) {
     for (final seed in seeds) {
@@ -253,12 +309,17 @@ void defineStressTests(
           operations,
           replay: replay,
           verbose: verbose,
+          strictSignOut: strictSignOut,
         ).run(),
         timeout: const Timeout(Duration(minutes: 10)),
       );
     }
   }
 }
+
+/// The users when a request started: the one whose credentials authorized
+/// requests had, and the last one whose sign-out had returned.
+typedef _Users = ({int user, int signedOut});
 
 final class _Run {
   _Run(
@@ -268,6 +329,7 @@ final class _Run {
     this.operations, {
     required this.replay,
     required this.verbose,
+    required this.strictSignOut,
   }) : random = Random(seed),
        server = _Server(seed + 1);
 
@@ -277,6 +339,13 @@ final class _Run {
   final int operations;
   final String Function(int seed, String variant) replay;
   final bool verbose;
+
+  /// Whether a response of a user who was signing out, for a request that
+  /// started during the sign-out, fails the run (`STRESS_STRICT_SIGN_OUT`
+  /// with test/stress_test.dart). Not by default before the cache keeps
+  /// such responses from a request that starts during a sign-out (item
+  /// 5): such a response is counted only.
+  final bool strictSignOut;
   final Random random;
   final _Server server;
   final log = <String>[];
@@ -284,6 +353,27 @@ final class _Run {
   late NetCache cache;
   final _inFlight = <Future<void>>{};
   int _putCount = 0;
+
+  /// The user whose credentials the authorized requests have now: the
+  /// next one from the start of each sign-out on.
+  int _user = 0;
+
+  /// The users up to this one have signed out, and their sign-out has
+  /// returned (-1: none yet).
+  int _signedOut = -1;
+
+  /// How many responses a request got from a user whose sign-out was
+  /// still running when the request started (printed with
+  /// STRESS_VERBOSE=1; see [strictSignOut]).
+  int _duringSignOut = 0;
+
+  /// How many parts of authorized downloads the store had before the
+  /// sign-outs that ran alone: what [_expectNothingOfSignedOut] checks
+  /// the removal of (printed with STRESS_VERBOSE=1).
+  int _authorizedPartsBefore = 0;
+
+  /// The users of now, for a request that starts now.
+  _Users get _now => (user: _user, signedOut: _signedOut);
 
   /// How many bodies were checked, and how many requests ended with an
   /// expected error (printed with STRESS_VERBOSE=1).
@@ -353,7 +443,10 @@ final class _Run {
       print(
         '${variant.name}, seed $seed: $_checked bodies checked, '
         '$_failedAsExpected requests failed as they may, '
-        '${server.requests} sent, ${errors.length} store errors; '
+        '${server.requests} sent, ${errors.length} store errors, '
+        '${_signedOut + 1} sign-outs, $_duringSignOut responses of a user '
+        'who was signing out, $_authorizedPartsBefore parts of authorized '
+        'downloads before a sign-out that ran alone; '
         'last operations ${log.skip(max(0, log.length - 3)).join(', ')}',
       );
     }
@@ -401,8 +494,13 @@ final class _Run {
     if (roll < 92) {
       // Alone or alongside reads and writes.
       return r.nextBool()
-          ? _barrier('clear $n', cache.clear)
-          : _concurrently('clear $n (concurrent)', cache.clear);
+          ? _barrier('clear $n', () async {
+              await _breakOffADownload(r);
+              await _countAuthorizedParts();
+              await _signOut(cache.clear);
+              await _expectNothingOfSignedOut();
+            })
+          : _concurrently('clear $n (concurrent)', () => _signOut(cache.clear));
     }
     if (roll < 96) {
       // Alone, when no authorized entry may be left, or alongside reads
@@ -410,13 +508,16 @@ final class _Run {
       if (roll < 94) {
         return _concurrently(
           'clearAuthorized $n (concurrent)',
-          cache.clearAuthorized,
+          () => _signOut(cache.clearAuthorized),
         );
       }
       return _barrier('clearAuthorized $n', () async {
-        await cache.clearAuthorized();
+        await _breakOffADownload(r);
+        await _countAuthorizedParts();
+        await _signOut(cache.clearAuthorized);
         final left = (await cache.entries()).where((e) => e.authorized);
         if (left.isNotEmpty) _fail('Authorized entries left: $left');
+        await _expectNothingOfSignedOut();
       });
     }
     return _barrier('reopen $n', () async {
@@ -425,6 +526,115 @@ final class _Run {
       await platform.checkClosed(_fail);
       cache = _openCache();
     });
+  }
+
+  /// The user of now signs out with [call] (`clearAuthorized` or `clear`):
+  /// the authorized requests that start from now on are those of the next
+  /// user, as an app replaces the credentials before the call.
+  Future<void> _signOut(Future<Object?> Function() call) async {
+    final user = _user++;
+    await call();
+    // A later sign-out that returned first removed what this user stored
+    // as well.
+    if (user > _signedOut) _signedOut = user;
+  }
+
+  /// After a sign-out that ran alone (no other operation in flight):
+  /// the next user gets nothing of a user who signed out, for any URL,
+  /// neither from the cache alone nor by a request that goes to the
+  /// network (where a stored response would be revalidated, or a part
+  /// continued). A response of such a user, or a body that goes on from
+  /// a part of one, fails the run (see [_check]).
+  Future<void> _expectNothingOfSignedOut() async {
+    // Nor in the store, unless a removal failed by an injected fault
+    // (then told to onError, and not returned).
+    if (!platform.faults) {
+      final parts = (await cache.store.partialBodies()).where(
+        (part) => part.authorized,
+      );
+      if (parts.isNotEmpty) {
+        _fail('Parts of authorized requests left: ${parts.map((p) => p.key)}');
+      }
+    }
+    server
+      ..recorded.clear()
+      ..recording = true;
+    try {
+      await _askForEachUrl();
+    } finally {
+      server.recording = false;
+    }
+    // The next user has stored nothing yet: a validator of a response to
+    // an authorized request is one of a user who signed out (where the
+    // body differs by user, its ETag tells; see _etagOf).
+    for (final request in server.recorded) {
+      for (final name in ['if-none-match', 'if-range']) {
+        final value = request.headers[name];
+        if (value != null && value.endsWith('a"')) {
+          _fail(
+            'A request of the next user with the $name of a user who '
+            'signed out: ${request.url} ${request.headers}',
+          );
+        }
+      }
+    }
+  }
+
+  /// Before a sign-out that runs alone: an authorized download of the
+  /// user of now that breaks off in its middle, so that the cache keeps
+  /// its part (the runs seldom leave one otherwise). Of a new version of a
+  /// URL whose body differs by user, which may be stored and is long
+  /// enough to be continued. (A store with a cipher keeps no parts.)
+  Future<void> _breakOffADownload(Random r) async {
+    final i = 1 + 2 * r.nextInt(_urlCount ~/ 2);
+    server
+      ..versions[i] += 1
+      ..lengths[i] = 16384 + r.nextInt(16384)
+      ..cacheControls[i] = 'max-age=60'
+      ..breakNextAt = server.lengths[i] ~/ 2;
+    try {
+      final response = await cache.send(
+        http.Request('GET', Uri.parse(_urlOf(i)))
+          ..headers['authorization'] = _credentials(),
+        policy: CachePolicy.reload,
+      );
+      await response.stream.drain<void>();
+    } on Object catch (error) {
+      if (!_expected(error)) rethrow;
+    } finally {
+      server.breakNextAt = null;
+    }
+    // The part is kept once it is written, which a flush waits for.
+    await cache.flush();
+  }
+
+  Future<void> _countAuthorizedParts() async {
+    _authorizedPartsBefore += (await cache.store.partialBodies())
+        .where((part) => part.authorized)
+        .length;
+  }
+
+  Future<void> _askForEachUrl() async {
+    for (var i = 0; i < _urlCount; i++) {
+      for (final policy in [CachePolicy.cacheOnly, CachePolicy.standard]) {
+        final request = http.Request('GET', Uri.parse(_urlOf(i)))
+          ..headers['authorization'] = _credentials();
+        final asked = _now;
+        try {
+          final response = await cache.send(request, policy: policy);
+          final bytes = await response.stream.expand((c) => c).toList();
+          _check(response, bytes, request, asked);
+        } on TestFailure {
+          rethrow;
+        } on Object catch (error) {
+          if (_expected(error) ||
+              (platform.faults && error is NetCacheStoreException)) {
+            continue;
+          }
+          rethrow;
+        }
+      }
+    }
   }
 
   /// Starts [operation], which fails the run when it takes too long.
@@ -469,9 +679,14 @@ final class _Run {
           });
 
   Map<String, String> _requestHeaders(Random r) => {
-    if (r.nextInt(5) == 0) 'authorization': 'Bearer ${r.nextInt(2)}',
+    // (The second number is taken as before the runs had users, so that
+    // a seed still gives the same operations.)
+    if (r.nextInt(5) == 0) 'authorization': _credentials(r.nextInt(2)),
     if (r.nextInt(10) == 0) 'range': _range(r),
   };
+
+  /// The credentials of the user of now.
+  String _credentials([int _ = 0]) => 'Bearer u$_user';
 
   String _range(Random r) {
     final from = r.nextInt(2000);
@@ -503,6 +718,7 @@ final class _Run {
 
   Future<void> _read(int i, Random r) async {
     final request = _request(i, r);
+    final asked = _now;
     final CachedStreamedResponse response;
     try {
       response = await cache.send(request, policy: _policy(r));
@@ -543,7 +759,7 @@ final class _Run {
       }
       rethrow;
     }
-    _check(response, bytes, request);
+    _check(response, bytes, request, asked);
   }
 
   /// A read that stops after its first bytes for up to 0.5 s, keeping its
@@ -554,6 +770,7 @@ final class _Run {
     final stall = Duration(milliseconds: 50 + r.nextInt(450));
     final readOn = r.nextBool();
     final bytes = <int>[];
+    final asked = _now;
     try {
       final response = await cache.send(request, policy: _policy(r));
       final done = Completer<void>();
@@ -591,7 +808,7 @@ final class _Run {
         subscription.resume();
         await done.future;
       }
-      _check(response, bytes, request);
+      _check(response, bytes, request, asked);
     } on Object catch (error) {
       if (_expected(error) ||
           (platform.faults && error is NetCacheStoreException)) {
@@ -619,10 +836,11 @@ final class _Run {
     );
     try {
       final request = _request(i, r);
+      final asked = _now;
       final response = await cache.send(request, abortTrigger: abort.future);
       final bytes = <int>[];
       await response.stream.forEach(bytes.addAll);
-      _check(response, bytes, request);
+      _check(response, bytes, request, asked);
     } on Object catch (error) {
       if (_expected(error)) return;
       rethrow;
@@ -641,24 +859,52 @@ final class _Run {
     );
   }
 
-  /// Checks that the body of [response] is the one of its version.
+  /// Checks that the body of [response] is the one of its version and
+  /// of its user, and that its user had not signed out when its request
+  /// started ([asked]).
   void _check(
     CachedStreamedResponse response,
     List<int> bytes,
     http.BaseRequest request,
+    _Users asked,
   ) {
     final status = response.statusCode;
     if (status == 304 || status == 416 || status == 504) return;
     final version = response.headers['x-version'];
     if (version == null) _fail('No version: ${response.headers}');
+    final user = response.headers[_userHeader];
+    if (user != null) {
+      final number = _numberOf(user);
+      if (number <= asked.signedOut) {
+        _fail(
+          'A response of $user for a request that started after the '
+          'sign-out of u${asked.signedOut} had returned (status $status, '
+          '${response.cacheInfo.source}, ${request.url}, stored at '
+          '${response.cacheInfo.storedAt})',
+        );
+      }
+      if (number < asked.user) {
+        _fromSigningOut(
+          'A response of $user, who was signing out, for a request of '
+          'u${asked.user} (status $status, '
+          '${response.cacheInfo.source}, ${request.url})',
+        );
+      }
+    }
     final etag = response.headers['etag'];
     final hash = version.lastIndexOf('#');
-    final expectedEtag = version.startsWith('put')
+    final i = version.startsWith('put')
+        ? -1
+        : int.parse(version.substring(hash - 1, hash));
+    final expectedEtag = i < 0
         ? '"$version"'
-        : '"${version.substring(hash + 1)}-'
-              '${version.substring(hash - 1, hash)}"';
+        : _etagOf(
+            i,
+            int.parse(version.substring(hash + 1)),
+            authorized: user != null,
+          );
     if (etag != expectedEtag) {
-      _fail('ETag $etag for version $version (${request.url})');
+      _fail('ETag $etag for version $version of $user (${request.url})');
     }
     var start = 0;
     var total = bytes.length;
@@ -680,16 +926,35 @@ final class _Run {
       _fail('Content-Length $length with ${bytes.length} bytes');
     }
     _checked++;
-    final expected = _bodyOf(version, total);
+    final expected = _bodyOf(
+      i < 0 ? version : _bodyNameOf(i, version, user),
+      total,
+    );
     for (var k = 0; k < bytes.length; k++) {
       if (bytes[k] != expected[start + k]) {
+        if (i >= 0 &&
+            _goesOnFromAPartOfSigningOut(
+              i,
+              version,
+              bytes,
+              start,
+              total,
+              asked,
+            )) {
+          _fromSigningOut(
+            'Byte ${start + k} of $version of $user is of a part of a user '
+            'who was signing out, for a request of u${asked.user} '
+            '(status $status, ${response.cacheInfo.source}, ${request.url})',
+          );
+          return;
+        }
         final head = String.fromCharCodes(
           bytes.take(40).map((b) {
             return b >= 32 && b < 127 ? b : 46;
           }),
         );
         _fail(
-          'Byte ${start + k} of $version differs '
+          'Byte ${start + k} of $version of $user differs '
           '(status $status, ${response.cacheInfo.source}, ${request.url}, '
           '${bytes.length} bytes of $total, starting "$head", '
           'stored at ${response.cacheInfo.storedAt}, '
@@ -697,6 +962,53 @@ final class _Run {
         );
       }
     }
+  }
+
+  /// A response that a request got from a user whose sign-out was still
+  /// running when the request started: counted, and a failure of the run
+  /// with [strictSignOut]. Once for each response.
+  void _fromSigningOut(String message) {
+    if (strictSignOut) _fail(message);
+    _duringSignOut++;
+  }
+
+  /// Whether [bytes], from byte [start] of a body of [total] bytes of
+  /// [version] of URL [i], are the first bytes of the body for a user who
+  /// was signing out when the request started ([asked]), then the rest of
+  /// the body for another user of that moment (the user who signed in,
+  /// or another one signing out): a part kept for the first, which the
+  /// cache continued for the second. Only for a URL whose body differs by
+  /// user.
+  bool _goesOnFromAPartOfSigningOut(
+    int i,
+    String version,
+    List<int> bytes,
+    int start,
+    int total,
+    _Users asked,
+  ) {
+    if (!_differsByUser(i)) return false;
+    final users = [for (var j = asked.signedOut + 1; j <= asked.user; j++) j];
+    Uint8List bodyFor(int user) =>
+        _bodyOf(_bodyNameOf(i, version, 'u$user'), total);
+    // Where [bytes], from [from] on, stop being those of [body].
+    int matching(Uint8List body, int from) {
+      var k = from;
+      while (k < bytes.length && bytes[k] == body[start + k]) {
+        k++;
+      }
+      return k;
+    }
+
+    for (final first in users.where((user) => user < asked.user)) {
+      final end = matching(bodyFor(first), 0);
+      if (end == bytes.length) return true;
+      for (final second in users) {
+        if (second == first) continue;
+        if (matching(bodyFor(second), end) == bytes.length) return true;
+      }
+    }
+    return false;
   }
 
   /// Checks the store when no operation runs: within its limits, and every
@@ -709,7 +1021,7 @@ final class _Run {
           .send(
             http.Request('GET', entry.url)
               ..headers.addAll({
-                if (entry.authorized) 'authorization': 'Bearer 0',
+                if (entry.authorized) 'authorization': _credentials(),
               }),
             policy: CachePolicy.cacheOnly,
           )
@@ -726,7 +1038,7 @@ final class _Run {
               onTimeout: () => _fail('The body of ${entry.url} did not end'),
             );
         if (response.statusCode == 200 && entry.size == bytes.length) {
-          _check(response, bytes, http.Request('GET', entry.url));
+          _check(response, bytes, http.Request('GET', entry.url), _now);
         }
       } on NetCacheStoreException {
         // Damaged by an injected fault.

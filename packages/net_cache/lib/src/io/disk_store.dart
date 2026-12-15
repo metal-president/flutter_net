@@ -903,6 +903,17 @@ final class DiskStore extends CacheStore {
     }
   }
 
+  /// After a fallback to memory: the file at [path] is deleted, and no
+  /// longer this store's to delete (a store that took the directory may
+  /// write one of that name), unless this store wrote it again while the
+  /// delete ran and asked for its delete again (see [_deleteOwn]).
+  void _deletedOwn(String path) {
+    if (_deleteQueue.contains(path) || _deferredDeletes.contains(path)) {
+      return;
+    }
+    _ownFiles?.remove(path);
+  }
+
   /// Whether [path] is of a file whose name another store uses as well:
   /// the metadata file of a partial body (a body file may end in `.json`
   /// too, and is this store's own).
@@ -1904,31 +1915,40 @@ final class DiskStore extends CacheStore {
   }
 
   /// Deletes body files that no entry refers to (left by a crash or by a
-  /// failed delete), in small steps.
+  /// failed delete), in small steps. Stops, with nothing told, when the
+  /// store is emptied, falls back to memory, finds its index file
+  /// unreliable or closes meanwhile (see [_orphansStopped]): a clear
+  /// empties the directories itself (and a listing in progress may find
+  /// them gone), and after a fallback the directory may be another
+  /// store's. The next start of the store deletes what is left.
   Future<void> _removeOrphans() async {
+    final generation = _generation;
     try {
       if (cipher != null) return await _removeEncryptedOrphans();
       var count = 0;
-      await for (final item in Directory(_path('data')).list()) {
-        if (_closed) return;
-        if (item is! File) continue;
-        final name = item.uri.pathSegments.last;
-        if (_isBodyFile(name) || _committing.contains(name)) continue;
-        await _delete(item);
-        if (++count % 50 == 0) await afterEventLoop();
-      }
-      await for (final item in Directory(_path('headers')).list()) {
-        if (_closed) return;
-        if (item is! File) continue;
-        final name = item.uri.pathSegments.last;
-        if (_isHeadersFile(name) || _committing.contains(name)) continue;
-        await _delete(item);
-        if (++count % 50 == 0) await afterEventLoop();
+      for (final dir in ['data', 'headers']) {
+        await for (final item in Directory(_path(dir)).list()) {
+          if (_orphansStopped(generation)) return;
+          if (item is! File) continue;
+          final name = item.uri.pathSegments.last;
+          final named = dir == 'data'
+              ? _isBodyFile(name)
+              : _isHeadersFile(name);
+          if (named || _committing.contains(name)) continue;
+          await _delete(item);
+          if (++count % 50 == 0) await afterEventLoop();
+        }
       }
     } on Object catch (error, stack) {
+      if (_orphansStopped(generation)) return;
       _report(error, stack);
     }
   }
+
+  /// Whether the deletion of the files that no entry refers to, which
+  /// began at [generation], stops (see [_removeOrphans]).
+  bool _orphansStopped(int generation) =>
+      _closed || _fallback != null || generation != _generation;
 
   /// Deletes the files that no entry refers to, for a store with a
   /// [cipher], whose file names do not tell the ids: lists the files,
@@ -1942,7 +1962,7 @@ final class DiskStore extends CacheStore {
       final candidates = <String>{};
       for (final dir in [_path('data'), _path('headers')]) {
         await for (final item in Directory(dir).list()) {
-          if (_closed) return;
+          if (_orphansStopped(generation)) return;
           if (item is File) candidates.add(item.path);
         }
       }
@@ -1979,7 +1999,7 @@ final class DiskStore extends CacheStore {
       }
       var count = 0;
       for (final path in candidates) {
-        if (_closed || generation != _generation) return;
+        if (_orphansStopped(generation)) return;
         final name = File(path).uri.pathSegments.last;
         if (written.contains(name) || _committing.contains(name)) continue;
         await _delete(File(path));
@@ -2037,10 +2057,10 @@ final class DiskStore extends CacheStore {
     try {
       await _retry('delete', file.path, file.delete);
       _pendingDeletes.remove(file.path);
-      _ownFiles?.remove(file.path);
+      _deletedOwn(file.path);
     } on PathNotFoundException catch (error, stack) {
       _pendingDeletes.remove(file.path);
-      _ownFiles?.remove(file.path);
+      _deletedOwn(file.path);
       _logDelete(file.path, error, stack);
     } on FileSystemException catch (error, stack) {
       // After a fallback to memory it is not tried again (the store no

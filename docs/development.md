@@ -74,7 +74,12 @@ that fail or wait. It checks every body against its version (its ETag and
 a header name the version, and the body is made from it), that no
 operation hangs, that the store stays within its limits, and, after the
 store closes, one body and one headers file per entry and no temporary
-file. Each run follows a seed: the operations and the server's answers
+file. The users of a run sign out one after the other: each
+`clearAuthorized` and each `clear` is the sign-out of the user of that
+moment, a response to an authorized request names its user, and no
+request that starts once a sign-out has returned may get a response, or
+the part of a body, of a user who had signed out by then. Each run
+follows a seed: the operations and the server's answers
 of a seed are the same at every run, while the timing of files and timers
 varies, so a failure may need a few runs of its seed to show again.
 `dart test` runs a few seeds; for more, or to run again the seed and the
@@ -87,9 +92,19 @@ STRESS_SEED=1234 STRESS_OPS=600 dart test -t stress   # one seed
 STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 dart test -t stress
 ```
 
-The browser test (`test/stress_web_test.dart`) runs fixed seeds.
+The browser test (`test/stress_web_test.dart`) runs fixed seeds. The
+weekly workflow runs many seeds on Linux, macOS and Windows.
 
-The weekly workflow runs many seeds on Linux, macOS and Windows.
+### Sign-out rules
+
+What a sign-out promises is written as tables of tests:
+`packages/net_cache/test/sign_out_rules.dart` (each way in which the cache
+would use a response of the user before, with each store),
+`sign_out_file_failures_test.dart` (each kind of file operation of a
+`DiskStore` that its hooks for tests report, failing or waiting) and
+`packages/net_image/test/sign_out_rules_test.dart` (the images). A row
+that does not hold yet is skipped with the work that it waits for;
+`--run-skipped` runs those too.
 <!-- /repo-specific -->
 
 <!-- shared: versions -->

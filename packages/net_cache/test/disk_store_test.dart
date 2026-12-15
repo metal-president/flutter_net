@@ -52,10 +52,12 @@ void main() {
     int maxBytes = 1 << 20,
     bool fallbackToMemory = false,
     List<Object>? errors,
+    StoreCipher? cipher,
   }) => DiskStore(
     directory ?? dir(),
     maxBytes: maxBytes,
     fallbackToMemory: fallbackToMemory,
+    cipher: cipher,
     flushDelay: Duration.zero,
     onError: errors == null ? null : (error, _) => errors.add(error),
   );
@@ -219,6 +221,64 @@ void main() {
     await s.close();
     expect(await orphan.exists(), isFalse);
   });
+
+  // The deletion in the background of the files that no entry names, and
+  // what stops it.
+  for (final (stop, encrypted, run)
+      in <(String, bool, Future<void> Function(DiskStore))>[
+        ('a clear', false, (s) => s.clear()),
+        ('a clear, with a cipher', true, (s) => s.clear()),
+      ]) {
+    test('the deletion in the background of the files that no entry names '
+        'stops at $stop, and tells nothing', () async {
+      final sep = Platform.pathSeparator;
+      StoreCipher? cipher() => encrypted ? InsecureTestCipher() : null;
+      // Files of an earlier run that its index does not have (without an
+      // index, opening empties the directories).
+      final first = store(cipher: cipher());
+      await _storeTestEntry(first, 'body', DateTime.utc(2026));
+      await first.close();
+      for (var i = 0; i < 3; i++) {
+        File('${data().path}${sep}orphan$i-1').writeAsBytesSync([i]);
+      }
+      // Held at its first delete, until the clear has returned.
+      final reached = Completer<void>();
+      final held = Completer<void>();
+      // The files deleted once the clear has returned.
+      final deletedAfter = <String>[];
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation != 'delete') return;
+        if (held.isCompleted) deletedAfter.add(path);
+        if (!path.contains('orphan') || reached.isCompleted) return;
+        reached.complete();
+        await held.future;
+      };
+      final errors = <Object>[];
+      final s = store(errors: errors, cipher: cipher());
+      addTearDown(s.close);
+      // Before the close above, which would wait for the held delete,
+      // also when the test fails before it lets it go on.
+      addTearDown(() {
+        if (!held.isCompleted) held.complete();
+      });
+      await s.entries();
+      await reached.future;
+      await run(s);
+      // Named by no entry, and there once the clear has returned: the
+      // deletion, which began before the clear, does not reach it (the
+      // next start deletes it). Before, it went on into the directories
+      // that the clear had emptied, and could find one of them gone while
+      // the clear made it again (an error to onError then).
+      final late = File('${headersDir().path}${sep}late-1')
+        ..writeAsStringSync('late');
+      held.complete();
+      await s.close();
+      DiskStore.debugBeforeFileOperation = null;
+      expect(deletedAfter, isEmpty);
+      expect(late.existsSync(), isTrue);
+      expect(errors, isEmpty);
+    });
+  }
 
   group('a damaged index', () {
     Future<void> storeTwo() async {
@@ -7323,6 +7383,51 @@ void main() {
       expect(headersDir().listSync(), isEmpty);
       expect(await dataFiles(), isEmpty);
     });
+
+    test('an update whose headers file is written again while the delete '
+        'of that file returns leaves no file', () async {
+      // The delete that the fallback starts finds no file yet, and comes
+      // back once the update has written the headers file and asked for
+      // its delete again: that delete is still done.
+      final s = store();
+      addTearDown(s.close);
+      await _storeTestEntry(s, 'body', t0);
+      final entry = (await s.entries()).single;
+      final headers = '${headersDir().path}${Platform.pathSeparator}';
+      final deleted = Completer<void>();
+      final returns = Completer<void>();
+      addTearDown(() {
+        if (!returns.isCompleted) returns.complete();
+      });
+      var holding = false;
+      await IOOverrides.runZoned(
+        () async {
+          DiskStore.debugBeforeFileOperation = (operation, path) async {
+            if (operation == 'rename' && path.endsWith('.headers')) {
+              DiskStore.debugBeforeFileOperation = null;
+              holding = true;
+              await s.debugTakenByAnotherStore();
+              await deleted.future;
+            }
+          };
+          await s
+              .update(entry.copyWith(headers: {'etag': '"2"'}))
+              .catchError(
+                (Object _) {},
+                test: (e) => e is NetCacheStoreException,
+              );
+          holding = false;
+          returns.complete();
+          await s.close();
+        },
+        createFile: (path) {
+          final file = Zone.root.run(() => File(path));
+          if (!holding || !path.startsWith(headers)) return file;
+          return _DeleteReturnsLater(file, deleted, returns.future);
+        },
+      );
+      expect(headersDir().listSync(), isEmpty);
+    });
   });
 
   group('a commit prepared before the cache takes its write lock', () {
@@ -11215,3 +11320,36 @@ Future<void> _recordingTimers(
     },
   ),
 );
+
+/// A file whose first delete deletes at once, completes [deleted], and
+/// returns (or throws) only when [returns] completes. Every other use of
+/// the file is not supported.
+final class _DeleteReturnsLater implements File {
+  _DeleteReturnsLater(this._file, this.deleted, this.returns);
+
+  final File _file;
+  final Completer<void> deleted;
+  final Future<void> returns;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Uri get uri => _file.uri;
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async {
+    if (deleted.isCompleted) return _file.delete();
+    deleted.complete();
+    try {
+      await _file.delete();
+    } finally {
+      await returns;
+    }
+    return this;
+  }
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
+}

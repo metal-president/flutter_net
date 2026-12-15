@@ -38,6 +38,17 @@
   so that later removals left it there for the next page load.
 - A `NetCacheProxy.start` that fails (when it cannot listen on a port)
   leaves nothing that listens to the cache's `updates`.
+- The deletion, in the background, of the files that no entry of a
+  `DiskStore` names (left by a crash or a failed delete), which starts
+  when the store opens, stops at a `clear` of the cache or of the store.
+  Before, it went on in the directories that the clear had emptied, and
+  `onError` got a `PathNotFoundException` when it found one of them
+  gone.
+- A `DiskStore` that another store took the directory from (and that
+  falls back to memory) deletes the headers file that an update wrote
+  as it fell back, also when the delete that the fallback started for
+  that file found none and returned after the update. Before, that file
+  could be left in the directory of the other store.
 
 ### New
 
