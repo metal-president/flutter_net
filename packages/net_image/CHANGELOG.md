@@ -19,6 +19,12 @@
   `incompleteClear` when they still cannot find it; the directory is then
   emptied once it is found. Before, they removed nothing there and told
   nothing.
+- `NetImage.clearAuthorized` still counts, in what it returns, a
+  response of an authorized request that a cache could not remove
+  (`NetCache.clearAuthorized` no longer does, since `net_cache` 0.2.1).
+  When the call also removes an image that `NetImage.put` stored from
+  that cache, the flush that writes that removal gives the `onError` of
+  the cache a second `incompleteClear` for the response that is left.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
   runs stored on the disk if the directory can be used at that moment

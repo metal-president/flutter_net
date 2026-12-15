@@ -772,7 +772,13 @@ class NetImage extends StatefulWidget {
   /// Call it when the user signs out or switches accounts, once the
   /// credentials are cleared or replaced: the `ImageCache` keys do not
   /// include headers, so a decoded image of the previous user could
-  /// otherwise be shown. Returns how many stored entries were removed.
+  /// otherwise be shown. Returns how many stored entries were removed. A
+  /// response of an authorized request that a cache could not remove
+  /// counts too (`NetCache.clearAuthorized` leaves it out of its count):
+  /// the `onError` of that cache gets an `incompleteClear` for it
+  /// (`onCacheError` of [configure], for a default cache), and once more
+  /// from the flush that writes the removal of what [put] stored, when
+  /// the call removed such an image from that cache.
   ///
   /// An image counts when its request was authorized, whether its response
   /// was stored or not: by the `headers` it was given, or by those its
