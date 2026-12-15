@@ -9,7 +9,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:net_cache/io.dart';
-import 'package:net_cache/net_cache.dart';
 import 'package:net_image/net_image.dart';
 import 'package:net_image/src/global.dart';
 import 'package:net_image/src/store_io.dart';

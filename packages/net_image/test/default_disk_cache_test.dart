@@ -117,6 +117,45 @@ void main() {
     expect(await nextRunFinds(), 1);
   });
 
+  test('a sign-out whose removal cannot be written keeps its mark, and a '
+      'next start after the app was killed removes it again', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await earlierRun();
+    final told = <Object>[];
+    NetImage.configure(onCacheError: (error, _) => told.add(error));
+    DiskStore.debugBeforeFileOperation = (operation, path) async {
+      if (operation == 'sync' && path.endsWith('index')) {
+        throw FileSystemException('Refused by the test', path);
+      }
+    };
+    addTearDown(() => DiskStore.debugBeforeFileOperation = null);
+    expect(await NetImage.clearAuthorized(), 1);
+    expect(told, isNotEmpty);
+    // The app is killed now: what the directory holds, copied.
+    final killed = Directory('${root.path}${Platform.pathSeparator}killed')
+      ..createSync();
+    for (final entity in Directory(directory()).listSync(recursive: true)) {
+      final to = '${killed.path}${entity.path.substring(directory().length)}';
+      if (entity is Directory) {
+        Directory(to).createSync(recursive: true);
+      } else if (entity is File && !entity.path.endsWith('lock')) {
+        File(to).parent.createSync(recursive: true);
+        entity.copySync(to);
+      }
+    }
+    final mark = File('${killed.path}${Platform.pathSeparator}pending-clear');
+    expect(mark.existsSync(), isTrue);
+    DiskStore.debugBeforeFileOperation = null;
+    final next = DiskStore(killed, maxBytes: 1 << 20);
+    try {
+      expect(await next.entries(), isEmpty);
+      await next.flush();
+      expect(mark.existsSync(), isFalse);
+    } finally {
+      await next.close();
+    }
+  });
+
   test('with the binding, a directory that the platform does not give '
       'tells no sign-out as not done', () async {
     TestWidgetsFlutterBinding.ensureInitialized();

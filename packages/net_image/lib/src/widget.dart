@@ -372,6 +372,17 @@ class NetImage extends StatefulWidget {
   ///   `dart:developer`.
   /// - [onError]: called for every failed load, for example to send it to
   ///   an analytics service.
+  /// - [onCacheError]: called with the errors of the default caches
+  ///   ([defaultCache], [memoryCache]) that fail no load: those that their
+  ///   `NetCache` gives its `onError` (a failed write to the store, or a
+  ///   failed revalidation in the background, for example), and those that
+  ///   the store of the default disk cache gives its own (a failed write
+  ///   of its index, or the switch to memory). A [NetCacheStoreException]
+  ///   whose [NetCacheStoreException.incompleteClear] is set tells that
+  ///   [clearAuthorized] or [clearAll] could not remove everything: see
+  ///   "Signing out" in the README. These errors are logged too. Not
+  ///   called for a cache of your own (give it an `onError`), nor for a
+  ///   failed load (see [onError]). An error that it throws is logged.
   /// - [formats]: image formats shown in addition to those the platform
   ///   decodes, tried in this order, such as `svgFormat` of the `net_svg`
   ///   package. They replace the formats registered before.
@@ -384,7 +395,9 @@ class NetImage extends StatefulWidget {
   ///
   /// [client], [maxRetries], logging, [onError] and [formats] apply to the
   /// loads started after the call, also for `NetImageProvider`s used without a
-  /// `BuildContext`. [cacheDirectory], the sizes and [webPersistentCache]
+  /// `BuildContext`; [onCacheError], to the errors after the call, also of
+  /// default caches that exist already. [cacheDirectory], the sizes and
+  /// [webPersistentCache]
   /// apply only before the
   /// default cache is created (before the first image loads); later they
   /// are ignored with a warning. To change them then, assign a new cache
@@ -398,6 +411,7 @@ class NetImage extends StatefulWidget {
     LogLevel? logLevel,
     LogHandler? onLog,
     void Function(NetImageLoadException error)? onError,
+    void Function(Object error, StackTrace stackTrace)? onCacheError,
     List<NetImageFormat>? formats,
     bool? webPersistentCache,
   }) => NetImageGlobals.configure(
@@ -409,6 +423,7 @@ class NetImage extends StatefulWidget {
     logLevel: logLevel,
     onLog: onLog,
     onError: onError,
+    onCacheError: onCacheError,
     formats: formats,
     webPersistentCache: webPersistentCache,
   );

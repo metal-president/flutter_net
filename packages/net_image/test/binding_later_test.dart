@@ -71,9 +71,18 @@ void main() {
   test('a sign-out before the binding exists empties the directory once the '
       'cache finds it', () async {
     await earlierRun();
+    final told = <Object>[];
+    NetImage.configure(onCacheError: (error, _) => told.add(error));
     // No binding yet: the directory is not found.
     expect(await NetImage.clearAuthorized(), 0);
     expect(await NetImage.isDiskAvailable(), isFalse);
+    // What the README asks an app to note.
+    expect(
+      told.whereType<NetCacheStoreException>().where(
+        (error) => error.incompleteClear == CacheClearScope.authorized,
+      ),
+      hasLength(1),
+    );
     expect(await nextRunFinds(), 1);
     TestWidgetsFlutterBinding.ensureInitialized();
     // Found now, and emptied before it is used.

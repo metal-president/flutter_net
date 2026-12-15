@@ -57,6 +57,10 @@ abstract final class NetImageGlobals {
   /// Called for every failed load.
   static void Function(NetImageLoadException error)? onError;
 
+  /// Called with the errors of the default caches that fail no load: those
+  /// of their `NetCache`, and those of the store of the default disk cache.
+  static void Function(Object error, StackTrace stackTrace)? onCacheError;
+
   /// The directory of the default disk cache, or null for the application
   /// cache directory.
   static String? cacheDirectory;
@@ -88,6 +92,7 @@ abstract final class NetImageGlobals {
     LogLevel? logLevel,
     LogHandler? onLog,
     void Function(NetImageLoadException error)? onError,
+    void Function(Object error, StackTrace stackTrace)? onCacheError,
     List<NetImageFormat>? formats,
     bool? webPersistentCache,
   }) {
@@ -97,6 +102,7 @@ abstract final class NetImageGlobals {
     if (logLevel != null) NetImageGlobals.logLevel = logLevel;
     if (onLog != null) NetImageGlobals.onLog = onLog;
     if (onError != null) NetImageGlobals.onError = onError;
+    if (onCacheError != null) NetImageGlobals.onCacheError = onCacheError;
     final storage =
         cacheDirectory != null ||
         diskCacheBytes != null ||
@@ -135,6 +141,7 @@ abstract final class NetImageGlobals {
     logLevel = LogLevel.warning;
     onLog = null;
     onError = null;
+    onCacheError = null;
     formats = const [];
     cacheDirectory = null;
     configuredDiskBytes = null;
@@ -190,14 +197,17 @@ abstract final class NetImageGlobals {
             directory: cacheDirectory,
             // Not every error makes the store leave the disk: a flush or
             // a delete that failed is reported here too.
-            onError: (error, stack, {required usingMemory}) => log(
-              LogLevel.warning,
-              usingMemory
-                  ? 'The image disk cache is not available; using memory.'
-                  : 'The image disk cache reported an error.',
-              error: error,
-              stackTrace: stack,
-            ),
+            onError: (error, stack, {required usingMemory}) {
+              log(
+                LogLevel.warning,
+                usingMemory
+                    ? 'The image disk cache is not available; using memory.'
+                    : 'The image disk cache reported an error.',
+                error: error,
+                stackTrace: stack,
+              );
+              reportCacheError(error, stack);
+            },
           )
         : MemoryStore(maxBytes: memoryCacheBytes);
     return NetCache(
@@ -215,7 +225,26 @@ abstract final class NetImageGlobals {
         package: record.package,
       ),
       memoryMaxBytes: memoryCacheBytes,
+      // The cache logs these itself.
+      onError: reportCacheError,
     );
+  }
+
+  /// Calls [onCacheError], as it is set now, with an error of a default
+  /// cache or of its store, which were logged already.
+  static void reportCacheError(Object error, StackTrace stackTrace) {
+    final hook = onCacheError;
+    if (hook == null) return;
+    try {
+      hook(error, stackTrace);
+    } on Object catch (e, s) {
+      log(
+        LogLevel.error,
+        'NetImage onCacheError threw',
+        error: e,
+        stackTrace: s,
+      );
+    }
   }
 
   static bool _warnedAboutCacheAndMode = false;

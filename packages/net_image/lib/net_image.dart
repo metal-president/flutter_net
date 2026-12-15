@@ -7,6 +7,7 @@ library;
 
 export 'package:net_cache/net_cache.dart'
     show
+        CacheClearScope,
         CacheInfo,
         CachePolicy,
         CacheSource,
@@ -16,6 +17,8 @@ export 'package:net_cache/net_cache.dart'
         LogLevel,
         MemoryStore,
         NetCache,
+        NetCacheException,
+        NetCacheStoreException,
         NetLogRecord,
         RetryOptions,
         StaleReason;

@@ -13,6 +13,19 @@
   `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
   runs stored on the disk if the directory can be used at that moment
   (see `net_cache` 0.2.1).
+- The default disk cache removes again, when it next opens, the images
+  of a `NetImage.clearAuthorized` or `NetImage.clearAll` whose removal was
+  not written when the app ended (the file `pending-clear` of `net_cache`
+  0.2.1).
+- `NetImage.configure` takes `onCacheError`, called with the errors of
+  the default caches that fail no load: those that their `NetCache` gives
+  its `onError`, and those that the store of the default disk cache gives
+  its own (a failed write to the disk, for example). A
+  `NetCacheStoreException` whose `incompleteClear` is set tells that
+  `NetImage.clearAuthorized` or `NetImage.clearAll` could not remove
+  everything: see "Signing out" in the README. Before, these errors were
+  only logged. `NetCacheException`, `NetCacheStoreException` and
+  `CacheClearScope` are exported too.
 
 ## 0.2.0
 

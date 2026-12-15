@@ -449,9 +449,59 @@ and the one of the cache is logged.
 are no sign-out by themselves: they load the widgets showing it again at
 once, with the headers they have.
 
-A sign-out in a run where the disk cache could not be used since the app
-started does not reach the images that earlier runs stored on the disk:
-see [Notes](#notes) for what the app has to do then.
+When a sign-out cannot remove everything (the disk refuses a delete, for
+example), `NetImage.clearAuthorized()` and `NetImage.clearAll()` still
+return, and `onCacheError` of `NetImage.configure` gets a
+`NetCacheStoreException` whose `incompleteClear` is set before they do.
+The cache handles what is left by itself: it does not show it while the
+app runs, and tries again to remove it at its next flush, sign-out and
+close. When the app ends before that, the default disk cache removes the
+images of that sign-out again when it next opens: it keeps a file
+`pending-clear` in its directory until the removal is written. The app has
+to act only where that file does not reach:
+
+- The disk cache works in memory at the sign-out
+  (`NetImage.isDiskAvailable()` is false after the call): the images that
+  earlier runs stored on the disk can stay there (see [Notes](#notes)).
+- On the web with `webPersistentCache`: the database of the browser keeps
+  no such file.
+
+There, note it in storage of your own that outlasts a restart, and call
+`NetImage.clearAuthorized()` at the next start where
+`NetImage.isDiskAvailable()` is true, before an image loads. Clear the
+note once such a call gets no such error:
+
+```dart
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:net_image/net_image.dart';
+
+var notRemoved = false;
+
+void main() {
+  NetImage.configure(
+    onCacheError: (error, stackTrace) {
+      if (error is NetCacheStoreException && error.incompleteClear != null) {
+        notRemoved = true;
+      }
+    },
+  );
+  runApp(const SizedBox());
+}
+
+Future<void> signOut() async {
+  notRemoved = false;
+  await NetImage.clearAuthorized();
+  if (notRemoved && (kIsWeb || !await NetImage.isDiskAvailable())) {
+    // Note it in storage that outlasts a restart.
+  }
+}
+```
+
+The file cannot help either when the store could not write it and the
+app ends before the removal is written, or after a power loss right after
+the call: see Signing out in the
+[`net_cache` README](https://pub.dev/packages/net_cache#signing-out).
 
 On the web, the browser keeps an HTTP cache of its own, which a sign-out
 does not empty: an image that it stored for the previous user can come
@@ -506,6 +556,9 @@ for an image that should still show offline, send `max-age=0` with the
   callback or `NetImage.retryAll()` (for example from pull-to-refresh)
   loads them again. When the app returns from the background, failed
   images on screen are retried once.
+- A failed load goes to `onError` of `NetImage.configure` (and of the
+  widget). The errors of the default caches that fail no load go to
+  `onCacheError` (see [App-wide settings](#app-wide-settings)).
 
 ## Network use
 
@@ -578,9 +631,11 @@ NetImage.configure(
 ```
 
 `client`, `maxRetries`, logging, `onError` and `formats` apply to later
-loads. `cacheDirectory`, the sizes and `webPersistentCache` apply only
-before the first image loads; after that they are ignored with a
-warning.
+loads. `onCacheError` gets the errors of the default caches that fail no
+load (a failed write to the disk, for example), from then on, also of
+default caches that exist already; they are logged as well.
+`cacheDirectory`, the sizes and `webPersistentCache` apply only before
+the first image loads; after that they are ignored with a warning.
 
 Logging uses the levels and records of `net_cache`: `onLog` receives a
 `NetLogRecord` with the level, message, package name, time, error and
@@ -702,12 +757,12 @@ stays stored, since another download would give the same result.
   the disk. When one of these calls came meanwhile, it first empties the
   directory, also when it closes before it used the disk.
   `NetImage.isDiskAvailable()` tells whether the disk is in use. When it
-  is false at a sign-out, the app has to note that in storage of its own
-  that outlasts a restart, and to call `NetImage.clearAuthorized()` at
-  the next start where it is true, before it shows an image. This is for
-  an app whose images are stored on a disk: on the web without
-  `webPersistentCache`, nothing is, and `NetImage.isDiskAvailable()` is
-  false.
+  is false after a sign-out that `onCacheError` got an `incompleteClear`
+  for, the app has to note that in storage of its own that outlasts a
+  restart, and to call `NetImage.clearAuthorized()` at the next start
+  where it is true, before it shows an image (see
+  [Signing out](#signing-out)). On the web without `webPersistentCache`,
+  nothing is stored on a disk, and `NetImage.isDiskAvailable()` is false.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock of the disk cache, so the default cache works in memory
   until the app is restarted.
