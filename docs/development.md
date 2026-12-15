@@ -273,10 +273,18 @@ profile mode (each run a new process): the benchmark workflow runs that
 one on changes to `net_image` or `net_cache` too, and compares it with the
 latest run on `main` in the same way.
 
-The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis,
-the tests, the README code examples, the web tests and builds, and the
-Android and iOS builds (with Swift Package Manager and with CocoaPods) on
-the latest Flutter beta.
+The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis, the
+tests, the README code examples, the web tests and builds, and the Android and
+iOS builds (with Swift Package Manager, and with CocoaPods for the example
+that has iOS plugins) on the latest Flutter beta. On the Flutter version of
+`.fvmrc`, it also runs the stress test of `net_cache` with many seeds, the
+tests of `net_cache` and `net_image` on Linux with as many busy processes as
+CPUs, and the tests of `net_cache` on Windows five times. To run it on a
+release branch, start it by hand (a schedule runs on the default branch only):
+
+```sh
+gh workflow run weekly.yaml --ref release/<version>
+```
 <!-- /repo-specific -->
 
 ## History and commits

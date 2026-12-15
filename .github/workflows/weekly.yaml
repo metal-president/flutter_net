@@ -3,8 +3,11 @@ name: Weekly
 # The analysis, the tests, the README code examples and the example builds
 # on the latest Flutter beta, once a week and on demand, to find breaking
 # changes before they reach a stable release (pull request CI runs on the
-# stable version in .fvmrc only), and the stress test of net_cache with
-# many seeds.
+# stable version in .fvmrc only); the stress test of net_cache with many
+# seeds; the tests of net_cache and net_image on Linux with every CPU kept
+# busy; and the tests of net_cache on Windows, five times. On a release
+# branch, start it by hand (workflow_dispatch): a schedule runs on the
+# default branch only.
 on:
   schedule:
     - cron: "23 0 * * 4"
@@ -93,6 +96,55 @@ jobs:
           echo "Seeds from $STRESS_FIRST_SEED"
           dart test -t stress --reporter expanded
 
+  # The tests of net_cache and net_image on the Flutter version of .fvmrc,
+  # while as many busy processes as CPUs share the machine: a test that
+  # depends on how fast the machine is fails here before it fails on a
+  # slow one.
+  test-under-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      - name: Test with every CPU busy
+        run: |
+          for i in $(seq "$(nproc)"); do yes > /dev/null & done
+          trap 'kill $(jobs -p)' EXIT
+          echo "$(nproc) busy processes"
+          status=0
+          (cd packages/net_cache && dart test) || status=1
+          (cd packages/net_image && flutter test) || status=1
+          exit $status
+
+  # The tests of net_cache on Windows, five times on separate runners: file
+  # operations take longer there, and a test that depends on time may fail
+  # only now and then.
+  windows-repeat:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    name: windows-repeat (${{ matrix.run }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      - run: dart test
+        working-directory: packages/net_cache
+
   build-android-beta:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -125,6 +177,12 @@ jobs:
       matrix:
         example: [net_http, net_image]
         dependency-manager: [swiftpm, cocoapods]
+        # The net_http example has no iOS plugin: with Swift Package
+        # Manager turned off, Flutter makes it no Podfile and then stops
+        # with "Podfile missing", and there is no pod to install.
+        exclude:
+          - example: net_http
+            dependency-manager: cocoapods
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
