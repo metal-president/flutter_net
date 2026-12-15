@@ -200,9 +200,26 @@
 - `NetCacheStoreException.incompleteClear` (and the constructor of the
   same name): set on the error of a `clearAuthorized` or a `clear` that
   could not remove everything it removes.
+- `put` and `putStream` take `authorized`: with `true`, the entry is
+  stored as the response of an authorized request, so that
+  `clearAuthorized` removes it, and `storeAuthorizedResponses` applies
+  to it (with `AuthorizedStorage.memoryOnly` it is kept in memory only;
+  with `AuthorizedStorage.none`, and in a shared cache, it is not stored,
+  and the `CacheInfo` returned says so with `NotStoredReason.authorized`).
 
 ### Behaviour changes
 
+- An entry that `put` or `putStream` stores in place of one stored for
+  an authorized request keeps that mark, so that `clearAuthorized`
+  removes it: also when that response has `Vary` values, since the entry
+  of `put` has none and every GET request of the key gets it. Before, it
+  lost it, and stayed after a sign-out. To store one without the mark,
+  `remove` the key first. An entry with the mark is not stored when
+  `clearAuthorized` or `clear` runs while the call is in progress, as the
+  response of an authorized request is not; with
+  `AuthorizedStorage.memoryOnly` and a store other than a `MemoryStore`,
+  nor is one that took the mark only while the call ran (a response of
+  an authorized request for its key was stored meanwhile).
 - `clearAuthorized` with an `IndexedDbStore` reads the index of the
   database again before it removes (see Fixes): with 1,000 entries, this
   took about 0.1 s in Chrome on the Linux VM of the README's Performance

@@ -4315,6 +4315,7 @@ class NetCache {
   /// that ended before the clear and is not stored yet (see [flush]) is not
   /// stored either, nor is the part of an interrupted download kept to
   /// continue it. A [put] in progress stores its entry after the clear,
+  /// unless the entry has the mark of an authorized request (see [put]),
   /// and so does a request that is not authorized and whose body is
   /// still arriving: its response is stored when it ends.
   /// When this signs a user out, the order of [clearAuthorized] holds:
@@ -4601,9 +4602,26 @@ class NetCache {
   }
 
   /// Stores [bytes] as the response for [target] (a key or a URL), for example
-  /// an image just uploaded, so that it is not downloaded again. The entry
-  /// is not marked as the response of an authorized request, also when it
-  /// replaces one that was: [clearAuthorized] leaves it.
+  /// an image just uploaded, so that it is not downloaded again.
+  ///
+  /// With [authorized], the entry is stored as the response of an
+  /// authorized request: [clearAuthorized] removes it, and
+  /// [storeAuthorizedResponses] applies to it (with
+  /// [AuthorizedStorage.memoryOnly] it is kept in memory only; with
+  /// [AuthorizedStorage.none], and in a [shared] cache, it is not stored,
+  /// and the [CacheInfo] that this returns says so, with
+  /// [NotStoredReason.authorized]). An entry that replaces a response
+  /// stored for an authorized request keeps that mark, also without
+  /// [authorized]: the entry has no `Vary` values, so every GET request
+  /// of its key gets it in place of any GET response stored for the key,
+  /// also one with `Vary` values (which stays stored beside it). To store
+  /// one without the mark, [remove] the key first. As for an authorized
+  /// request, an entry with the mark is not stored when [clearAuthorized]
+  /// or [clear] runs while this one does (it returns such a [CacheInfo]
+  /// then); with [AuthorizedStorage.memoryOnly] and a store other than a
+  /// [MemoryStore], nor is one that took the mark only while this ran (a
+  /// response of an authorized request for its key was stored meanwhile).
+  /// Without the mark, [clearAuthorized] leaves the entry.
   ///
   /// It is stored as a [statusCode] (200) response with `Date` (now) and
   /// `Cache-Control: max-age` set to [freshFor] (whole seconds, rounded down);
@@ -4622,6 +4640,7 @@ class NetCache {
     Map<String, String>? headers,
     int statusCode = 200,
     Uri? url,
+    bool authorized = false,
   }) => putStream(
     target,
     Stream.value(bytes),
@@ -4629,6 +4648,7 @@ class NetCache {
     headers: headers,
     statusCode: statusCode,
     url: url,
+    authorized: authorized,
   );
 
   /// Like [put], with the body given as a stream. [fileExtension] sets the
@@ -4642,12 +4662,41 @@ class NetCache {
     int statusCode = 200,
     Uri? url,
     String? fileExtension,
+    bool authorized = false,
   }) async {
     _checkOpen();
     await _afterCommits('put');
     // The cache may have closed meanwhile.
     _checkOpen();
     final key = keyFor(target);
+    // As for an authorized request: not stored for a user who signed out
+    // meanwhile.
+    final generation = _authorizedGeneration;
+    final id = entryId(key, const {});
+    // The mark of a response that this replaces is kept (also of one that
+    // a sign-out could not remove): replaced by one without it, its
+    // content would stay after a sign-out. The entry has no Vary values:
+    // every GET request of its key gets it, also one whose variant of an
+    // authorized request (with Vary values) stays stored beside it. Read
+    // before the write, which goes to memory for a marked entry with
+    // AuthorizedStorage.memoryOnly, and again under the lock (see below).
+    bool replacesMarked(List<CacheEntry> variants) =>
+        variants.any((v) => v.authorized && v.method == 'GET');
+    final replaced = await _guardStore(
+      () => _store.variants(key),
+      const <CacheEntry>[],
+      'read the cache',
+    );
+    var marked = authorized || replacesMarked(replaced);
+    if (marked &&
+        (shared || storeAuthorizedResponses == AuthorizedStorage.none)) {
+      body.listen(null).cancel().ignore();
+      return CacheInfo(
+        source: CacheSource.cache,
+        cacheKey: key,
+        notStoredReason: NotStoredReason.authorized,
+      );
+    }
     final recordedUrl =
         url ??
         switch (target) {
@@ -4663,7 +4712,7 @@ class NetCache {
     stored['cache-control'] =
         'max-age=${freshFor.isNegative ? 0 : freshFor.inSeconds}';
     var entry = CacheEntry(
-      id: entryId(key, const {}),
+      id: id,
       key: key,
       url: recordedUrl,
       statusCode: statusCode,
@@ -4678,6 +4727,7 @@ class NetCache {
       fileExtension:
           plainFileExtension(fileExtension) ??
           fileExtensionFor(stored['content-type'], recordedUrl),
+      authorized: marked,
     );
     final writer = await _store.openWrite(entry);
     final digest = BodyDigest();
@@ -4700,6 +4750,7 @@ class NetCache {
     }
     entry = entry.copyWith(size: size, digest: digest.close());
     late CacheEntry committed;
+    var notStored = false;
     // Before the lock: the writer may wait for a file, and makes its
     // files ready (see StagedCacheWriter).
     await prepareCommit(writer, entry);
@@ -4707,11 +4758,24 @@ class NetCache {
       final CacheEntry? previous;
       try {
         _checkOpen();
+        final stored = await _store.get(entry.id);
+        // Marked since it was read: the mark is kept here too. Where the
+        // write went to the store that keeps no authorized entry
+        // (AuthorizedStorage.memoryOnly), the entry is not stored.
+        if (!marked && replacesMarked(await _store.variants(key))) {
+          marked = true;
+          entry = entry.copyWith(authorized: true);
+          if (_store is SplitStore) notStored = true;
+        }
+        if (marked && _authorizedGeneration != generation) notStored = true;
+        if (notStored) {
+          await _abortWriter(writer);
+          return;
+        }
         // A response for the key that was read before and is not stored
         // yet does not replace this one later. Under the lock: a commit
         // before this one has ended, and the next one compares.
         _supersede(key);
-        final stored = await _store.get(entry.id);
         // One that a sign-out could not remove is replaced, not updated.
         previous = stored == null || _isLeftover(stored) ? null : stored;
         committed = await writer.commit(_withEvictionTime(entry));
@@ -4735,6 +4799,13 @@ class NetCache {
         ),
       );
     });
+    if (notStored) {
+      return CacheInfo(
+        source: CacheSource.cache,
+        cacheKey: key,
+        notStoredReason: NotStoredReason.authorized,
+      );
+    }
     return _infoFor(
       committed,
       _freshnessOf(committed, now()),

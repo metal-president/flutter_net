@@ -95,7 +95,9 @@ enum NotStoredReason {
   /// `AuthorizedStorage.none`, or, in a shared cache, the response has
   /// none of `public`, `s-maxage` and `must-revalidate`. Also when the
   /// user signed out (`NetCache.clearAuthorized`, or `NetCache.clear`)
-  /// after the request was sent and before its response arrived.
+  /// after the request was sent and before its response arrived. For
+  /// `NetCache.put` and `NetCache.putStream`: an entry with the mark of an
+  /// authorized request, in the same cases (see `NetCache.put`).
   authorized,
 
   /// The response has `Cache-Control: private`, and the cache is shared.
@@ -245,7 +247,10 @@ final class CacheInfo {
   final CacheMissReason? missReason;
 
   /// Why a response from the network is not stored, when [isStored] is
-  /// false and [source] is [CacheSource.network].
+  /// false and [source] is [CacheSource.network]; also why `NetCache.put`
+  /// or `NetCache.putStream` did not store an entry with the mark of an
+  /// authorized request ([NotStoredReason.authorized], with [source]
+  /// [CacheSource.cache]).
   final NotStoredReason? notStoredReason;
 
   /// For a download that continues an interrupted one (see

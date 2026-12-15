@@ -363,8 +363,8 @@ call leaves:
   the page, and to those to other origins when the `withCredentials` of
   the `BrowserClient` is true; a client that keeps cookies of its own
   can add them as well.
-- What `put` and `putStream` stored: it is not marked, also when it
-  replaces a response that was.
+- What `put` and `putStream` stored without `authorized: true`, unless
+  it replaced a response that was marked: it keeps that mark.
 - A response to a request without credentials that is stored with its
   `Set-Cookie` header (`storeSetCookie: true`).
 
@@ -373,8 +373,9 @@ counts as well (for a client that adds the credentials by itself,
 `isAuthorized: (_) => true` marks every response to a request), give
 each user's responses a `cacheKey` of their own, or remove them when the
 user signs out (`remove` and then `flush`, which writes the removal, or
-`clear`). What `put` and `putStream` stored needs a `cacheKey` for each
-user or that removal: a header does not mark it. `remove` and `clear` do
+`clear`). What `put` and `putStream` store for one user takes
+`authorized: true` (or a `cacheKey` for each user, or that removal): a
+header does not mark it. `remove` and `clear` do
 not stop a request of that kind whose body is still arriving: its
 response is stored when it ends. Cancel such requests first
 (`abortTrigger`), or remove again once they have ended; a `cacheKey` for
@@ -564,9 +565,16 @@ await cache.clear();
 await cache.close();
 ```
 
-What `put` and `putStream` store is not marked as the response of an
-authorized request: see [Signing out](#signing-out) for what that means
-when the user signs out.
+What `put` and `putStream` store is marked as the response of an
+authorized request with `authorized: true`, and when it replaces one that
+was marked, also one with `Vary` values (to store one without the mark,
+`remove` the key first): `clearAuthorized` removes it, and
+`storeAuthorizedResponses` applies to it (with `AuthorizedStorage.none`,
+and in a shared cache, it is not stored, and the `CacheInfo` returned
+says so). Such an entry is not stored when `clearAuthorized` or `clear`
+runs while the call is in progress; with `AuthorizedStorage.memoryOnly`
+and a store other than a `MemoryStore`, nor is one that took the mark
+only while the call ran. See [Signing out](#signing-out) for the others.
 
 A response ends as soon as its whole body arrived, and is stored right
 after. The methods above and the next requests for the same response
