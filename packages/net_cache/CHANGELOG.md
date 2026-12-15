@@ -207,6 +207,11 @@
   earlier URL (the player of the user who signed out, or an app that saw
   it) could still ask the proxy for any path of the origins registered
   without headers, and get what the cache returns for it. Since 0.1.0.
+- A `DiskStore` that discarded its index when it opened (one that is not
+  valid, for example) and could not delete the files of the parts of
+  interrupted downloads took those parts on, although it tried again to
+  delete their files at the next `flush` or `close`: a download continued
+  from one could fail. It no longer takes them on.
 
 ### New
 
@@ -324,6 +329,14 @@
 
 ### Changes
 
+- A `DiskStore` opens in less time: it reads its index and the parts of
+  interrupted downloads while it writes its owner file, makes its
+  directories and deletes what earlier runs left, and it no longer deletes
+  and makes again its directories of temporary files when they are empty.
+  The steps that change the directory run in the same order as before,
+  each only once those before it succeeded, so an open that fails ends as
+  before, with the same error. Every step ends before the first read or
+  write of the store.
 - The log messages that say that a wait gave up ("did not wait longer
   than", "did not stop within") give a limit under a second in
   milliseconds. They said `0 s`.

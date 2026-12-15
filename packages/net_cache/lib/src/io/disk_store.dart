@@ -36,7 +36,7 @@ const _formatVersion = 9;
 const _formatVersionBefore = 8;
 
 /// The version of the metadata of a part of a download that the store
-/// keeps (see [DiskStore._loadPartials]): that of net_cache 0.1.0 and
+/// keeps (see [DiskStore._readPartials]): that of net_cache 0.1.0 and
 /// 0.2.0 has none, and holds the Vary values themselves.
 const _partialFormatVersion = 1;
 // Bodies are read in chunks that grow from 64 KB to 1 MB: the first bytes
@@ -821,14 +821,33 @@ final class DiskStore extends CacheStore {
         throw NetCacheStoreLockedException(directory.path, e);
       }
       _lockHandle = handle;
-      await _writeLockToken();
-      await Directory(_path('data')).create(recursive: true);
-      await Directory(_path('headers')).create(recursive: true);
-      await _emptyDirectory(Directory(_path('tmp')));
-      await _emptyDirectory(transientDirectory);
-      await _deleteIndexFilesOfEarlierRuns();
-      await _load();
-      await _loadPartials();
+      // The index and the parts of interrupted downloads are read while
+      // the stages below run, and before the index is taken: reads only.
+      // What changes the directory runs as before, one stage after the
+      // other from the owner file on, so that an open that fails ends as
+      // before: with the error of the same stage, and nothing changed by
+      // the stages after it.
+      final readingIndex = _readIndex();
+      final readingPartials = _readPartials();
+      try {
+        await _writeLockToken();
+        await Directory(_path('data')).create(recursive: true);
+        await Directory(_path('headers')).create(recursive: true);
+        await _emptyLeftovers(Directory(_path('tmp')));
+        await _emptyLeftovers(transientDirectory);
+        await _deleteIndexFilesOfEarlierRuns();
+      } on Object {
+        // The lock is released once the reads have ended.
+        await readingIndex;
+        await readingPartials;
+        rethrow;
+      }
+      final partials = await readingPartials;
+      // _load comes after the deletion of the index files of earlier runs
+      // (a new index that it writes has a name of theirs), and once the
+      // parts are read: its reset deletes their files and forgets them.
+      final discarded = await _load(await readingIndex);
+      await _loadPartials(partials, discarded: discarded);
       final clearedAgain = await _clearAgainIfMarked();
       // Not an index file that cannot be relied on, or one of the version
       // before (see _rewriteIndexOfVersionBefore): the next flush writes
@@ -849,6 +868,12 @@ final class DiskStore extends CacheStore {
       _flushTimer = null;
       _directoryNotOpened = true;
       await _releaseLock();
+      // What the reads took is not used: every operation throws, or the
+      // store works in memory.
+      _entries.clear();
+      _partials.clear();
+      _partialFiles.clear();
+      _partialBytes = 0;
       if (!fallbackToMemory) rethrow;
       final hint = error is NetCacheStoreLockedException && Platform.isWindows
           ? ' On Windows, a hot restart can leave the lock held by the old '
@@ -1056,6 +1081,17 @@ final class DiskStore extends CacheStore {
     return emptied;
   }
 
+  /// Empties [dir] of what earlier runs left there ([_emptyDirectory]):
+  /// nothing to do when it is there and empty, as it mostly is.
+  Future<void> _emptyLeftovers(Directory dir) async {
+    try {
+      if (await dir.list().isEmpty) return;
+    } on FileSystemException {
+      // Missing, or not a directory: as below.
+    }
+    await _emptyDirectory(dir);
+  }
+
   /// How many files a clear could not delete: those in the directories of
   /// [left], which could not be emptied, and those that were deleted one
   /// by one and wait to be tried again (see [_pendingDeletes], empty when
@@ -1128,9 +1164,12 @@ final class DiskStore extends CacheStore {
     );
   }
 
-  Future<void> _load() async {
+  /// Reads the index file and parses it (into [_entries], or, for a large
+  /// one, in another isolate), for [_load]: returns what it found, or the
+  /// error that it met. Changes nothing in the directory, and never
+  /// throws.
+  Future<_IndexRead> _readIndex() async {
     final file = File(_path('index'));
-    final _IndexData data;
     try {
       final size = await file.length();
       _IndexData? parsed;
@@ -1169,29 +1208,50 @@ final class DiskStore extends CacheStore {
         parsed = replay.result();
         endSlice(watch);
       }
-      data = parsed;
-    } on PathNotFoundException {
-      await _reset();
-      return;
-    } on FileSystemException catch (e, s) {
-      _report(
-        NetCacheStoreCorruptedException('The cache index could not be read', e),
-        s,
-      );
-      await _reset();
-      return;
-    } on FormatException catch (e, s) {
-      _report(
-        NetCacheStoreCorruptedException('The cache index is not valid', e),
-        s,
-      );
-      await _reset();
-      return;
+      return (data: parsed, failure: null);
+    } on Object catch (error, stack) {
+      return (data: null, failure: (error, stack));
     }
+  }
+
+  /// Takes the index that [_readIndex] [read], and returns whether it
+  /// discarded it ([_reset], which deletes every stored file and part):
+  /// when it is missing, cannot be read, is not valid, or is of another
+  /// format. Tells of damaged or undecryptable records, and writes the
+  /// index anew when it is damaged, incomplete or of the version before.
+  Future<bool> _load(_IndexRead read) async {
+    if (read.failure case (final error, final stack)?) {
+      switch (error) {
+        case PathNotFoundException():
+          break;
+        case FileSystemException():
+          _report(
+            NetCacheStoreCorruptedException(
+              'The cache index could not be read',
+              error,
+            ),
+            stack,
+          );
+        case FormatException():
+          _report(
+            NetCacheStoreCorruptedException(
+              'The cache index is not valid',
+              error,
+            ),
+            stack,
+          );
+        default:
+          // Where it was met.
+          Error.throwWithStackTrace(error, stack);
+      }
+      await _reset();
+      return true;
+    }
+    final data = read.data!;
     if (!data.valid) {
       // Empty, or another format or version: discard the old cache.
       await _reset();
-      return;
+      return true;
     }
     if (data.packed != null) {
       final watch = Stopwatch()..start();
@@ -1219,10 +1279,11 @@ final class DiskStore extends CacheStore {
     } else if (damaged > 0 || !data.complete) {
       await _rewriteIndex();
     }
+    return false;
   }
 
   /// Writes anew, in the form of this version, the index file of the
-  /// version before that [_load] read (see [_formatVersionBefore]), whose
+  /// version before that [_readIndex] read (see [_formatVersionBefore]), whose
   /// Vary values are the values themselves. No record is ever added to
   /// that file: a store that read it then would take the hashes that
   /// those records hold for values, and hash them again. When it cannot
@@ -3005,51 +3066,84 @@ final class DiskStore extends CacheStore {
 
   File _partialMetaFile(String key) => File(_partialPath(key, '.json'));
 
-  /// Reads the partial bodies; removes those whose files are damaged or
-  /// incomplete.
-  Future<void> _loadPartials() async {
-    final dir = Directory(_path('partial'));
-    await dir.create(recursive: true);
+  /// Reads the partial bodies, and takes those that are whole into
+  /// [_partials], [_partialFiles] and [_partialBytes]; returns, for
+  /// [_loadPartials], the files of the directory of parts that none of them
+  /// keeps (those of damaged or incomplete ones, and all of them for a
+  /// store with a [cipher]), or the error that the listing met. Changes
+  /// nothing in the directory, and never throws.
+  Future<_PartialsRead> _readPartials() async {
     final keep = <String>{};
-    await for (final item in dir.list()) {
-      // An encrypting store keeps none (they may be from before).
-      if (cipher != null) break;
-      if (item is! File || !item.path.endsWith('.json')) continue;
-      try {
-        final json = jsonDecode(await item.readAsString()) as Map;
-        // A part of a download of an earlier version, whose metadata holds
-        // the Vary values themselves, is deleted below, and the download
-        // starts again.
-        if (json['format'] != _partialFormatVersion) {
-          throw const FormatException('partial body of an earlier version');
+    final files = <String>[];
+    try {
+      await for (final item in Directory(_path('partial')).list()) {
+        if (item is! File) continue;
+        files.add(item.path);
+        // An encrypting store keeps none (they may be from before).
+        if (cipher != null || !item.path.endsWith('.json')) continue;
+        try {
+          final json = jsonDecode(await item.readAsString()) as Map;
+          // A part of a download of an earlier version, whose metadata
+          // holds the Vary values themselves, is deleted, and the download
+          // starts again.
+          if (json['format'] != _partialFormatVersion) {
+            throw const FormatException('partial body of an earlier version');
+          }
+          final entry = CacheEntry.fromJson(
+            (json['entry'] as Map).cast<String, Object?>(),
+          );
+          // A name of this key's partial bodies (never a path elsewhere).
+          final name = json['body'] as String;
+          final id = entryId(entry.key, const {});
+          if (!RegExp('^${RegExp.escape(id)}-[0-9a-z]+\\.body\$')
+              .hasMatch(name)) {
+            throw const FormatException('partial body name');
+          }
+          final body = File(
+            '${_path('partial')}${Platform.pathSeparator}$name',
+          );
+          if (item.path != _partialMetaFile(entry.key).path ||
+              await body.length() < entry.size) {
+            throw const FormatException('partial body');
+          }
+          _partials[entry.key] = entry;
+          _partialFiles[entry.key] = body.path;
+          _partialBytes += entry.size;
+          keep
+            ..add(item.path)
+            ..add(body.path);
+        } on Object {
+          // Damaged: deleted by _loadPartials.
         }
-        final entry = CacheEntry.fromJson(
-          (json['entry'] as Map).cast<String, Object?>(),
-        );
-        // A name of this key's partial bodies (never a path elsewhere).
-        final name = json['body'] as String;
-        final id = entryId(entry.key, const {});
-        if (!RegExp('^${RegExp.escape(id)}-[0-9a-z]+\\.body\$')
-            .hasMatch(name)) {
-          throw const FormatException('partial body name');
-        }
-        final body = File('${_path('partial')}${Platform.pathSeparator}$name');
-        if (item.path != _partialMetaFile(entry.key).path ||
-            await body.length() < entry.size) {
-          throw const FormatException('partial body');
-        }
-        _partials[entry.key] = entry;
-        _partialFiles[entry.key] = body.path;
-        _partialBytes += entry.size;
-        keep
-          ..add(item.path)
-          ..add(body.path);
-      } on Object {
-        // Damaged: deleted below.
       }
+    } on PathNotFoundException {
+      // None yet: _loadPartials makes the directory.
+    } on Object catch (error, stack) {
+      return (left: const <String>[], failure: (error, stack));
     }
-    await for (final item in dir.list()) {
-      if (item is File && !keep.contains(item.path)) await _delete(item);
+    return (
+      left: [
+        for (final path in files)
+          if (!keep.contains(path)) path,
+      ],
+      failure: null,
+    );
+  }
+
+  /// Once [_load] took the index: makes the directory of parts, throws the
+  /// error that [_readPartials] met when it listed it, and deletes the
+  /// files there that no partial body keeps ([read]), unless the index was
+  /// [discarded] (its reset deleted them, and forgot the partial bodies
+  /// that [_readPartials] took).
+  Future<void> _loadPartials(
+    _PartialsRead read, {
+    required bool discarded,
+  }) async {
+    await Directory(_path('partial')).create(recursive: true);
+    if (read.failure case (final error, _)?) throw error;
+    if (discarded) return;
+    for (final path in read.left) {
+      await _delete(File(path));
     }
   }
 
@@ -3105,7 +3199,7 @@ final class DiskStore extends CacheStore {
       await tmp.writeAsString(
         jsonEncode({
           // One of 0.1.0 or 0.2.0 has none, and holds the Vary values
-          // themselves (see _loadPartials).
+          // themselves (see _readPartials).
           'format': _partialFormatVersion,
           'body': target.uri.pathSegments.last,
           'entry': partial.toJson(),
@@ -5172,6 +5266,13 @@ final class _DiskWriter implements StagedCacheWriter {
     await _store._delete(_tmp);
   }
 }
+
+/// What [DiskStore._readIndex] read: the index, or the error that it met.
+typedef _IndexRead = ({_IndexData? data, (Object, StackTrace)? failure});
+
+/// What [DiskStore._readPartials] read: the files to delete in the
+/// directory of parts, or the error that its listing met.
+typedef _PartialsRead = ({List<String> left, (Object, StackTrace)? failure});
 
 /// Retries a file operation that can fail for a moment on Windows when
 /// another program (such as antivirus software) has the file open.
