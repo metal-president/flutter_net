@@ -5,14 +5,16 @@
 - A `DiskStore` that could not open its directory (it works in memory
   since it opened, or, without `fallbackToMemory`, its operations throw)
   now deletes what earlier runs stored there at `clearAuthorized` and
-  `clear` of the cache, when it can take the directory at that moment:
-  the responses of the user who signed out, and every other response
-  there. When it cannot, that does not make the call throw: the cache's
-  `onError` gets a `NetCacheStoreException` with `incompleteClear`, and
-  the store tries again at the next of these calls and when it closes. An
-  `IndexedDbStore` that could not open its database empties it in the
-  same way. Before, those responses were found by the next run that
-  could use the directory or the database.
+  `clear` of the cache, when it can take the directory at that moment: the
+  responses of the user who signed out, and every other response there.
+  When it cannot (also when there is no directory at its path then, as on
+  storage that is not mounted, which can bring it back), that does not
+  make the call throw: the cache's `onError` gets a
+  `NetCacheStoreException` with `incompleteClear`, and the store tries
+  again at the next of these calls and when it closes. An `IndexedDbStore`
+  that could not open its database empties it in the same way. Before,
+  those responses were found by the next run that could use the directory
+  or the database.
 - A `DiskStore` that left its directory while it ran tries again, at those
   calls, at `flush` and when it closes, to delete the files of its own
   that it could not delete when it left (with `incompleteClear` at those
@@ -48,9 +50,11 @@
   from them: the next user could get a response of the user who signed
   out. Such a request now waits for that removal before it reads the
   store, for `responseTimeout` + `idleTimeout` at most; after that time,
-  it reads nothing of the store (neither a stored response nor the part
-  of an interrupted download) and goes to the network. `peek` and
-  `contains` wait in the same way, and find nothing after that time.
+  it reads nothing of the store (neither a stored response nor the part of
+  an interrupted download) and goes to the network. `peek` and `contains`
+  wait in the same way, and find nothing after that time; `entries` and
+  `storedHeaders` too (since 0.1.0, they gave the URLs and the stored
+  headers of the entries of the user who signed out during the call).
 - A sign-out with an `IndexedDbStore` reaches the other tabs of the site
   that use its database. `clearAuthorized` reads the index of the
   database again before it removes, so that it also removes what the
@@ -363,10 +367,11 @@
   database again before it removes (see Fixes): with 1,000 entries, this
   took about 0.1 s in Chrome on the Linux VM of the README's Performance
   section, and 0.8 s with 10,000, in slices.
-- During `clearAuthorized` and `clear`, requests, `peek` and `contains`
-  wait for the removal before they read the store (see Fixes), for
-  `responseTimeout` + `idleTimeout` at most: with a store that takes long
-  to remove (many entries, for example), they take longer than before.
+- During `clearAuthorized` and `clear`, requests, `peek`, `contains`,
+  `entries` and `storedHeaders` wait for the removal before they read the
+  store (see Fixes), for `responseTimeout` + `idleTimeout` at most: with a
+  store that takes long to remove (many entries, for example), they take
+  longer than before.
 - A `clear` that the store cannot empty still throws what the store
   threw, and now gives `onError` that failure as well, once: as a
   `NetCacheStoreException` whose `incompleteClear` is

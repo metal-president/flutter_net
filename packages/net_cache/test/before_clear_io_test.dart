@@ -430,7 +430,8 @@ void main() {
       expect(await nextRunFinds(), isEmpty);
     });
 
-    test('leaves a directory that is not there as it is', () async {
+    test('tells a sign-out when the directory is not there, and leaves '
+        'what has its name as it is', () async {
       final s = DiskStore(
         Directory('${dir().path}${Platform.pathSeparator}none'),
         maxBytes: 1 << 20,
@@ -444,7 +445,12 @@ void main() {
       addTearDown(h.close);
       await h.cache.clearAuthorized();
       expect(s.isUsingMemoryFallback, isTrue);
-      expect(incomplete(h.errors), isEmpty);
+      // The directory may be on storage that comes back, with what earlier
+      // runs stored there: the store cannot tell that nothing is there.
+      expect(
+        incomplete(h.errors).single.incompleteClear,
+        CacheClearScope.authorized,
+      );
       expect(await File(inDir('none')).readAsString(), 'a file');
     });
 
@@ -508,6 +514,134 @@ void main() {
       await h.close();
       expect(await nextRunFinds(), isEmpty);
     });
+  });
+
+  // A store that could not open its directory, which is not there at the
+  // sign-out (storage that is not mounted, a path that is a file): what
+  // earlier runs stored there can come back with it.
+  group('a store whose directory is not there at a sign-out', () {
+    final moved = '${Platform.pathSeparator}moved';
+
+    /// Stores as an earlier run did, then takes the directory away and puts
+    /// a file with its name, so that the store cannot open it.
+    Future<void> earlierRunTakenAway() async {
+      await earlierRun();
+      await dir().rename('${root.path}$moved');
+      await File(dir().path).writeAsString('not a directory');
+    }
+
+    /// The errors whose `incompleteClear` is set because no directory was
+    /// found at its path.
+    Iterable<NetCacheStoreException> notFound(List<Object> errors) =>
+        incomplete(errors).where(
+          (e) =>
+              e.message.contains('found no directory') &&
+              e.cause is FileSystemException &&
+              (e.cause! as FileSystemException).path == dir().path,
+        );
+
+    /// Puts the directory of the earlier run back.
+    Future<void> putBack() async {
+      if (await File(dir().path).exists()) await File(dir().path).delete();
+      await Directory('${root.path}$moved').rename(dir().path);
+    }
+
+    for (final fallback in [true, false]) {
+      for (final missing in [false, true]) {
+        final how = missing ? 'missing' : 'a file';
+        final settings = '(fallbackToMemory: $fallback, the path $how)';
+        test('tells a sign-out, and deletes at the next one what came back '
+            '$settings', () async {
+          await earlierRunTakenAway();
+          final s = store(fallbackToMemory: fallback, errors: []);
+          final h = Harness(store: s);
+          addTearDown(h.close);
+          expect(await s.isDiskAvailable(), isFalse);
+          if (missing) await File(dir().path).delete();
+          await h.cache.clearAuthorized();
+          expect(
+            incomplete(h.errors).single.incompleteClear,
+            CacheClearScope.authorized,
+          );
+          expect(notFound(h.errors), hasLength(1));
+          await putBack();
+          h.errors.clear();
+          await h.cache.clearAuthorized();
+          expect(incomplete(h.errors), isEmpty);
+          await h.close();
+          expect(await nextRunFinds(), isEmpty);
+        });
+
+        test('deletes what came back when it closes $settings', () async {
+          await earlierRunTakenAway();
+          final errors = <Object>[];
+          final s = store(fallbackToMemory: fallback, errors: errors);
+          final h = Harness(store: s);
+          addTearDown(h.close);
+          await s.isDiskAvailable();
+          if (missing) await File(dir().path).delete();
+          await h.cache.clearAuthorized();
+          expect(incomplete(h.errors), hasLength(1));
+          await putBack();
+          await h.close();
+          expect(incomplete(errors), isEmpty);
+          expect(await nextRunFinds(), isEmpty);
+        });
+
+        test('tells it again when it closes while the directory is still '
+            'not there $settings', () async {
+          await earlierRunTakenAway();
+          final errors = <Object>[];
+          final s = store(fallbackToMemory: fallback, errors: errors);
+          final h = Harness(store: s);
+          await s.isDiskAvailable();
+          if (missing) await File(dir().path).delete();
+          await h.cache.clearAuthorized();
+          expect(incomplete(h.errors), hasLength(1));
+          await h.close();
+          expect(
+            incomplete(errors).single.incompleteClear,
+            CacheClearScope.authorized,
+          );
+          expect(notFound(errors), hasLength(1));
+          await putBack();
+          // The app calls clearAuthorized at the next start, as the README
+          // asks: the response of the user who signed out is not found
+          // after it.
+          final next = Harness(store: store(fallbackToMemory: false));
+          addTearDown(next.close);
+          await next.cache.clearAuthorized();
+          await next.close();
+          expect(await nextRunFinds(), [_publicUrl]);
+        });
+      }
+
+      test(
+        'tells a clear of the cache (fallbackToMemory: $fallback)',
+        () async {
+          await earlierRunTakenAway();
+          final s = store(fallbackToMemory: fallback, errors: []);
+          final h = Harness(store: s);
+          addTearDown(h.close);
+          await s.isDiskAvailable();
+          if (fallback) {
+            await h.cache.clear();
+          } else {
+            // Its clear throws what opening threw.
+            await expectLater(h.cache.clear(), throwsA(anything));
+          }
+          expect(
+            notFound(h.errors).single.incompleteClear,
+            CacheClearScope.all,
+          );
+          await putBack();
+          h.errors.clear();
+          if (fallback) await h.cache.clear();
+          await h.close();
+          if (fallback) expect(await nextRunFinds(), isEmpty);
+        },
+      );
+    }
   });
 
   group('a store that left its directory while it ran', () {

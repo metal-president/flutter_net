@@ -561,8 +561,28 @@ An image that `NetImage.put` stored without the mark of an authorized
 request is removed only when the tab that calls counts it (see above):
 not when only another tab loaded it with credentials (each tab keeps
 that record in its memory), and another tab that holds it in its memory
-can still show it after the call. Remove such images with
-`NetImage.evict` in each tab when the user signs out.
+can still show it after the call. So in each tab, when the user signs
+out (in that tab or in another one, which the app learns of in its own
+way), remove the images that the app stored with `put` for that user,
+with `NetImage.evict`; or call `put` only once the tab has requested
+that URL with credentials: the image then has the mark, and a sign-out
+in any tab removes it.
+
+```dart
+import 'package:net_image/net_image.dart';
+
+/// The URLs of the images that the app stores with put for the user.
+List<String> imagesPutForUser() => ['https://example.com/me/avatar.png'];
+
+/// In each tab, when the user signs out (in this tab or in another one).
+Future<void> signedOut() async {
+  await NetImage.clearAuthorized();
+  for (final url in imagesPutForUser()) {
+    await NetImage.evict(url);
+  }
+}
+```
+
 Once the cache of another tab has removed, that tab empties Flutter's
 `ImageCache`, and its widgets that show an image of an authorized request
 show it no more and load again after the next frame;

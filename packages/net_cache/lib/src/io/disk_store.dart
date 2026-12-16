@@ -4250,14 +4250,16 @@ final class DiskStore extends CacheStore {
   /// before that finds no index file and starts empty. It deletes no
   /// other file for that: not the lock or owner file.
   ///
-  /// When the directory cannot be taken, the mark cannot be written, or
-  /// the index file, a file of a partial body or an own file cannot be
-  /// deleted, this throws a [NetCacheStoreException] with
-  /// [NetCacheStoreException.incompleteClear] set to [scope]: those
-  /// responses (or those downloads) can be found again by a later run. The
-  /// store tries again at the next call of this method, and, but for the
-  /// mark, when it closes (a store that left its directory tries its own
-  /// files again at each [flush] as well).
+  /// When the directory cannot be taken (or is not there: one that this store
+  /// could not open may be on storage that is not mounted now, and come back
+  /// with what earlier runs stored there), the mark cannot be written, or the
+  /// index file, a file of a partial body or an own file cannot be deleted,
+  /// this throws a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to [scope]: those responses
+  /// (or those downloads) can be found again by a later run. The store tries
+  /// again at the next call of this method, and, but for the mark, when it
+  /// closes (a store that left its directory tries its own files again at each
+  /// [flush] as well).
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     _checkOpen();
@@ -4666,11 +4668,19 @@ final class DiskStore extends CacheStore {
       _clearOwed = _wider(_clearOwed, scope);
       Error.throwWithStackTrace(
         NetCacheStoreException.incompleteClear(
-          error is NetCacheStoreLockedException
-              ? 'The disk cache in ${directory.path} is in use by another '
-                    'instance: what earlier runs stored there is not deleted'
-              : 'What earlier runs stored in the disk cache in '
-                    '${directory.path} could not all be deleted',
+          switch (error) {
+            NetCacheStoreLockedException() =>
+              'The disk cache in ${directory.path} is in use by another '
+                  'instance: what earlier runs stored there is not deleted',
+            _DirectoryNotFound() =>
+              'The disk cache found no directory at ${directory.path}: '
+                  'what earlier runs stored there, if anything, is not '
+                  'deleted, and can be found again if the directory comes '
+                  'back (as on storage that is not mounted now)',
+            _ =>
+              'What earlier runs stored in the disk cache in '
+                  '${directory.path} could not all be deleted',
+          },
           scope,
           error,
         ),
@@ -4683,10 +4693,13 @@ final class DiskStore extends CacheStore {
   /// Takes the directory, which this store could not open, as [_open]
   /// does, deletes the files of the store there ([_deleteStoredFiles]),
   /// and gives the directory up. Throws a [NetCacheStoreLockedException]
-  /// when another store holds the directory.
+  /// when another store holds the directory, and a [_DirectoryNotFound]
+  /// when there is no directory at its path.
   Future<void> _sweepDirectory() async {
-    // Nothing is stored where there is no directory (and none is made).
-    if (!await directory.exists()) return;
+    // The directory may be on storage that comes back, with what earlier
+    // runs stored there (one that is not mounted now): nothing tells that
+    // none is there. None is made.
+    if (!await directory.exists()) throw _DirectoryNotFound(directory.path);
     final canonical = await directory.resolveSymbolicLinks();
     // File locks do not exclude a second store in the same process.
     if (!_openDirectories.add(canonical)) {
@@ -5550,6 +5563,14 @@ final class DiskStore extends CacheStore {
     }
     _deferredDeletes.clear();
   }
+}
+
+/// No directory at the path of a store that could not open its directory,
+/// when it deletes what earlier runs stored there (see
+/// [DiskStore.beforeClear]).
+final class _DirectoryNotFound extends FileSystemException {
+  const _DirectoryNotFound(String path)
+    : super('No directory found at this path', path);
 }
 
 /// An error of reading a body file, within the decryption of the body.

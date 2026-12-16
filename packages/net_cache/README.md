@@ -163,8 +163,9 @@ returned. One that starts during the call still gets nothing that the
 previous user stored: it waits for the call to remove that before it
 reads the store, for `responseTimeout` + `idleTimeout` at most. After
 that time, it reads nothing of the store and goes to the network, and its
-response is stored as usual. `peek` and `contains` wait in the same way,
-and find nothing after that time.
+response is stored as usual. `peek`, `contains`, `entries` and
+`storedHeaders` (of an entry that holds only some of the headers) wait in
+the same way, and find nothing after that time.
 
 On the web, the browser keeps an HTTP cache of its own, which the call
 does not empty, and the tabs of a site share the database of an
@@ -188,7 +189,8 @@ What the call does:
   set, with their number, at the call and at each `flush` at which some
   are still there.
   The count that the call returns leaves them out, and so do `entries()`,
-  `removeWhere` and `remove` (`count()` and `totalBytes()` do not). A
+  `storedHeaders`, `removeWhere` and `remove` (`count()` and
+  `totalBytes()` do not). A
   response that the cache stores for the same request (for the next
   user), or a `put` for its key, takes the place of one of them. When
   they cannot be listed, no stored response of an authorized request is
@@ -1318,8 +1320,10 @@ operations throw what opening threw (a
 so `onError` gets those errors during the call too, and `clear` throws
 what the clear of the store throws, as it does for any store.
 
-When the store cannot take the directory (another store still holds it),
-or cannot delete its index file or the file that describes the part of an
+When the store cannot take the directory (another store still holds it,
+or there is no directory at its path then, as on storage that is not
+mounted: it can come back with what earlier runs stored there), or cannot
+delete its index file or the file that describes the part of an
 interrupted download, that does not make the call throw: the `onError` of
 the cache gets a `NetCacheStoreException` whose `incompleteClear` is set.
 The store tries again at the next `clearAuthorized` or `clear`, and when
@@ -1358,12 +1362,22 @@ reads is deleted when the reader has read it or let go of it, with no
 warning. If the app ends before that, the file stays, and a later run
 does not find it as a response.
 
-`isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns
-false for all of these stores, and does not throw. When the `onError` of
-the cache gets an error with `incompleteClear` during a sign-out, the app
-has to note, in storage of its own that outlasts a restart, that the
-sign-out did not reach what earlier runs stored, and to call
-`clearAuthorized` at the next start, before it sends a request.
+`isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns false
+for all of these stores, and does not throw. When the `onError` of the
+cache gets an error with `incompleteClear` during a sign-out, the app has
+to note, in storage of its own that outlasts a restart, that the sign-out
+did not reach what earlier runs stored, and to call `clearAuthorized` at
+the next start, before it sends a request. A store that could not open its
+directory gives that error at each sign-out while there is no directory at
+its path, since it cannot tell whether one comes back with what earlier
+runs stored: the call of `clearAuthorized` at the next start is all it
+takes. A `removeWhere` with `forSignOut` tells the `onError` of the cache
+of such a failure only when its test matched an entry that the store holds
+in this run (none of what earlier runs stored, for these stores); the
+`onError` of the store gets it when the store closes. And
+`clearAuthorized` does not remove what such a call is for: when a sign-out
+uses one, note it as well when `isDiskAvailable()` is false after it, and
+call it again at the next start with the same test (or call `clear`).
 
 All of this goes through `CacheStore.beforeClear`, which the cache calls
 on its store. A store of your own that wraps a `DiskStore` or an

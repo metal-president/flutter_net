@@ -3373,10 +3373,21 @@ class NetCache {
 
   /// All stored response headers of [entry] (the entries of [entries] may
   /// hold only some, see [CacheEntry.hasAllHeaders]), or null when it is
-  /// gone.
+  /// gone, or when the cache does not return it (a response that a
+  /// sign-out could not remove, or one that a [removeWhere] with
+  /// `forSignOut` is for, see [entries]). During a [clearAuthorized] or a
+  /// [clear], waits for its removal first, as [peek] does, for
+  /// [responseTimeout] + [idleTimeout] at most, and returns null after that
+  /// time. An [entry] that holds all of them gives them at once.
   Future<Map<String, String>?> storedHeaders(CacheEntry entry) async {
     _checkOpen();
     if (entry.hasAllHeaders) return entry.headers;
+    // Nothing of a user who signs out meanwhile is read (see
+    // _afterRemovals): nothing, when that does not end in time.
+    final ended = _removals.isEmpty || await _removalsEnded();
+    // The cache may have closed meanwhile.
+    _checkOpen();
+    if (!ended || _isLeftover(entry)) return null;
     return _guardStore(() => _store.readHeaders(entry), null, 'read the cache');
   }
 
@@ -3388,11 +3399,20 @@ class NetCache {
   /// entries the garbage collector may still pause the isolate for
   /// several milliseconds. Use [count] for the number alone, and
   /// [remove], [removeWhere] or [clearAuthorized] to remove entries.
+  ///
+  /// During a [clearAuthorized] or a [clear], waits for its removal first,
+  /// as [peek] does, for [responseTimeout] + [idleTimeout] at most, and
+  /// returns none after that time.
   Future<List<CacheEntry>> entries() async {
     _checkOpen();
     await _afterCommits('entries');
+    // Nothing of a user who signs out meanwhile is listed (see
+    // _afterRemovals): nothing at all, when that does not end in time (a
+    // clear removes the entries of requests without credentials too).
+    final ended = _removals.isEmpty || await _removalsEnded();
     // The cache may have closed meanwhile.
     _checkOpen();
+    if (!ended) return [];
     return _withoutLeftovers(await _store.entries());
   }
 
@@ -4254,8 +4274,9 @@ class NetCache {
   /// Signing out in the README). A request made during the call waits
   /// for the removal before it reads the store, for [responseTimeout] +
   /// [idleTimeout] at most; after that time, it reads nothing of the
-  /// store and goes to the network. [peek] and [contains] wait in the same
-  /// way, and find nothing after that time.
+  /// store and goes to the network. [peek], [contains], [entries] and
+  /// [storedHeaders] (of an entry that holds only some of the headers)
+  /// wait in the same way, and find nothing after that time.
   ///
   /// A body of such a request that is being downloaded, or that was read
   /// and is not stored yet, is no longer written from this call on, and

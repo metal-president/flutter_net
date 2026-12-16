@@ -1,7 +1,7 @@
-// A request (and a peek) that comes while a sign-out removes the
-// responses of the user before waits for that removal before it reads
-// the store, for `responseTimeout` + `idleTimeout` at most: after that, it
-// reads nothing of the store, and goes to the network.
+// A request (and a peek, or entries()) that comes while a sign-out
+// removes the responses of the user before waits for that removal before
+// it reads the store, for `responseTimeout` + `idleTimeout` at most: after
+// that, it reads nothing of the store, and goes to the network.
 import 'dart:async';
 
 import 'package:net_cache/net_cache.dart';
@@ -29,8 +29,16 @@ final class _Gated extends CacheStore {
   Future<List<CacheEntry>> variants(String key) => inner.variants(key);
   @override
   Future<CacheEntry?> get(String id) => inner.get(id);
+
+  /// Whether [entries] holds the indexed headers only, as those of a
+  /// `DiskStore` do.
+  bool partialHeaders = false;
+
   @override
-  Future<List<CacheEntry>> entries() => inner.entries();
+  Future<List<CacheEntry>> entries() async => [
+    for (final entry in await inner.entries())
+      partialHeaders ? entry.copyWith(hasAllHeaders: false) : entry,
+  ];
   @override
   Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
   @override
@@ -39,10 +47,15 @@ final class _Gated extends CacheStore {
   Future<void> update(CacheEntry entry) => inner.update(entry);
   @override
   Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  /// Whether [remove] fails.
+  bool refuseRemoves = false;
+
   @override
   Future<void> remove(String id) async {
     if (!reached.isCompleted) reached.complete();
     await gate?.future;
+    if (refuseRemoves) throw StateError('refused');
     await inner.remove(id);
   }
 
@@ -187,6 +200,105 @@ void main() {
       store.gate!.complete();
       await call;
     });
+
+    test('$name: entries() in the same turn as the call lists nothing of '
+        'the user before', () async {
+      cache = open();
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      expect(await cache.entries(), hasLength(1));
+      final call = clear ? cache.clear() : cache.clearAuthorized();
+      final listed = cache.entries();
+      expect(await listed, isEmpty);
+      await call;
+    });
+
+    test('$name: entries() while the call removes waits for it, and lists '
+        'nothing of the user before then', () async {
+      cache = open();
+      // A response of a request without credentials, which a clear
+      // removes too.
+      final public = Uri.parse('https://example.com/public');
+      expect((await cache.get(public)).body, 'of nobody');
+      final call = await signingOut(cache, clear: clear);
+      var listed = false;
+      final entries = cache.entries().whenComplete(() => listed = true);
+      await pumpEventQueue();
+      expect(listed, isFalse);
+      store.gate!.complete();
+      expect(
+        [for (final entry in await entries) entry.key],
+        [if (!clear) '$public'],
+      );
+      await call;
+    });
+
+    test('$name: storedHeaders() of an entry listed before the call waits '
+        'for it, and finds nothing of the user before then', () async {
+      cache = open();
+      store.partialHeaders = true;
+      // A response of a request without credentials, which a clear
+      // removes too.
+      final public = Uri.parse('https://example.com/public');
+      expect((await cache.get(public)).body, 'of nobody');
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final listed = {
+        for (final entry in await cache.entries()) entry.key: entry,
+      };
+      final entry = listed['$_url']!;
+      expect(entry.hasAllHeaders, isFalse);
+      expect(await cache.storedHeaders(entry), isNotNull);
+      final call = await signingOut(cache, clear: clear);
+      var read = false;
+      final headers = cache
+          .storedHeaders(entry)
+          .whenComplete(() => read = true);
+      final publicHeaders = cache.storedHeaders(listed['$public']!);
+      await pumpEventQueue();
+      expect(read, isFalse);
+      store.gate!.complete();
+      expect(await headers, isNull);
+      expect(await publicHeaders, clear ? isNull : isNotNull);
+      await call;
+    });
+
+    test('$name: storedHeaders() of an entry that holds all of them gives '
+        'them at once', () async {
+      cache = open();
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final entry = (await cache.entries()).single;
+      expect(entry.hasAllHeaders, isTrue);
+      final call = await signingOut(cache, clear: clear);
+      // The removal still waits at the gate.
+      expect(await cache.storedHeaders(entry), entry.headers);
+      store.gate!.complete();
+      await call;
+    });
+
+    test('$name: storedHeaders() that waits longer than the limit finds '
+        'nothing', () async {
+      cache = open(limit: const Duration(milliseconds: 200));
+      store.partialHeaders = true;
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final entry = (await cache.entries()).single;
+      final call = await signingOut(cache, clear: clear);
+      expect(await cache.storedHeaders(entry), isNull);
+      store.gate!.complete();
+      await call;
+    });
+
+    test('$name: entries() that waits longer than the limit lists '
+        'nothing', () async {
+      cache = open(limit: const Duration(milliseconds: 200));
+      final call = await signingOut(cache, clear: clear);
+      expect(await cache.entries(), isEmpty);
+      store.gate!.complete();
+      await call;
+      expect(errors, isEmpty);
+    });
   }
 
   test('a request aborted while it waits fails as cancelled, and the '
@@ -205,24 +317,64 @@ void main() {
     expect(errors, isEmpty);
   });
 
-  test('a close while a request and a peek wait ends both at once, also '
-      'while the removal goes on, and returns', () async {
+  test('a close while a request, a peek, entries() and storedHeaders() '
+      'wait ends them at once, also while the removal goes on, and '
+      'returns', () async {
     cache = open();
+    store.partialHeaders = true;
+    expect(await body(cache, headers: _a), 'of Bearer A');
+    await cache.flush();
+    final entry = (await cache.entries()).single;
     final call = await signingOut(cache);
     final asked = expectLater(
       cache.get(_url, headers: _b),
       throwsA(isA<NetCacheCancelledException>()),
     );
     final peeked = expectLater(cache.peek(_url), throwsStateError);
+    final listed = expectLater(cache.entries(), throwsStateError);
+    final read = expectLater(cache.storedHeaders(entry), throwsStateError);
     await pumpEventQueue();
     final closing = cache.close();
-    // The store still removes: neither waits for it.
+    // The store still removes: none of them waits for it.
     await asked.timeout(const Duration(seconds: 2));
     await peeked.timeout(const Duration(seconds: 2));
+    await listed.timeout(const Duration(seconds: 2));
+    await read.timeout(const Duration(seconds: 2));
     store.gate!.complete();
     store.gate = null;
     await closing;
     await call;
+  });
+
+  group('storedHeaders() of an entry listed before finds nothing of what '
+      'the cache does not return', () {
+    test('a response that a sign-out could not remove', () async {
+      cache = open();
+      store.partialHeaders = true;
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final entry = (await cache.entries()).single;
+      store.refuseRemoves = true;
+      await cache.clearAuthorized();
+      expect(errors, isNotEmpty);
+      expect(await cache.peek(_url), isNull);
+      expect(await cache.storedHeaders(entry), isNull);
+    });
+
+    test('a response that a removal for a sign-out removes, while it '
+        'runs', () async {
+      cache = open();
+      store.partialHeaders = true;
+      expect(await body(cache, headers: _a), 'of Bearer A');
+      await cache.flush();
+      final entry = (await cache.entries()).single;
+      store.gate = Completer<void>();
+      final call = cache.removeWhere((_) => true, forSignOut: true);
+      await store.reached.future;
+      expect(await cache.storedHeaders(entry), isNull);
+      store.gate!.complete();
+      expect(await call, 1);
+    });
   });
 
   test('a request without a sign-out does not wait', () async {
