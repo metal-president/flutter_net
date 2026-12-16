@@ -235,6 +235,80 @@ void main() {
     });
   }
 
+  test('a flush writes and syncs the index before it waits for a read that '
+      'was let go', () async {
+    final s = store();
+    final entry = await put(s, 'a');
+    await s.flush();
+    final hold = holdClosing();
+    addTearDown(hold.release);
+    final reading = await startRead(s, entry);
+    unawaited(reading.cancel());
+    await s.remove(entry.id);
+    // The warnings logged when the index is synced: none yet.
+    final atSync = <int>[];
+    DiskStore.debugBeforeFileOperation = (operation, path) async {
+      if (operation == 'sync') atSync.add(warnings().length);
+    };
+    addTearDown(() => DiskStore.debugBeforeFileOperation = null);
+    final watch = Stopwatch()..start();
+    await s.flush();
+    expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 1)));
+    expect(atSync, [0]);
+    expect(warnings(), [contains('flush did not wait longer than 1 s')]);
+    hold.release();
+    await s.close();
+  });
+
+  test('a sign-out whose flush waits for a read that was let go lets its '
+      'mark go, also when a response is stored during that wait', () async {
+    final s = store();
+    final entry = await put(s, 'a');
+    await s.flush();
+    final hold = holdClosing();
+    addTearDown(hold.release);
+    final reading = await startRead(s, entry);
+    unawaited(reading.cancel());
+    await s.beforeClear(CacheClearScope.authorized);
+    final mark = File(
+      '${root.path}${Platform.pathSeparator}cache'
+      '${Platform.pathSeparator}pending-clear',
+    );
+    expect(mark.existsSync(), isTrue);
+    await s.remove(entry.id);
+    final flushing = s.flush();
+    // Within the wait: the index is written and synced by now.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    await put(s, 'b');
+    hold.release();
+    await flushing;
+    await s.clearsDone();
+    expect(mark.existsSync(), isFalse);
+    await s.close();
+  });
+
+  test('a flush of a store that moved to memory waits for a read that was '
+      'let go, and deletes the file of the store that it used', () async {
+    final s = store();
+    final entry = await put(s, 'a');
+    await s.flush();
+    final file = s.fileOf(entry)!;
+    final hold = holdClosing();
+    addTearDown(hold.release);
+    final reading = await startRead(s, entry);
+    unawaited(reading.cancel());
+    // The store deletes the files that it wrote there, once no read uses
+    // them.
+    await s.debugTakenByAnotherStore();
+    expect(file.existsSync(), isTrue);
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 300), hold.release),
+    );
+    await s.flush();
+    expect(file.existsSync(), isFalse);
+    await s.close();
+  });
+
   test('close leaves the file of an entry that was not removed, also when '
       'a read of it that was let go did not end', () async {
     var s = store();

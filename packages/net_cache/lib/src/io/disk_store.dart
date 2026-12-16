@@ -4941,11 +4941,24 @@ final class DiskStore extends CacheStore {
     return _fallback == null ? _entries.memoryBytes : 0;
   }
 
+  /// Writes what is pending to the index and syncs it, as
+  /// [CacheStore.flush] does; then waits for the reads that were let go to
+  /// give their files back, 1 second at most (see [close]); then deletes
+  /// the files that wait to be deleted, and tries again those whose
+  /// delete failed.
+  ///
+  /// A store that left its directory while it ran (see [fallbackToMemory])
+  /// tries again here to delete the files of its own that it could not
+  /// delete there. Unlike a removal that it cannot write, it does not
+  /// throw when some of them are still left: it logs one warning with
+  /// their number, and the next `clearAuthorized` or `clear` of the cache
+  /// (of a shared cache, `clear`) tells them with
+  /// [NetCacheStoreException.incompleteClear].
   @override
   Future<void> flush() async {
     await _ensureReady();
-    await _waitForReadsLetGo('flush');
     if (_fallback != null) {
+      await _waitForReadsLetGo('flush');
       // Nothing to write in memory. The files that this store wrote in
       // the directory it left are deleted in the background: gone when
       // this returns, as after a flush to the directory. Those that could
@@ -4964,14 +4977,34 @@ final class DiskStore extends CacheStore {
     final waiting = _flushTimer != null;
     _flushTimer?.cancel();
     _flushTimer = null;
+    var written = false;
     try {
       await _flushRestoring();
+      written = true;
     } finally {
       // When this flush could not do what that one was for, the store
       // has its flush again: after the flush that followed the longest
       // interval none is started (see _flushAgainLater), and the one
       // that waited would be lost.
       if (waiting && _flushIsOwed) _scheduleFlush();
+      // After the index is written and synced, which an app that goes to
+      // the background needs before the system may stop it: the files
+      // that reads let go still used are deleted once those reads give
+      // them back.
+      await _waitForReadsLetGo('flush');
+      // While the mark of a removal waits to go (see _unmarkIfDone): what
+      // reached the store during that wait is written too, as when the
+      // wait came first, so that the mark does not stay for it.
+      if (written &&
+          _marked != null &&
+          _pendingRecords.isNotEmpty &&
+          _fallback == null) {
+        try {
+          await _flushPending(sync: true, compact: false);
+        } on Object catch (error, stack) {
+          _report(error, stack);
+        }
+      }
       // Also when the index could not be written: the files of removed
       // entries are gone when this returns or throws (what a sign-out
       // relies on, see NetCache.clearAuthorized), unless they cannot be
@@ -5042,10 +5075,11 @@ final class DiskStore extends CacheStore {
   /// The file of an entry removed while a read uses it is deleted when the
   /// read ends. A read that was let go before its end (its stream
   /// cancelled, by the app or by a cache that closes) closes its file a
-  /// moment later, later on Windows: close, like [flush] and [clear],
-  /// waits for that, 1 second at most, with a warning in the log past it,
-  /// but not for the read of an encrypted body that still waits for a file
-  /// slot (see [maxOpenFiles]). Past the wait, and for such a read, close
+  /// moment later, later on Windows: close, like [flush] (once it has
+  /// written the index) and [clear], waits for that, 1 second at most,
+  /// with a warning in the log past it, but not for the read of an
+  /// encrypted body that still waits for a file slot (see
+  /// [maxOpenFiles]). Past the wait, and for such a read, close
   /// deletes the file all the same on platforms other than Windows (unless
   /// something else still uses it); on Windows the file stays until the
   /// store is opened next.

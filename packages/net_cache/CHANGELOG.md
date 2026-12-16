@@ -384,7 +384,9 @@
   most for the reads of bodies whose streams were cancelled before their
   end to close their files (see Fixes). A read that goes on is not
   waited for, nor the read of an encrypted body that still waits for a
-  file slot.
+  file slot. A `flush` waits for them once it has written and synced the
+  index, so that the wait does not hold back what an app that goes to
+  the background flushes.
 
 ### Changes
 
