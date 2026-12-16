@@ -345,6 +345,52 @@ void main() {
     expect(await stored(cache, _open), 'of anyone');
   });
 
+  test('a put in progress at a clear of everything elsewhere that could '
+      'not remove all stores its entry, as at a clear: while the cache '
+      'keeps that removal, and once it ended', () async {
+    final cache = open();
+    await storeBoth(cache);
+    final up = [
+      Uri.parse('https://example.com/up'),
+      Uri.parse('https://example.com/up-2'),
+    ];
+    final bodies = [
+      StreamController<List<int>>(),
+      StreamController<List<int>>(),
+    ];
+    final putting = [
+      for (var i = 0; i < 2; i++)
+        cache.putStream(
+          up[i],
+          bodies[i].stream,
+          freshFor: const Duration(hours: 1),
+        ),
+    ];
+    await pumpEventQueue();
+    store.refuseRemovals = true;
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    store.refuseRemovals = false;
+    // While the cache keeps the removal: stored (and removed with the rest
+    // at the next flush, as what the cache listed before).
+    bodies[0].add([1, 2, 3]);
+    await bodies[0].close();
+    final first = await putting[0];
+    expect(first.isStored, isTrue);
+    expect(first.notStoredReason, isNull);
+    await cache.flush();
+    // Once it ended (and the cache keeps nothing of it for puts).
+    expect(cache.debugTestsForPuts, 0);
+    bodies[1].add([1, 2, 3]);
+    await bodies[1].close();
+    final second = await putting[1];
+    expect(second.isStored, isTrue);
+    expect(second.notStoredReason, isNull);
+    final response = await cache.get(up[1], policy: CachePolicy.cacheOnly);
+    expect(response.statusCode, 200);
+    expect(response.bodyBytes, [1, 2, 3]);
+  });
+
   test('what a clear of everything elsewhere could not remove is told as '
       'such when a flush and close try again: no mark of it was '
       'written', () async {

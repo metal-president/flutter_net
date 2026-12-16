@@ -337,10 +337,73 @@ void main() {
       await Directory(at('index')).create();
       await place('data/notes.txt');
       final s = store();
-      await expectLater(s.entries(), throwsA(refusal('data')));
+      await expectLater(s.entries(), throwsA(refusal('index')));
       await s.close();
       expect(await filesIn('data'), ['data/notes.txt']);
     });
+
+    for (final (fallbackToMemory, link) in [
+      (false, false),
+      (true, false),
+      (false, true),
+    ]) {
+      test('with only ${link ? 'a link' : 'a folder'} named index, is not '
+          'opened, says to move it away, and its sign-out and close tell '
+          'nothing else and delete nothing there (fallbackToMemory: '
+          '$fallbackToMemory)', () async {
+        final elsewhere = await Directory.systemTemp.createTemp(
+          'net_cache_foreign_link',
+        );
+        addTearDown(() => elsewhere.delete(recursive: true));
+        final target = File(
+          '${elsewhere.path}${Platform.pathSeparator}page.html',
+        );
+        if (link) {
+          await target.writeAsString('kept');
+          await Link(at('index')).create(target.path);
+        } else {
+          await place('index/page.html');
+        }
+        await place('notes.txt');
+        final errors = <Object>[];
+        final s = store(fallbackToMemory: fallbackToMemory, errors: errors);
+        final cacheErrors = <Object>[];
+        final cache = NetCache(
+          store: s,
+          logLevel: LogLevel.none,
+          onError: (error, _) => cacheErrors.add(error),
+        );
+        expect(await cache.clearAuthorized(), 0);
+        await cache.close();
+        // One error: the cache's, or with fallbackToMemory the store's.
+        expect(
+          [...errors, ...cacheErrors],
+          allOf(
+            hasLength(1),
+            everyElement(
+              isA<NetCacheStoreException>()
+                  .having((e) => e.incompleteClear, 'incompleteClear', isNull)
+                  .having(
+                    (e) => e.message,
+                    'message',
+                    allOf(
+                      contains('"index" in it is not a file'),
+                      contains('move "index" away'),
+                      contains('Nothing there was deleted'),
+                    ),
+                  ),
+            ),
+          ),
+        );
+        if (link) {
+          expect(await Link(at('index')).target(), target.path);
+          expect(await target.readAsString(), 'kept');
+        } else {
+          expect(await filesIn('index'), ['index/page.html']);
+        }
+        expect(File(at('notes.txt')).existsSync(), isTrue);
+      }, skip: link && Platform.isWindows ? 'A link needs rights there' : null);
+    }
 
     test('a sign-out keeps the files of other names in the folder of parts, '
         "and deletes the store's", () async {

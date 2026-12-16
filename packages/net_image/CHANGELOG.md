@@ -127,7 +127,9 @@
   none: it loads with its own headers. Before, the screen of the next
   user, made while a widget of the user who signed out loaded again
   without credentials (the app had cleared them), could show the 401 or
-  403 of that load until it was loaded again.
+  403 of that load until it was loaded again. One made while the
+  `headersBuilder` of that load has not returned yet still shares it,
+  and may get its error.
 - `NetImage.configure` takes `onCacheError`, called with the errors of
   the default caches that fail no load: those that their `NetCache` gives
   its `onError`, and those that the store of the default disk cache gives

@@ -428,6 +428,18 @@ class NetCache {
   /// one.
   int _signOutTestsKept = 0;
 
+  /// The puts in progress, by the value of [_signOutTestsKept] when each
+  /// was called (see [_storedAt]): how many there are of each.
+  final _putsByKeptAt = <int, int>{};
+
+  /// Tests that went from [_signOutTests] (see [_SignOutTest.gone]) while
+  /// a put called before them was still in progress: such a put stores
+  /// nothing that one of them matches (see [_putSignedOut]), also after a
+  /// [clear] that worked. Each goes once no put called before it is in
+  /// progress. Not those of a clear in another tab
+  /// ([_SignOutTest.elsewhere]).
+  final _testsForPuts = <_SignOutTest>[];
+
   /// Whether [close] told [onError] that it did not wait longer for the
   /// removal with the tests in [_signOutTests]: their removals tell
   /// nothing more.
@@ -470,10 +482,9 @@ class NetCache {
   /// at close: it did not wait longer for it) or after one left something
   /// (see [_signOutRemovalLeft]). (A `DiskStore` keeps the mark of a
   /// [clear] that failed until it emptied its entries.) Not once [close]
-  /// began to close the
-  /// store: that store is asked nothing more (a sign-out whose write of
-  /// the store ends after that; [close] told the store before it closed
-  /// it, or did not, when its limit was over).
+  /// began to close the store: that store is asked nothing more (a
+  /// sign-out whose write of the store ends after that; [close] told the
+  /// store before it closed it, or did not, when its limit was over).
   Future<void> _clearsMayBeDone({bool closing = false}) async {
     if (_storeClosing) return;
     if (!closing && _clearsRunning > 0) return;
@@ -518,6 +529,47 @@ class NetCache {
     for (final test in _signOutTests) {
       if (keptAt < test.number) test.storedMeanwhile.add(id);
     }
+  }
+
+  /// Whether a put called before the test with [number] was kept is still
+  /// in progress.
+  bool _putBefore(int number) =>
+      _putsByKeptAt.keys.any((keptAt) => keptAt < number);
+
+  /// Lets [test] go, once it left nothing that it matched (see
+  /// [_SignOutTest.gone]); kept for the puts called before it that are
+  /// still in progress (see [_testsForPuts]).
+  void _letGo(_SignOutTest test) {
+    test.gone = true;
+    if (!test.elsewhere && _putBefore(test.number)) _testsForPuts.add(test);
+  }
+
+  /// Whether a put called when [_signOutTestsKept] was [keptAt] stores
+  /// [entry]: not when a removal for a sign-out called after it is for
+  /// [entry] (its test matches), whether that removal runs, left
+  /// something, or ended while the put was in progress, also when a
+  /// [clear] worked since. The put is of the user who signs out (see
+  /// [_storedAt]).
+  bool _putSignedOut(int keptAt, CacheEntry entry) {
+    for (final test in [..._signOutTests, ..._testsForPuts]) {
+      // Not that of a clear in another tab: a put in progress at a clear
+      // stores its entry (see clear).
+      if (test.elsewhere) continue;
+      if (keptAt < test.number && test.matches(entry)) return true;
+    }
+    return false;
+  }
+
+  /// Notes that a put called when [_signOutTestsKept] was [keptAt] ended
+  /// (see [_putsByKeptAt]).
+  void _putEnded(int keptAt) {
+    final left = _putsByKeptAt[keptAt]! - 1;
+    if (left == 0) {
+      _putsByKeptAt.remove(keptAt);
+    } else {
+      _putsByKeptAt[keptAt] = left;
+    }
+    _testsForPuts.removeWhere((test) => !_putBefore(test.number));
   }
 
   /// [_isLeftover] for the entry with [id].
@@ -3458,43 +3510,48 @@ class NetCache {
   /// The entries are tested a slice at a time, returning to the event loop
   /// between slices.
   ///
-  /// With [forSignOut], the removal is part of a sign-out: that of the
-  /// data that a layer over the cache stored itself for the user who signs
-  /// out, after [clearAuthorized] (as `NetImage.clearAuthorized` removes
-  /// the images that `NetImage.put` stored). Before it removes anything,
-  /// the cache has a store that marks removals on its storage (a
-  /// `DiskStore`) write the mark of a removal of all
-  /// ([CacheClearScope.all]), and the removal is written before this
-  /// returns. It removes too what a request or a [put] that began before
-  /// the call stores while it runs, and [test] matches. The mark goes once
-  /// the removal is written and nothing of it was left. When the removal
-  /// cannot end ([close] did not wait longer for it), or the store cannot
-  /// list, read or remove what [test] is to be given, [onError] gets a
-  /// [NetCacheStoreException] with
-  /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
-  /// once for the call, and the mark stays until a [clear] worked: if the
-  /// app ends before, the next start of the store empties it (the
-  /// responses of other users and requests too: the cache downloads them
-  /// again). A stored response that [test] matches is not returned while the
-  /// call runs, nor after it when it left something (on the web: in this
-  /// tab), unless the cache stored in its place a response whose request or
-  /// [put] began after the call started (that of the next user, for the
-  /// same request): the cache keeps [test], and the removal with it is
-  /// tried again at the next [flush],
-  /// [clearAuthorized], call with [forSignOut] and [close], until one leaves
-  /// nothing that [test] matches, or a [clear] works. [test] is called at
-  /// each read of the cache while the call runs and while the cache keeps
-  /// it: keep it quick and free of side effects (one that throws counts as
-  /// matching). What is still left at a [flush], [clearAuthorized] or
-  /// [close] is told to [onError] as such an error again. When the mark
-  /// cannot be written and [test] matched an entry, [onError] gets such an
-  /// error too, and the removal goes on: if the app ends before it is
-  /// written, the next start may find what it removed. An
-  /// `IndexedDbStore` marks nothing: it keeps what such a removal did not
-  /// remove (call this again then); one that works in memory (see
-  /// `IndexedDbStore.beforeClear`) empties its database before the removal
-  /// and tells the stores of the other tabs a clear of all, as a [clear]
-  /// does, so that those tabs empty their caches too.
+  /// With [forSignOut], the removal is part of a sign-out: that of the data
+  /// that a layer over the cache stored itself for the user who signs out,
+  /// after [clearAuthorized] (as `NetImage.clearAuthorized` removes the images
+  /// that `NetImage.put` stored). Before it removes anything, the cache has a
+  /// store that marks removals on its storage (a `DiskStore`) write the mark of
+  /// a removal of all ([CacheClearScope.all]), and the removal is written
+  /// before this returns. A [put] called before the call stores nothing that
+  /// [test] matches, also when it ends after the call returned or after a
+  /// [clear]; a request that began before the call is removed when its response
+  /// is stored while the call removes what [test] matches, but not when it is
+  /// stored later, while the call writes the store at its end or after it
+  /// returned (the responses of authorized requests are not stored once
+  /// [clearAuthorized] was called: call it first). The mark goes once the
+  /// removal is written and nothing of it was left. When the removal cannot end
+  /// ([close] did not wait longer for it), or the store cannot list, read or
+  /// remove what [test] is to be given, [onError] gets a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear] set
+  /// to [CacheClearScope.all], once for the call, and the mark stays until a
+  /// [clear] worked: if the app ends before, the next start of the store
+  /// empties it (the responses of other users and requests too: the cache
+  /// downloads them again). A stored response that [test] matches is not
+  /// returned while the call runs (but for such a response of a request, stored
+  /// while the call writes the store at its end), nor after it when it left
+  /// something (on the web: in this tab), unless the cache stored in its place
+  /// a response whose request or [put] began after the call started (that of
+  /// the next user, for the same request): the cache keeps [test], and the
+  /// removal with it is tried again at the next [flush], [clearAuthorized],
+  /// call with [forSignOut] and [close], until one leaves nothing that [test]
+  /// matches, or a [clear] works. [test] is called at each read of the cache
+  /// while the call runs and while the cache keeps it: keep it quick and free
+  /// of side effects (one that throws counts as matching; when it throws during
+  /// the call, the caller gets that error, and the cache keeps [test] as when
+  /// the call left something). What is still left at a [flush],
+  /// [clearAuthorized] or [close] is told to [onError] as such an error again.
+  /// When the mark cannot be written and [test] matched an entry, [onError]
+  /// gets such an error too, and the removal goes on: if the app ends before it
+  /// is written, the next start may find what it removed. An `IndexedDbStore`
+  /// marks nothing: it keeps what such a removal did not remove (call this
+  /// again then); one that works in memory (see `IndexedDbStore.beforeClear`)
+  /// empties its database before the removal and tells the stores of the other
+  /// tabs a clear of all, as a [clear] does, so that those tabs empty their
+  /// caches too.
   Future<int> removeWhere(
     bool Function(CacheEntry entry) test, {
     bool forSignOut = false,
@@ -3526,6 +3583,7 @@ class NetCache {
       // one.
       final again = _SignOutRemoval();
       final failures = _SignOutRemoval();
+      var threw = false;
       try {
         // Under the lock, as before the removals of a sign-out.
         before = await _writeLock.run(() => _beforeClear(CacheClearScope.all));
@@ -3544,11 +3602,14 @@ class NetCache {
             !_storeClosing);
         removed = count;
       } on Object {
-        // [test] threw: the caller gets it, and the mark stays.
+        // [test] threw: the caller gets it, and the mark stays. The test
+        // stays too, and matches what it throws for (see
+        // _SignOutTest.matches).
+        threw = true;
         _signOutRemovalLeft = true;
         rethrow;
       } finally {
-        _endSignOutTest(kept, left: failures.any);
+        _endSignOutTest(kept, left: failures.any || threw);
       }
       // Written before this returns, as the removal of a sign-out.
       if (!_storeClosing) {
@@ -3590,9 +3651,9 @@ class NetCache {
         ? '$kept; the mark of the removal stays until a clear of the cache '
               'works: a store that marks removals empties itself when it is '
               'opened next'
-        : '$kept; the mark of the removal could not be written: the store '
-              'may return them when it is opened next (call removeWhere '
-              'again then, or clear the cache)';
+        : '$kept; the store failed before the removal, so that its mark '
+              'may not be written: the store may return them when it is '
+              'opened next (call removeWhere again then, or clear the cache)';
     _reportError(
       NetCacheStoreException.incompleteClear(
         'At a removal for a sign-out (removeWhere with forSignOut), '
@@ -3615,7 +3676,7 @@ class NetCache {
       _signOutRemovalLeft = true;
       return;
     }
-    if (_signOutTests.remove(test)) test.gone = true;
+    if (_signOutTests.remove(test)) _letGo(test);
     if (_signOutTests.isEmpty) _storedAt.clear();
   }
 
@@ -3663,7 +3724,8 @@ class NetCache {
     }
     final mark = tests.any((test) => test.elsewhere)
         ? 'no mark of the removal was written'
-        : 'the mark of the removal was not written';
+        : 'the mark of the removal may not be written (the store failed '
+              'before the removal)';
     return '$what, and $mark: the store may return them when it is opened '
         'next (clear the cache then)';
   }
@@ -3746,7 +3808,7 @@ class NetCache {
     if (failures.cut || _storeClosing) return;
     _signOutTests.removeWhere((test) {
       if (!tests.contains(test) || left.contains(test)) return false;
-      test.gone = true;
+      _letGo(test);
       return true;
     });
     if (_signOutTests.isEmpty) _storedAt.clear();
@@ -4481,16 +4543,16 @@ class NetCache {
   }
 
   /// Forgets what sign-outs could not remove, once a [clear] emptied the
-  /// store.
+  /// store (but for the puts called before them, see [_testsForPuts]).
   void _forgetLeftovers() {
     _leftovers.clear();
     _leftoverPartials.clear();
     _leftoversOverflowed = false;
     _authorizedUnreliable = false;
+    // Kept for the puts called before them still (see _testsForPuts):
+    // those are of the user who signed out, also after the clear.
     for (final test in _signOutTests) {
-      test
-        ..gone = true
-        ..storedMeanwhile.clear();
+      _letGo(test..storedMeanwhile.clear());
     }
     _signOutTests.clear();
     _storedAt.clear();
@@ -4785,6 +4847,12 @@ class NetCache {
   @visibleForTesting
   int get debugLeftovers => _leftovers.length + _leftoverPartials.length;
 
+  /// How many tests of removals for a sign-out that ended the cache keeps
+  /// for the puts called before them (see [_testsForPuts]).
+  @internal
+  @visibleForTesting
+  int get debugTestsForPuts => _testsForPuts.length;
+
   /// How many of [_pendingCommits] are bodies of authorized requests, by
   /// cache key: [clearAuthorizedKeys] returns these keys too.
   final _pendingAuthorized = <String, int>{};
@@ -4989,8 +5057,9 @@ class NetCache {
   /// that ended before the clear and is not stored yet (see [flush]) is not
   /// stored either, nor is the part of an interrupted download kept to
   /// continue it. A [put] in progress stores its entry after the clear,
-  /// unless the entry has the mark of an authorized request (see [put]),
-  /// and so does a request that is not authorized and whose body is
+  /// unless the entry has the mark of an authorized request, or a removal
+  /// for a sign-out called after the put is for it (see [put]), and so
+  /// does a request that is not authorized and whose body is
   /// still arriving: its response is stored when it ends. Every file
   /// that `NetCacheFiles.getFile` returned is deleted, and a `getFile` of
   /// an authorized request in progress throws [NetCacheCancelledException]
@@ -5329,7 +5398,11 @@ class NetCache {
   /// then); with [AuthorizedStorage.memoryOnly] and a store other than a
   /// [MemoryStore], nor is one that took the mark only while this ran (a
   /// response of an authorized request for its key was stored meanwhile).
-  /// Without the mark, [clearAuthorized] leaves the entry.
+  /// Without the mark, [clearAuthorized] leaves the entry. Nor is an
+  /// entry stored, with or without the mark, that the test of a
+  /// [removeWhere] with `forSignOut` called after this was called matches
+  /// (also once that call returned, or a [clear] worked, while this runs):
+  /// it is of the user who signs out.
   ///
   /// It is stored as a [statusCode] (200) response with `Date` (now) and
   /// `Cache-Control: max-age` set to [freshFor] (whole seconds, rounded down);
@@ -5377,9 +5450,42 @@ class NetCache {
     // anything is awaited: a sign-out called after the put (also in the
     // same turn) is one of the user who put it. As for an authorized
     // request, a marked put is not stored for a user who signed out
-    // meanwhile; and see _storedAt.
+    // meanwhile; and see _storedAt and _putSignedOut.
     final generation = _authorizedGeneration;
     final keptAt = _signOutTestsKept;
+    _putsByKeptAt.update(keptAt, (count) => count + 1, ifAbsent: () => 1);
+    try {
+      return await _putStream(
+        target,
+        body,
+        freshFor: freshFor,
+        headers: headers,
+        statusCode: statusCode,
+        url: url,
+        fileExtension: fileExtension,
+        authorized: authorized,
+        generation: generation,
+        keptAt: keptAt,
+      );
+    } finally {
+      _putEnded(keptAt);
+    }
+  }
+
+  /// [putStream], called when [_authorizedGeneration] was [generation] and
+  /// [_signOutTestsKept] was [keptAt].
+  Future<CacheInfo> _putStream(
+    Object target,
+    Stream<List<int>> body, {
+    required Duration freshFor,
+    required Map<String, String>? headers,
+    required int statusCode,
+    required Uri? url,
+    required String? fileExtension,
+    required bool authorized,
+    required int generation,
+    required int keptAt,
+  }) async {
     await _afterCommits('put');
     // The cache may have closed meanwhile.
     _checkOpen();
@@ -5480,6 +5586,8 @@ class NetCache {
           if (_store is SplitStore) notStored = true;
         }
         if (marked && _authorizedGeneration != generation) notStored = true;
+        // Nor what a removal for a sign-out called after the put is for.
+        if (_putSignedOut(keptAt, entry)) notStored = true;
         if (notStored) {
           await _abortWriter(writer);
           return;

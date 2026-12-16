@@ -97,7 +97,9 @@ enum NotStoredReason {
   /// user signed out (`NetCache.clearAuthorized`, or `NetCache.clear`)
   /// after the request was sent and before its response arrived. For
   /// `NetCache.put` and `NetCache.putStream`: an entry with the mark of an
-  /// authorized request, in the same cases (see `NetCache.put`).
+  /// authorized request, in the same cases, and an entry that a removal for
+  /// a sign-out (`NetCache.removeWhere` with `forSignOut`) called after the
+  /// put is for (see `NetCache.put`).
   authorized,
 
   /// The response has `Cache-Control: private`, and the cache is shared.
@@ -248,9 +250,10 @@ final class CacheInfo {
 
   /// Why a response from the network is not stored, when [isStored] is
   /// false and [source] is [CacheSource.network]; also why `NetCache.put`
-  /// or `NetCache.putStream` did not store an entry with the mark of an
-  /// authorized request ([NotStoredReason.authorized], with [source]
-  /// [CacheSource.cache]).
+  /// or `NetCache.putStream` did not store an entry
+  /// ([NotStoredReason.authorized], with [source] [CacheSource.cache]: one
+  /// with the mark of an authorized request, or one that a removal for a
+  /// sign-out called after the put is for).
   final NotStoredReason? notStoredReason;
 
   /// For a download that continues an interrupted one (see

@@ -358,7 +358,9 @@ Future<void> signOut() async {
   `headersBuilder` returned none: the screen of the next user, made while
   such a load is in progress, loads with its own headers and does not get
   that error (not with a `NetImageProvider` inside a `ResizeImage`: use
-  `resize:` of the provider instead).
+  `resize:` of the provider instead). One made while the
+  `headersBuilder` of that load has not returned yet (it waits to read a
+  token, for example) shares that load, and may get its error.
 - So an app that clears its credentials right after
   `await NetImage.clearAuthorized()`, before it awaits anything else, is
   safe too. One that awaits something else in between (a request to its
@@ -419,15 +421,17 @@ Future<void> signOut() async {
   it, also after the app started again (with `AuthorizedStorage.none`,
   such an image is not stored). Without the mark, `clearAuthorized()`
   removes it too when a widget or a provider that may send credentials
-  loaded it before the call (a call with `cache` removes it from that
-  cache only). What `clearAuthorized()` removes that way is written
-  before the call returns, unless the store can neither write its index
-  nor delete the files (see `clearAuthorized` of `NetCache`).
+  loaded it since the app started, before the call (a call with `cache`
+  removes it from that cache only). What `clearAuthorized()` removes
+  that way is written before the call returns, unless the store can
+  neither write its index nor delete the files (see `clearAuthorized` of
+  `NetCache`).
 - That leaves the images that the app stores with `NetImage.put` for a
   user before any request with credentials for their URL, and that no
-  such widget loads before the app starts again (one that finds the
-  image decoded, or shares the load of a widget without credentials,
-  does not count). Remove them when that user signs out: with
+  such widget loaded since the app started: `NetImage` keeps that record
+  in memory only, so a load before the app started again does not count,
+  nor does one that finds the image decoded, or shares the load of a
+  widget without credentials. Remove them when that user signs out: with
   `NetImage.evict` (with `cache:` for an image in a cache of your own),
   right after `clearAuthorized()`, once the credentials are replaced. A
   widget that still shows the image loads it again then, with what its

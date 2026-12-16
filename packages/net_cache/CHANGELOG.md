@@ -125,8 +125,10 @@
   app could continue that download, for the next user too.
 - A sign-out with a `DiskStore` that cannot delete the body files of the
   responses that it removes is told: `clearAuthorized` gives `onError`
-  one `incompleteClear`, with their number, and a `clear` gives the
-  `onError` of the store an `incompleteClear`. No entry names those
+  one `incompleteClear`, with their number (when the sign-out left
+  something else too, the report of that alone: the next start deletes
+  those files with the rest), and a `clear` gives the `onError` of the
+  store an `incompleteClear`. No entry names those
   files, so none of them is returned; the store tries again to delete
   them when the app calls `flush` and when it closes, and deletes them
   when it opens next. The count that `clearAuthorized` returns is that
@@ -297,26 +299,30 @@
   waits less for it, or not at all once it is done. Without it, the store
   opens at the first call that uses it, as before.
 - `removeWhere` takes `forSignOut`: the removal is part of a sign-out,
-  that of what a layer over the cache stored itself for the user who
-  signs out (`NetImage.clearAuthorized` removes so what `NetImage.put`
-  stored). The cache has a `DiskStore` mark a removal of all before it
-  (the file `pending-clear`), and the removal is written before the call
-  returns. It removes too what a request or a `put` that began before
-  the call stores while it runs, and the test matches. When it cannot
-  end (a `close` that does not wait longer for it), or the store cannot
-  list, read or remove the entries, `onError` gets one `incompleteClear`
-  with `CacheClearScope.all`, and the mark stays until a `clear` works:
-  the next start empties the store. What the test matches is not
-  returned while the call runs, nor after it when it left something (on
-  the web: in this tab), unless the cache stored in its place a response
-  whose request or `put` began after the call started (such as that of
-  the next user): the cache keeps the test, and the removal is tried
-  again at the next `flush`, sign-out (`clearAuthorized`, `removeWhere`
-  with `forSignOut`) and `close`, until nothing that the test matches is
-  left or a `clear` works. An `IndexedDbStore` that works in memory tells the other tabs
-  of the site a clear of all at such a removal, as at a `clear`. A
-  subclass of `NetCache` that overrides `removeWhere` has to add the
-  parameter.
+  that of what a layer over the cache stored itself for the user who signs
+  out (`NetImage.clearAuthorized` removes so what `NetImage.put` stored).
+  The cache has a `DiskStore` mark a removal of all before it (the file
+  `pending-clear`), and the removal is written before the call returns. A
+  `put` called before the call stores nothing that the test matches, also
+  when it ends after the call returned or after a `clear` (its `CacheInfo`
+  says `NotStoredReason.authorized`); a request that began before the call
+  is removed when its response is stored while the call removes, not when
+  it is stored later (while the call writes the store at its end, or after
+  it returned). When it cannot end (a `close` that does not wait longer
+  for it), or the store cannot list, read or remove the entries, `onError`
+  gets one `incompleteClear` with `CacheClearScope.all`, and the mark
+  stays until a `clear` works: the next start empties the store. What the
+  test matches is not returned while the call runs (but for such a
+  response of a request, stored while the call writes the store at its
+  end), nor after it when it left something (on the web: in this tab),
+  unless the cache stored in its place a response whose request or `put`
+  began after the call started (such as that of the next user): the cache
+  keeps the test, and the removal is tried again at the next `flush`,
+  sign-out (`clearAuthorized`, `removeWhere` with `forSignOut`) and
+  `close`, until nothing that the test matches is left or a `clear` works.
+  An `IndexedDbStore` that works in memory tells the other tabs of the
+  site a clear of all at such a removal, as at a `clear`. A subclass of
+  `NetCache` that overrides `removeWhere` has to add the parameter.
 
 ### Behaviour changes
 
@@ -424,8 +430,9 @@
   index, so that the wait does not hold back what an app that goes to
   the background flushes.
 - A `DiskStore` does not open a directory that no store has used (it has
-  no `index` file) when one of the folders that the store empties there
-  (`data`, `files`, `headers`, `partial`, `tmp`) is not a folder, or holds
+  no `index` file) when it holds an `index` that is not a file, or when
+  one of the folders that the store empties there (`data`, `files`,
+  `headers`, `partial`, `tmp`) is not a folder, or holds
   a folder or a file whose name is not of the forms of the store's files:
   its operations throw a `NetCacheStoreException` that names the folder
   (with, when it holds what is not the store's, how many such items there

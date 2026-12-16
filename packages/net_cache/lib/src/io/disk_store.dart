@@ -1102,10 +1102,11 @@ final class DiskStore extends CacheStore {
       await FileSystemEntity.type(_path('index'), followLinks: false) ==
       FileSystemEntityType.file;
 
-  /// What is wrong with the first of the folders that the store empties
-  /// when it opens ([_ownNames]) that is not a folder, or that holds a
-  /// folder or a file whose name is not of the forms of the store's files
-  /// (nor of those that a system writes in the folders that it shows, see
+  /// What is wrong with an "index" that is not a file, or with the first of
+  /// the folders that the store empties when it opens ([_ownNames]) that
+  /// is not a folder, or that holds a folder or a file whose name is not
+  /// of the forms of the store's files (nor of those that a system writes
+  /// in the folders that it shows, see
   /// [_isSystemFile]), with how many of them it holds and the name of one,
   /// and what the app can do about it; null when there is none. A
   /// directory that no store used (it has no index file) and has one is
@@ -1114,6 +1115,12 @@ final class DiskStore extends CacheStore {
   /// folders have these names. In one that a store used, the folders are
   /// the store's.
   Future<(String what, String fix)?> _foreignFolder() async {
+    // Called when no index file is there: an "index" that is not a file
+    // (a folder of the app, for example) is not the store's either.
+    if (await FileSystemEntity.type(_path('index'), followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return ('"index" in it is not a file', 'move "index" away');
+    }
     for (final MapEntry(key: name, value: form) in _ownNames.entries) {
       final path = _path(name);
       final type = await FileSystemEntity.type(path, followLinks: false);
@@ -4228,15 +4235,14 @@ final class DiskStore extends CacheStore {
   /// before that finds no index file and starts empty. It deletes no
   /// other file for that: not the lock or owner file.
   ///
-  /// When the directory cannot be taken, the mark cannot be written, or the
-  /// index file, a file of a partial body or an own file cannot be
-  /// deleted, this throws a
-  /// [NetCacheStoreException] with
+  /// When the directory cannot be taken, the mark cannot be written, or
+  /// the index file, a file of a partial body or an own file cannot be
+  /// deleted, this throws a [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [scope]: those
   /// responses (or those downloads) can be found again by a later run. The
-  /// store tries again at the next call of this method and when it closes
-  /// (a store that left its directory tries its own files again at each
-  /// [flush] as well).
+  /// store tries again at the next call of this method, and, but for the
+  /// mark, when it closes (a store that left its directory tries its own
+  /// files again at each [flush] as well).
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     _checkOpen();
@@ -4721,7 +4727,8 @@ final class DiskStore extends CacheStore {
       }
     }
 
-    await deleteRead(_path('index'));
+    // Not an "index" that is not a file (see _foreignFolder).
+    if (await _hasIndexFile()) await deleteRead(_path('index'));
     try {
       await for (final item in Directory(_path('partial')).list()) {
         if (item is File &&

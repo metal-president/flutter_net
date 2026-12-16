@@ -1156,14 +1156,15 @@ class NetImage extends StatefulWidget {
   /// [clearAuthorized] then removes it, also after the app started again;
   /// with `AuthorizedStorage.none`, it is not stored, and the [CacheInfo]
   /// that this returns says so. Without the mark, [clearAuthorized] removes
-  /// it once such a widget or provider got it from the cache, until the
-  /// call (a call with `cache` removes it from that cache only); one that
-  /// finds the image already decoded, or that shares the load of a widget
-  /// without credentials, loads nothing and does not count. An image that
-  /// the app stores for a user before any of that, and that no such widget
-  /// loads before the app starts again, stays: remove it when that user
-  /// signs out ([evict], with `cache` for a cache of the app's own), or
-  /// give each user's images a `cacheKey` of their own.
+  /// it once such a widget or provider got it from the cache since the app
+  /// started (a record kept in memory only), until the call (a call with
+  /// `cache` removes it from that cache only); one that finds the image
+  /// already decoded, or that shares the load of a widget without
+  /// credentials, loads nothing and does not count. An image that the app
+  /// stores for a user before any of that, and that no such widget loaded
+  /// since the app started, stays: remove it when that user signs out
+  /// ([evict], with `cache` for a cache of the app's own), or give each
+  /// user's images a `cacheKey` of their own.
   static Future<CacheInfo> put(
     String target,
     List<int> bytes, {

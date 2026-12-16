@@ -101,14 +101,14 @@ deletes from the folders that it uses there (`data`, `files`, `headers`,
 `partial`, `tmp`) the files that are not its own when it opens (in `tmp`
 and `files`, folders too), and at a clear all that `data` and `headers`
 hold and the files in `partial`. It does not use a directory that no store
-has used yet (it has no `index` file) when one of these folders is not a
-folder, or holds a folder or a file whose name is not of the forms of its
-files: it deletes nothing there, and its operations throw a
-`NetCacheStoreException` that names the folder (with, when it holds what
-is not the store's, how many such items there are and the name of one;
-with `fallbackToMemory`, the store works in memory). Give the store a
-directory of its own then, or empty that folder (or move away what is
-not a folder). The files that a
+has used yet (it has no `index` file) when it holds an `index` that is not
+a file, or when one of these folders is not a folder, or holds a folder or
+a file whose name is not of the forms of its files: it deletes nothing
+there, and its operations throw a `NetCacheStoreException` that names the
+folder (with, when it holds what is not the store's, how many such items
+there are and the name of one; with `fallbackToMemory`, the store works in
+memory). Give the store a directory of its own then, or empty that folder
+(or move away what is not a folder, or the `index`). The files that a
 system writes in the folders that it shows (`.DS_Store`, those whose names
 start with `._`, `Thumbs.db` and `desktop.ini`) do not count: the store
 deletes them as it deletes the other files there. In a Flutter app, use a
@@ -214,7 +214,10 @@ What the call does:
 - When a `DiskStore` cannot delete the body files of the responses that
   the call removed, the call does not throw either: `onError` gets one
   `NetCacheStoreException` whose `incompleteClear` is set, with their
-  number (after a `clear`, the `onError` of the store gets it). No entry
+  number (after a `clear`, the `onError` of the store gets it). When the
+  call left something else too (a response, or a part as above),
+  `onError` gets the report of that alone, and the next start deletes
+  those files with the rest (see `pending-clear` below). No entry
   names those files, so none of them is returned; the store tries again
   to delete them when the app calls `flush` and when it closes, and up to
   16 of them at each flush that it starts by itself (not the metadata
