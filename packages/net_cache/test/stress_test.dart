@@ -86,12 +86,13 @@ final class _Disk extends StressPlatform {
       store is DiskStore ? store.debugState : '$store';
 
   @override
-  CacheStore openStore(Random random) => DiskStore(
+  CacheStore openStore(Random random, {LogHandler? onLog}) => DiskStore(
     root,
     maxBytes: stressMaxBytes,
     maxOpenFiles: maxOpenFiles,
     flushDelay: Duration(milliseconds: random.nextInt(3)),
     cipher: _cipher,
+    onLog: onLog,
   );
 
   /// One body and one headers file per entry, and no temporary file.

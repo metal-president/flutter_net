@@ -235,13 +235,19 @@ Uint8List _bodyOf(String version, int length) {
 /// The most bytes that the stores of a run keep.
 const stressMaxBytes = 4 << 20;
 
+/// The longest a close may take in a run with no operation running (see
+/// `_Run._close`): far below the 5 s after which a close gives up waiting,
+/// and far above what a close takes then.
+const _closeLimit = Duration(seconds: 3);
+
 /// The store of the runs of a variant.
 abstract class StressPlatform {
   /// Prepares a run with [seed]: a directory, injected faults.
   Future<void> setUp(int seed) async {}
 
-  /// Opens the store (again after [checkClosed]).
-  CacheStore openStore(Random random);
+  /// Opens the store (again after [checkClosed]), with its warnings to
+  /// [onLog].
+  CacheStore openStore(Random random, {LogHandler? onLog});
 
   /// Checks the data of the store once the cache closed.
   Future<void> checkClosed(Never Function(String what) fail) async {}
@@ -265,7 +271,8 @@ abstract class StressPlatform {
 /// A store in memory.
 final class MemoryStressPlatform extends StressPlatform {
   @override
-  CacheStore openStore(Random random) => MemoryStore(maxBytes: stressMaxBytes);
+  CacheStore openStore(Random random, {LogHandler? onLog}) =>
+      MemoryStore(maxBytes: stressMaxBytes);
 }
 
 /// The settings of the runs of a variant.
@@ -365,8 +372,16 @@ final class _Run {
   int _checked = 0;
   int _failedAsExpected = 0;
 
+  /// Whether [_close] is closing the cache, and the warnings logged
+  /// meanwhile that a wait was given up (see [_close]).
+  bool _closingNow = false;
+  final _closeWarnings = <String>[];
+
+  /// The longest [_close] of the run (printed with STRESS_VERBOSE=1).
+  Duration _longestClose = Duration.zero;
+
   NetCache _openCache() => NetCache(
-    store: platform.openStore(random),
+    store: platform.openStore(random, onLog: _onLog),
     client: server,
     memoryMaxBytes: random.nextBool() ? 0 : 1 << 20,
     storeAuthorizedResponses: variant.memoryOnly
@@ -376,7 +391,8 @@ final class _Run {
     responseTimeout: const Duration(seconds: 5),
     idleTimeout: const Duration(seconds: 5),
     random: Random(seed + 2),
-    logLevel: LogLevel.none,
+    logLevel: LogLevel.warning,
+    onLog: _onLog,
     onError: (error, _) {
       // Requests in the background (revalidations) fail as others may.
       if (error is NetCacheNetworkException ||
@@ -387,6 +403,41 @@ final class _Run {
       errors.add(error);
     },
   );
+
+  /// Keeps the warnings of the cache and of its store that a wait was
+  /// given up, while [_close] runs. The others are dropped, as they were
+  /// before the runs looked at any.
+  void _onLog(NetLogRecord record) {
+    if (_closingNow && record.message.contains('did not wait longer')) {
+      _closeWarnings.add('${record.package}: ${record.message}');
+    }
+  }
+
+  /// Closes the cache when no operation runs. It has nothing to wait for
+  /// then: a close that waits for something until it gives up (5 s) and
+  /// warns, or that takes longer than [_closeLimit], fails the run. (A
+  /// close that waited its whole limit, with no operation running, went
+  /// unseen by the runs before.)
+  Future<void> _close() async {
+    _closingNow = true;
+    final watch = Stopwatch()..start();
+    try {
+      await cache.close();
+    } finally {
+      _closingNow = false;
+    }
+    final took = watch.elapsed;
+    if (took > _longestClose) _longestClose = took;
+    if (_closeWarnings.isNotEmpty) {
+      _fail('close gave up a wait: ${_closeWarnings.join('; ')}');
+    }
+    if (took > _closeLimit) {
+      _fail(
+        'close took ${took.inMilliseconds} ms with no operation running. '
+        'Store: ${platform.describe(cache.store)}',
+      );
+    }
+  }
 
   void _note(String what) {
     log.add(what);
@@ -413,7 +464,7 @@ final class _Run {
       await _quiesce();
       await platform.checkIdle(cache.store, _fail);
       await _checkStore();
-      await cache.close();
+      await _close();
       await platform.checkClosed(_fail);
     } finally {
       try {
@@ -430,7 +481,8 @@ final class _Run {
         '$_failedAsExpected requests failed as they may, '
         '${server.requests} sent, ${errors.length} store errors, '
         '${_signedOut + 1} sign-outs, $_authorizedPartsBefore parts of '
-        'authorized downloads before a sign-out that ran alone; '
+        'authorized downloads before a sign-out that ran alone, longest '
+        'close ${_longestClose.inMilliseconds} ms; '
         'last operations ${log.skip(max(0, log.length - 3)).join(', ')}',
       );
     }
@@ -506,7 +558,7 @@ final class _Run {
     }
     return _barrier('reopen $n', () async {
       await _checkStore();
-      await cache.close();
+      await _close();
       await platform.checkClosed(_fail);
       cache = _openCache();
     });

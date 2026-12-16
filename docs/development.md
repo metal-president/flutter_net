@@ -72,7 +72,9 @@ store, against a fake server whose responses change and that answers in
 random pieces, with errors and cut-off bodies, some with file operations
 that fail or wait. It checks every body against its version (its ETag and
 a header name the version, and the body is made from it), that no
-operation hangs, that the store stays within its limits, and, after the
+operation hangs, that the store stays within its limits, that a close
+with no operation running gives up none of its waits and takes less than
+3 s, and, after the
 store closes, one body and one headers file per entry and no temporary
 file. The users of a run sign out one after the other: each
 `clearAuthorized` and each `clear` is the sign-out of the user of that
