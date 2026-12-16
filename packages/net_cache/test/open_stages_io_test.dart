@@ -593,6 +593,9 @@ void main() {
         ..sort();
       var refuse = true;
       final tried = <String>[];
+      // A delete that fails is not retried at once, on Windows either.
+      DiskStore.debugRetryOnNoPlatform = true;
+      addTearDown(() => DiskStore.debugRetryOnNoPlatform = false);
       DiskStore.debugBeforeFileOperation = (operation, path) async {
         if (refuse && operation == 'delete' && files.contains(path)) {
           tried.add(path);

@@ -311,17 +311,23 @@
   it returned). When it cannot end (a `close` that does not wait longer
   for it), or the store cannot list, read or remove the entries, `onError`
   gets one `incompleteClear` with `CacheClearScope.all`, and the mark
-  stays until a `clear` works: the next start empties the store. What the
-  test matches is not returned while the call runs (but for such a
-  response of a request, stored while the call writes the store at its
-  end), nor after it when it left something (on the web: in this tab),
-  unless the cache stored in its place a response whose request or `put`
-  began after the call started (such as that of the next user): the cache
-  keeps the test, and the removal is tried again at the next `flush`,
-  sign-out (`clearAuthorized`, `removeWhere` with `forSignOut`) and
-  `close`, until nothing that the test matches is left or a `clear` works.
-  An `IndexedDbStore` that works in memory tells the other tabs of the
-  site a clear of all at such a removal, as at a `clear`. A subclass of
+  stays until a `clear` works: the next start empties the store. When a
+  `DiskStore` cannot delete the files of an entry that the call removed
+  (marked authorized or not), `onError` gets one `incompleteClear` with
+  `CacheClearScope.all` at its end (unless a sign-out before it left
+  something, or another one runs: the mark then stays), and the next start
+  deletes them. What the test matches is not returned while the call runs
+  (but for such a response of a request, stored while the call writes the
+  store at its end), nor after it when it left something (on the web: in
+  this tab), unless the cache stored in its place a response whose request
+  or `put` began after the call started (such as that of the next user;
+  one stored under the id of an entry that the call is removing waits for
+  that removal, and is neither removed nor counted): the cache keeps the
+  test, and the removal is tried again at the next `flush`, sign-out
+  (`clearAuthorized`, `removeWhere` with `forSignOut`) and `close`, until
+  nothing that the test matches is left or a `clear` works. An
+  `IndexedDbStore` that works in memory tells the other tabs of the site a
+  clear of all at such a removal, as at a `clear`. A subclass of
   `NetCache` that overrides `removeWhere` has to add the parameter.
 
 ### Behaviour changes
@@ -438,17 +444,18 @@
   (with, when a folder holds what is not the store's, how many such items
   there are and the name of one) and says to give the store a directory of
   its own, or to empty that folder (or move away what is not a folder, or
-  the `index`), and nothing there is deleted (with `fallbackToMemory`, the
-  store works in memory). The files that a system writes in the folders
-  that it shows (`.DS_Store`, those whose names start with `._`,
-  `Thumbs.db` and `desktop.ini`) do not count: the store deletes them as
-  it deletes the other files there. A sign-out or a clear then deletes
-  only the files of the store's names there. Before, the store deleted
-  what those folders held, folders too, when it opened: an app that passed
-  one of its own directories lost its folders of these names. A directory
-  that a store has used opens as before, also one whose index file went
-  and that holds only files of the store (with the ids that `NetCache`
-  gives, or with a cipher).
+  the `index`), and nothing there is deleted (the store writes only its
+  lock file, `lock`, there; with `fallbackToMemory`, the store works in
+  memory). The files that a system writes in the folders that it shows
+  (`.DS_Store`, those whose names start with `._`, `Thumbs.db` and
+  `desktop.ini`) do not count: the store deletes them as it deletes the
+  other files there. A sign-out or a clear then deletes only the files of
+  the store's names there. Before, the store deleted what those folders
+  held, folders too, when it opened: an app that passed one of its own
+  directories lost its folders of these names. A directory that a store
+  has used opens as before, also one whose index file went and that holds
+  only files of the store (with the ids that `NetCache` gives, or with a
+  cipher).
 - `getFile` of a cache whose `DiskStore` could not open its directory
   (its operations throw) writes its files where it does for a store that
   works in memory, and no longer in the `files` folder of that directory,

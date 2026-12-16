@@ -105,15 +105,15 @@ const _maxReadChunk = 1024 * 1024;
 final class DiskStore extends CacheStore {
   /// Creates a store in [directory], which is created if needed and should be
   /// used by nothing else. A directory that no store has used (it has no
-  /// `index` file) cannot be used when it holds an `index` that is not a
-  /// file, or when one of the folders that the store empties when it opens
-  /// (`data`, `files`, `headers`, `partial`, `tmp`) is not a folder, or
-  /// holds a folder or a file whose name is not of the forms of the
-  /// store's files (with the ids that `NetCache` gives, or with a
-  /// [cipher]): the store deletes nothing there, and the open fails with a
-  /// [NetCacheStoreException] (see [fallbackToMemory]). At a
-  /// sign-out or a clear of the cache, it deletes only the files of the
-  /// store's names there (see [beforeClear]).
+  /// `index` file) cannot be used when it holds an `index` that is not a file,
+  /// or when one of the folders that the store empties when it opens (`data`,
+  /// `files`, `headers`, `partial`, `tmp`) is not a folder, or holds a folder
+  /// or a file whose name is not of the forms of the store's files (with the
+  /// ids that `NetCache` gives, or with a [cipher]): the store deletes nothing
+  /// there (it writes only its lock file, `lock`), and the open fails with a
+  /// [NetCacheStoreException] (see [fallbackToMemory]). At a sign-out or a
+  /// clear of the cache, it deletes only the files of the store's names there
+  /// (see [beforeClear]).
   ///
   /// - [maxBytes]: the most bytes of bodies kept on disk.
   /// - [maxEntries]: the most entries, or null for no limit.
@@ -343,10 +343,17 @@ final class DiskStore extends CacheStore {
   bool _clearPending = false;
 
   /// The files of the entries of authorized requests that the store
-  /// dropped since a [beforeClear] and has not deleted yet, until
+  /// dropped since a [beforeClear] and has not deleted yet (of all entries
+  /// after a [beforeClear] of all: a removal for a sign-out removes those
+  /// that it matched one by one, marked authorized or not), until
   /// [clearsDone] tells of those that it could not delete; null when no
   /// [beforeClear] came since.
   Set<String>? _removedFiles;
+
+  /// The widest scope of the [beforeClear] calls since [_removedFiles]
+  /// began: that of what [clearsDone] tells (authorized again once a clear
+  /// emptied the entries).
+  CacheClearScope? _removedScope;
 
   /// The deletion of [_sweepDirectory] in progress, if any.
   Future<void>? _sweeping;
@@ -1636,6 +1643,11 @@ final class DiskStore extends CacheStore {
     // it leaves itself.
     _clearPending = false;
     _removedFiles?.clear();
+    // What is dropped from now on is no longer of that removal of all (a
+    // removal for a sign-out that runs ends once a clear worked).
+    if (_removedScope == CacheClearScope.all) {
+      _removedScope = CacheClearScope.authorized;
+    }
     _replacedFiles.clear();
     _deleteQueue.clear();
     await _deleting;
@@ -2786,13 +2798,15 @@ final class DiskStore extends CacheStore {
 
   Future<void> _drop(String id) async {
     final removed = _removedFiles;
-    final pos = removed == null ? null : _entries.find(id);
-    final authorized = pos != null && _entries.authorizedAt(pos);
+    final all = _removedScope == CacheClearScope.all;
+    final pos = removed == null || all ? null : _entries.find(id);
+    final recorded =
+        removed != null && (all || (pos != null && _entries.authorizedAt(pos)));
     final files = _unindex(id);
     if (files == null) return;
     _record(_sealed(_deletePayload(id)));
-    if (authorized) {
-      removed!
+    if (recorded) {
+      removed
         ..add(files.$1.path)
         ..add(files.$2.path);
     }
@@ -4260,6 +4274,7 @@ final class DiskStore extends CacheStore {
       Object? markFailure;
       StackTrace? markStack;
       _removedFiles ??= {};
+      _removedScope = _wider(_removedScope, scope);
       try {
         await _mark(scope);
       } on FileSystemException catch (error, stack) {
@@ -4451,17 +4466,21 @@ final class DiskStore extends CacheStore {
   /// removes that scope again.
   ///
   /// Throws a [NetCacheStoreException] whose
-  /// [NetCacheStoreException.incompleteClear] is set when files of the
-  /// entries of authorized requests that the store removed since
-  /// [beforeClear] could not be deleted: no entry names them, so none is
-  /// returned, and the store deletes them when it opens next (it tries
-  /// again when the app calls [flush], and when it closes). Once for those
-  /// files.
+  /// [NetCacheStoreException.incompleteClear] is set (to the widest scope
+  /// of those [beforeClear] calls) when files of the entries of authorized
+  /// requests that the store removed since [beforeClear] could not be
+  /// deleted, or of any entry that it removed after a [beforeClear] of all
+  /// (as a `removeWhere` with `forSignOut` does, marked authorized or not):
+  /// no entry names them, so none is returned, and the store deletes them
+  /// when it opens next (it tries again when the app calls [flush], and
+  /// when it closes). Once for those files.
   @override
   Future<void> clearsDone() async {
     if (_closed) return;
     final removed = _removedFiles;
+    final scope = _removedScope ?? CacheClearScope.authorized;
     _removedFiles = null;
+    _removedScope = null;
     if (_marked != null) {
       _markMayGo = true;
       await _unmarkIfDone();
@@ -4477,7 +4496,7 @@ final class DiskStore extends CacheStore {
       '${directory.path} could not be deleted. No entry names them any '
       'more, so none of them is returned; they are deleted when the store '
       'is opened next',
-      CacheClearScope.authorized,
+      scope,
     );
   }
 

@@ -1164,7 +1164,13 @@ class NetImage extends StatefulWidget {
   /// stores for a user before any of that, and that no such widget loaded
   /// since the app started, stays: remove it when that user signs out
   /// ([evict], with `cache` for a cache of the app's own), or give each
-  /// user's images a `cacheKey` of their own.
+  /// user's images a `cacheKey` of their own. A call made while
+  /// [clearAuthorized] runs may count as one of the user who signs out
+  /// (the image that it stores under a key that the sign-out removes is
+  /// removed, or not stored), or, once the removal of such images began,
+  /// as one of the next user (the image is stored and stays): store the
+  /// images of the user who signs out before the call, and those of the
+  /// next user once it has returned.
   static Future<CacheInfo> put(
     String target,
     List<int> bytes, {

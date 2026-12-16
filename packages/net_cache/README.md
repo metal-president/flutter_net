@@ -104,16 +104,17 @@ hold and the files in `partial`. It does not use a directory that no store
 has used yet (it has no `index` file) when it holds an `index` that is not
 a file, or when one of these folders is not a folder, or holds a folder or
 a file whose name is not of the forms of its files: it deletes nothing
-there, and its operations throw a `NetCacheStoreException` that names the
-folder (with, when it holds what is not the store's, how many such items
-there are and the name of one; with `fallbackToMemory`, the store works in
-memory). Give the store a directory of its own then, or empty that folder
-(or move away what is not a folder, or the `index`). The files that a
-system writes in the folders that it shows (`.DS_Store`, those whose names
-start with `._`, `Thumbs.db` and `desktop.ini`) do not count: the store
-deletes them as it deletes the other files there. In a Flutter app, use a
-directory below the one that `getApplicationCacheDirectory()` of
-`path_provider` returns, such as `<cache>/net_cache`.
+there (it writes only its lock file, `lock`), and its operations throw a
+`NetCacheStoreException` that names the folder (with, when it holds what
+is not the store's, how many such items there are and the name of one;
+with `fallbackToMemory`, the store works in memory). Give the store a
+directory of its own then, or empty that folder (or move away what is not
+a folder, or the `index`). The files that a system writes in the folders
+that it shows (`.DS_Store`, those whose names start with `._`, `Thumbs.db`
+and `desktop.ini`) do not count: the store deletes them as it deletes the
+other files there. In a Flutter app, use a directory below the one that
+`getApplicationCacheDirectory()` of `path_provider` returns, such as
+`<cache>/net_cache`.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
@@ -424,7 +425,9 @@ each user needs neither. `close` waits for the `remove` and
 `removeWhere` calls in progress before it closes the store, also for
 those called right before it in the same turn and not waited for, for
 5 seconds at most: one that has not ended then stops, and returns what
-it removed, with a warning in the log.
+it removed, with a warning in the log (but for a store whose removal
+never ends, under the id of an entry that a response or a `put` is to
+replace: see `close`).
 
 ## Freshness and retention
 
@@ -715,7 +718,8 @@ and a stored file with its entry, also while it is protected. `clear`
 deletes every file that `getFile` returned. To free space and keep the
 files that the app still uses, call `removeWhere` (or `remove`) instead: a
 file that `getFile` returned stays until it is released, also when its
-entry is removed. (While the store is within its limits, `trim` removes
+entry is removed (with `forSignOut` too: release the files of the user
+who signs out). (While the store is within its limits, `trim` removes
 only the entries not used for `maxUnusedAge`.) A `getFile` of an
 authorized request that is still in progress when one of them starts
 throws `NetCacheCancelledException`, and what it wrote is deleted before

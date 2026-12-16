@@ -5217,9 +5217,14 @@ void main() {
           await cache.put('https://example.com/c1', [
             1,
           ], freshFor: const Duration(hours: 1));
-          await Future<void>.delayed(const Duration(milliseconds: 900));
+          // (Longer than needed: a slow runner, and no attempt comes after
+          // the one that followed the longest interval.)
+          await Future<void>.delayed(const Duration(milliseconds: 3000));
           expect(attempts, hasLength(5));
           expect(attempts[4] - changed, greaterThanOrEqualTo(190));
+          // Not much later than the longest interval (a loose bound, for a
+          // slow runner).
+          expect(attempts[4] - changed, lessThan(2000));
           expect(errors, hasLength(2));
         });
 
@@ -6502,7 +6507,9 @@ void main() {
             expect(timers.where((timer) => timer.$1.isActive), isEmpty);
             // A change: one more attempt, after the longest interval.
             await store.remove('id1');
-            await Future<void>.delayed(const Duration(milliseconds: 701));
+            // (Longer than needed: a slow runner, and no attempt comes
+            // after the one that followed the longest interval.)
+            await Future<void>.delayed(const Duration(milliseconds: 3000));
             expect(ofTheStore(), [25, 25, 50, 100, 200, 200]);
             expect(placed, 5);
             // Each of these files is whole: what a next start finds.

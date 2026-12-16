@@ -201,6 +201,7 @@ void main() {
     test('a version ${prepared ? 'prepared' : 'stored'} during the clear '
         'that waited for a restore, while a later clear ended first, keeps '
         'its files', () async {
+      if (_skippedOnWindows()) return;
       final s = store();
       addTearDown(s.close);
       for (var i = 0; i < 4; i++) {
@@ -433,6 +434,7 @@ void main() {
 
   test('a flush that the store starts by itself, once another store took '
       'its directory, deletes nothing there', () async {
+    if (_skippedOnWindows()) return;
     final s = store(flushDelay: const Duration(milliseconds: 50));
     addTearDown(s.close);
     final meta = await partLeft(s);
@@ -462,4 +464,14 @@ void main() {
     addTearDown(again.close);
     expect(await again.partialBodies(), hasLength(1));
   });
+}
+
+/// Skips a test whose directory changes hands, or loses its owner file,
+/// while the store runs: on Windows the lock file cannot be deleted while
+/// the store holds it open, so no other store takes the directory, and
+/// the store does not read the owner file to tell whose it is.
+bool _skippedOnWindows() {
+  if (!Platform.isWindows) return false;
+  markTestSkipped('Not run on Windows.');
+  return true;
 }

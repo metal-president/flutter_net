@@ -442,6 +442,45 @@ void main() {
   Future<int> statusOf(NetCache cache, Uri url) async =>
       (await cache.get(url, policy: CachePolicy.cacheOnly)).statusCode;
 
+  for (final where in ['data', 'headers']) {
+    for (final authorized in [false, true]) {
+      test('when the $where file of an entry that it removed '
+          '(${authorized ? '' : 'not '}marked authorized) cannot be '
+          'deleted: onError is told once, with a scope of all, and the next '
+          'start deletes the file', () async {
+        final store = openStore();
+        final cache = openCache(store);
+        for (final url in [_ofUser, _other]) {
+          await cache.put(
+            url,
+            [1, 2, 3],
+            freshFor: const Duration(hours: 1),
+            authorized: authorized,
+          );
+        }
+        await cache.flush();
+        failing = {(operation: 'delete', where: where)};
+        final count = await cache.removeWhere(
+          (entry) => entry.url == _ofUser,
+          forSignOut: true,
+        );
+        expect(count, 1);
+        expect(incompleteClears(), hasLength(1));
+        expect(incompleteClears().single.incompleteClear, CacheClearScope.all);
+        expect(await statusOf(cache, _ofUser), 504);
+        await cache.close();
+        failing = {};
+        expect(await foundAfterStart(_ofUser), isFalse);
+        expect(await foundAfterStart(_other), isTrue);
+        final left = Directory(
+          '${directory.path}${Platform.pathSeparator}$where',
+        ).listSync(recursive: true).whereType<File>();
+        expect(left, hasLength(1));
+        expect(incompleteClears(), hasLength(1));
+      });
+    }
+  }
+
   /// Sends a request for [url], whose response the server sends once the
   /// test adds its body to the returned controller and closes it.
   StreamController<List<int>> request(NetCache cache, Uri url) {
@@ -459,6 +498,51 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
   }
+
+  test('when the store cannot read an entry again when it is to remove it, '
+      'the removal removes it as it read it', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final id = (await storedOf(store, _ofUser)).single;
+    store.getCounts.clear();
+    // The removal reads it, then reads it again under the lock of its id.
+    store.refuseGetFrom[id] = 2;
+    final count = await cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    store.refuseGetFrom.clear();
+    expect(count, 1);
+    expect(await statusOf(cache, _ofUser), 504);
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test('a beforeClear of authorized during the removal (that of a '
+      'clearAuthorized) keeps the scope of all: the data file of an entry '
+      'that the store dropped (not marked authorized) that cannot be '
+      'deleted is told with a scope of all', () async {
+    final store = openStore();
+    await storeBoth(store);
+    final id = (await storedOf(store, _ofUser)).single;
+    final disk = store.inner;
+    await disk.beforeClear(CacheClearScope.all);
+    await disk.beforeClear(CacheClearScope.authorized);
+    failing = {(operation: 'delete', where: 'data')};
+    await disk.remove(id);
+    await disk.flush();
+    await expectLater(
+      disk.clearsDone(),
+      throwsA(
+        isA<NetCacheStoreException>().having(
+          (error) => error.incompleteClear,
+          'incompleteClear',
+          CacheClearScope.all,
+        ),
+      ),
+    );
+    failing = {};
+  });
 
   for (final (how, refuse) in [
     ('read', (_GateStore store, bool on) => store.refuseGet = on),
@@ -708,10 +792,18 @@ void main() {
       );
       await hold.reached.future;
       await cache.clear();
-      // The next user's response, stored after the clear.
-      await cache.put(_ofUser, [4, 5, 6], freshFor: const Duration(hours: 1));
+      // The next user's response, stored after the clear: its commit waits
+      // for the removal of that id (see the group of a put of the next
+      // user under the id of an entry whose removal the store has begun).
+      final putting = cache.put(_ofUser, [
+        4,
+        5,
+        6,
+      ], freshFor: const Duration(hours: 1));
+      await pumpEventQueue();
       hold.gate.complete();
       await removing;
+      await putting;
       store.holds.clear();
       final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
       expect(response.statusCode, 200);
@@ -842,6 +934,288 @@ void main() {
     expect(response.statusCode, 200);
     expect(response.bodyBytes, [4, 5, 6]);
   });
+
+  group('a put of the next user under the id of an entry whose removal '
+      'the store has begun, which waits for that removal and is then stored, '
+      'neither removed nor counted:', () {
+    /// Holds the removal of the entry of [url] in the store until the
+    /// next user put [url], then lets it go; returns that put.
+    Future<CacheInfo> putWhileRemoved(
+      _GateStore store,
+      NetCache cache,
+      Uri url,
+      ({Completer<void> gate, Completer<void> reached, bool fail}) hold,
+    ) async {
+      await hold.reached.future;
+      final putting = cache.put(url, const [
+        4,
+        5,
+        6,
+      ], freshFor: const Duration(hours: 1));
+      // The put waits for the removal, or (were it not to) is stored
+      // before the store removes the entry.
+      await Future.any([
+        putting,
+        Future<void>.delayed(const Duration(milliseconds: 300)),
+      ]);
+      hold.gate.complete();
+      return putting;
+    }
+
+    ({Completer<void> gate, Completer<void> reached, bool fail}) newHold() =>
+        (gate: Completer<void>(), reached: Completer<void>(), fail: false);
+
+    Future<void> expectNext(NetCache cache, Uri url, CacheInfo info) async {
+      expect(info.isStored, isTrue);
+      final response = await cache.get(url, policy: CachePolicy.cacheOnly);
+      expect(response.statusCode, 200);
+      expect(response.bodyBytes, [4, 5, 6]);
+    }
+
+    test('in the removal of what the store listed', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      final hold = newHold();
+      store.holds[(await storedOf(store, _ofUser)).single] = hold;
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      final info = await putWhileRemoved(store, cache, _ofUser, hold);
+      expect(await removing, 1);
+      await expectNext(cache, _ofUser, info);
+    });
+
+    test('in the removal of what the store listed, for a request of the '
+        'next user', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      final hold = newHold();
+      store.holds[(await storedOf(store, _ofUser)).single] = hold;
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      await hold.reached.future;
+      final body = request(cache, _ofUser);
+      body.add([4, 5, 6]);
+      unawaited(body.close());
+      // The response waits for the removal, or (were it not to) is stored
+      // before the store removes the entry.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      hold.gate.complete();
+      expect(await removing, 1);
+      // The response is stored once the removal let the id go.
+      final watch = Stopwatch()..start();
+      while ((await storedOf(store, _ofUser)).isEmpty &&
+          watch.elapsed < const Duration(seconds: 5)) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
+      expect(response.statusCode, 200);
+      expect(response.bodyBytes, [4, 5, 6]);
+    });
+
+    test('in the removal of what the store listed, when the removal comes '
+        'to the id while the commit of that put holds it', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.holdListing = Completer<void>();
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      await store.listingReached.future;
+      final commit = (gate: Completer<void>(), reached: Completer<void>());
+      store.commitHolds[_ofUser.toString()] = commit;
+      final putting = cache.put(_ofUser, const [
+        4,
+        5,
+        6,
+      ], freshFor: const Duration(hours: 1));
+      await commit.reached.future;
+      // The removal reads what the store listed, and waits for the id.
+      store.holdListing!.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      commit.gate.complete();
+      final info = await putting;
+      // What it listed was replaced by the next user's.
+      expect(await removing, 0);
+      await expectNext(cache, _ofUser, info);
+    });
+
+    test('in the removal of what a write that began before the call stored '
+        'meanwhile', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.holdListing = Completer<void>();
+      final body = request(cache, _authorized);
+      await pumpEventQueue();
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser || entry.url == _authorized,
+        forSignOut: true,
+      );
+      await store.listingReached.future;
+      body.add([7, 8, 9]);
+      unawaited(body.close());
+      await untilStored(store, _authorized);
+      final hold = newHold();
+      store.holds[(await storedOf(store, _authorized)).single] = hold;
+      store.holdListing!.complete();
+      final info = await putWhileRemoved(store, cache, _authorized, hold);
+      expect(await removing, 2);
+      await expectNext(cache, _authorized, info);
+    });
+
+    test('in the removal of what a write that began before the call stored '
+        'meanwhile, when the removal comes to the id while the commit of that '
+        'put holds it', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.holdListing = Completer<void>();
+      final body = request(cache, _authorized);
+      await pumpEventQueue();
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser || entry.url == _authorized,
+        forSignOut: true,
+      );
+      await store.listingReached.future;
+      body.add([7, 8, 9]);
+      unawaited(body.close());
+      await untilStored(store, _authorized);
+      final commit = (gate: Completer<void>(), reached: Completer<void>());
+      store.commitHolds[_authorized.toString()] = commit;
+      final putting = cache.put(_authorized, const [
+        4,
+        5,
+        6,
+      ], freshFor: const Duration(hours: 1));
+      await commit.reached.future;
+      // The removal reads what the write stored, and waits for the id.
+      store.holdListing!.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      commit.gate.complete();
+      final info = await putting;
+      expect(await removing, 1);
+      await expectNext(cache, _authorized, info);
+    });
+
+    test('in the removal that a flush tries again, when the removal comes to '
+        'the id while the commit of that put holds it', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.refuseRemove = true;
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      store
+        ..refuseRemove = false
+        ..holdListing = Completer<void>();
+      final flushing = cache.flush();
+      await store.listingReached.future;
+      final commit = (gate: Completer<void>(), reached: Completer<void>());
+      store.commitHolds[_ofUser.toString()] = commit;
+      final putting = cache.put(_ofUser, const [
+        4,
+        5,
+        6,
+      ], freshFor: const Duration(hours: 1));
+      await commit.reached.future;
+      store.holdListing!.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      commit.gate.complete();
+      final info = await putting;
+      await flushing;
+      await expectNext(cache, _ofUser, info);
+    });
+
+    test('in the removal that a flush tries again', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.refuseRemove = true;
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      store.refuseRemove = false;
+      final hold = newHold();
+      store.holds[(await storedOf(store, _ofUser)).single] = hold;
+      final flushing = cache.flush();
+      final info = await putWhileRemoved(store, cache, _ofUser, hold);
+      await flushing;
+      await expectNext(cache, _ofUser, info);
+    });
+  });
+
+  test('a request of the user who signs out that began before the call, '
+      'whose response comes while the removal of its id runs, is removed '
+      'once that response is stored', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final id = (await storedOf(store, _ofUser)).single;
+    final body = bodies[_ofUser] = StreamController<List<int>>();
+    final requesting = cache.get(_ofUser, policy: CachePolicy.reload);
+    await pumpEventQueue();
+    final hold = (
+      gate: Completer<void>(),
+      reached: Completer<void>(),
+      fail: false,
+    );
+    store.holds[id] = hold;
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    await hold.reached.future;
+    body.add([9, 9, 9]);
+    unawaited(body.close());
+    await requesting;
+    // Its store waits for the removal of the id.
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    hold.gate.complete();
+    await removing;
+    expect(await statusOf(cache, _ofUser), 504);
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test(
+    'such a request whose response comes while a flush removes again '
+    'what the call could not remove of its id is removed by that flush',
+    () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      final id = (await storedOf(store, _ofUser)).single;
+      final body = bodies[_ofUser] = StreamController<List<int>>();
+      final requesting = cache.get(_ofUser, policy: CachePolicy.reload);
+      await pumpEventQueue();
+      store.refuseRemove = true;
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      store.refuseRemove = false;
+      final hold = (
+        gate: Completer<void>(),
+        reached: Completer<void>(),
+        fail: false,
+      );
+      store.holds[id] = hold;
+      final flushing = cache.flush();
+      await hold.reached.future;
+      body.add([9, 9, 9]);
+      unawaited(body.close());
+      await requesting;
+      // Its store waits for the removal of the id.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      hold.gate.complete();
+      await flushing;
+      expect(await statusOf(cache, _ofUser), 504);
+      await cache.flush();
+      expect(await storedOf(store, _ofUser), isEmpty);
+    },
+  );
 
   test('such a response that is stored after the flush that tries the '
       'removal again listed the responses is removed by that flush', () async {
@@ -1680,8 +2054,18 @@ final class _GateStore extends CacheStore {
   final getHolds =
       <String, ({Completer<void> gate, Completer<void> reached})>{};
 
+  /// How many times [get] read each id.
+  final getCounts = <String, int>{};
+
+  /// For an id, the read ([getCounts]) from which [get] of it fails.
+  final refuseGetFrom = <String, int>{};
+
   @override
   Future<CacheEntry?> get(String id) async {
+    final count = getCounts[id] = (getCounts[id] ?? 0) + 1;
+    if (refuseGetFrom[id] case final from? when count >= from) {
+      throw const FileSystemException('Refused by the test');
+    }
     if (getHolds[id] case final hold?) {
       if (!hold.reached.isCompleted) hold.reached.complete();
       await hold.gate.future;
@@ -1714,8 +2098,17 @@ final class _GateStore extends CacheStore {
   @override
   Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
 
+  /// What the commit of a writer for a URL waits for, completed when that
+  /// commit comes ([reached]): taken at the [openWrite] of that URL.
+  final commitHolds =
+      <String, ({Completer<void> gate, Completer<void> reached})>{};
+
   @override
-  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+  Future<CacheWriter> openWrite(CacheEntry entry) async {
+    final writer = await inner.openWrite(entry);
+    final hold = commitHolds.remove(entry.url.toString());
+    return hold == null ? writer : _HeldCommit(writer, hold);
+  }
 
   @override
   Future<void> update(CacheEntry entry) => inner.update(entry);
@@ -1762,4 +2155,25 @@ final class _GateStore extends CacheStore {
 
   @override
   Future<void> close() => inner.close();
+}
+
+/// A writer whose commit waits for a gate (see `_GateStore.commitHolds`).
+final class _HeldCommit implements CacheWriter {
+  _HeldCommit(this._inner, this._hold);
+
+  final CacheWriter _inner;
+  final ({Completer<void> gate, Completer<void> reached}) _hold;
+
+  @override
+  void add(List<int> chunk) => _inner.add(chunk);
+
+  @override
+  Future<CacheEntry> commit(CacheEntry entry) async {
+    if (!_hold.reached.isCompleted) _hold.reached.complete();
+    await _hold.gate.future;
+    return _inner.commit(entry);
+  }
+
+  @override
+  Future<void> abort() => _inner.abort();
 }

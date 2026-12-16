@@ -461,6 +461,17 @@ class NetCache {
   /// of the same entry waits for it (see [_removeOnce]).
   final _removingIds = <String, Future<void>>{};
 
+  /// The commits of a response or a put, and the removals for a sign-out
+  /// of an entry, in progress, by id: one at a time for each id (see
+  /// [_withIdLock] and [_removeIfStill]).
+  final _idLocks = <String, Future<void>>{};
+
+  /// The commits under an id lock in progress, also those that wait for
+  /// it (see [_commitUnderIdLock]): a removal for a sign-out waits for them
+  /// before its tests go, so that what a write that began before the call
+  /// stores once it waited for the removal of its id is removed too.
+  final _idLockedCommits = <Future<void>>{};
+
   /// How many removals of single entries ended while a removal that counts
   /// ran ([remove], [removeWhere], [clearAuthorized]), and, for each entry
   /// that one of them removed, that number when it did: a removal that
@@ -2659,8 +2670,13 @@ class NetCache {
         // One that a sign-out could not remove is replaced, not updated.
         final previous = stored == null || _isLeftover(stored) ? null : stored;
         final siblings = await _store.variants(entry.key);
-        final committed = await writer.commit(_withEvictionTime(entry));
-        _noteStored(committed.id, r.signOutTestsKept);
+        // One at a time with a removal for a sign-out of that id (see
+        // _removeIfStill).
+        final committed = await _commitUnderIdLock(entry.id, () async {
+          final committed = await writer.commit(_withEvictionTime(entry));
+          _noteStored(committed.id, r.signOutTestsKept);
+          return committed;
+        });
         // Remove other variants that this request would have selected:
         // the new response supersedes them.
         for (final sibling in siblings) {
@@ -3530,28 +3546,36 @@ class NetCache {
   /// to [CacheClearScope.all], once for the call, and the mark stays until a
   /// [clear] worked: if the app ends before, the next start of the store
   /// empties it (the responses of other users and requests too: the cache
-  /// downloads them again). A stored response that [test] matches is not
-  /// returned while the call runs (but for such a response of a request, stored
-  /// while the call writes the store at its end), nor after it when it left
-  /// something (on the web: in this tab), unless the cache stored in its place
-  /// a response whose request or [put] began after the call started (that of
-  /// the next user, for the same request): the cache keeps [test], and the
-  /// removal with it is tried again at the next [flush], [clearAuthorized],
-  /// call with [forSignOut] and [close], until one leaves nothing that [test]
-  /// matches, or a [clear] works. [test] is called at each read of the cache
-  /// while the call runs and while the cache keeps it: keep it quick and free
-  /// of side effects (one that throws counts as matching; when it throws during
-  /// the call, the caller gets that error, and the cache keeps [test] as when
-  /// the call left something). What is still left at a [flush],
-  /// [clearAuthorized] or [close] is told to [onError] as such an error again.
-  /// When the mark cannot be written and [test] matched an entry, [onError]
-  /// gets such an error too, and the removal goes on: if the app ends before it
-  /// is written, the next start may find what it removed. An `IndexedDbStore`
-  /// marks nothing: it keeps what such a removal did not remove (call this
-  /// again then); one that works in memory (see `IndexedDbStore.beforeClear`)
-  /// empties its database before the removal and tells the stores of the other
-  /// tabs a clear of all, as a [clear] does, so that those tabs empty their
-  /// caches too.
+  /// downloads them again). When a `DiskStore` cannot delete the files of an
+  /// entry that the call removed (marked authorized or not), [onError] gets
+  /// such an error at the end of the call (unless a sign-out before it left
+  /// something, or another one runs: the mark then stays), and the store
+  /// deletes them when it opens next. A file that [getFile] returned for an
+  /// entry that the call removes stays until it is released, as with [remove]
+  /// (but for that of an authorized request, which [clearAuthorized] deleted):
+  /// release the files of the user who signs out. A stored response that [test]
+  /// matches is not returned while the call runs (but for such a response of a
+  /// request, stored while the call writes the store at its end), nor after it
+  /// when it left something (on the web: in this tab), unless the cache stored
+  /// in its place a response whose request or [put] began after the call
+  /// started (that of the next user, for the same request; one stored under the
+  /// id of an entry that the call is removing waits for that removal, and is
+  /// neither removed nor counted): the cache keeps [test], and the removal with
+  /// it is tried again at the next [flush], [clearAuthorized], call with
+  /// [forSignOut] and [close], until one leaves nothing that [test] matches, or
+  /// a [clear] works. [test] is called at each read of the cache while the call
+  /// runs and while the cache keeps it: keep it quick and free of side effects
+  /// (one that throws counts as matching; when it throws during the call, the
+  /// caller gets that error, and the cache keeps [test] as when the call left
+  /// something). What is still left at a [flush], [clearAuthorized] or [close]
+  /// is told to [onError] as such an error again. When the mark cannot be
+  /// written and [test] matched an entry, [onError] gets such an error too, and
+  /// the removal goes on: if the app ends before it is written, the next start
+  /// may find what it removed. An `IndexedDbStore` marks nothing: it keeps what
+  /// such a removal did not remove (call this again then); one that works in
+  /// memory (see `IndexedDbStore.beforeClear`) empties its database before the
+  /// removal and tells the stores of the other tabs a clear of all, as a
+  /// [clear] does, so that those tabs empty their caches too.
   Future<int> removeWhere(
     bool Function(CacheEntry entry) test, {
     bool forSignOut = false,
@@ -3597,6 +3621,9 @@ class NetCache {
         // (below) with none of them stored.
         do {
           count += await _removeStoredMeanwhile([kept], failures);
+          // And what such a write stores once it waited for the removal
+          // of its id (see _idLockedCommits).
+          await _waitForIdLockedCommits();
         } while (kept.storedMeanwhile.isNotEmpty &&
             !failures.cut &&
             !_storeClosing);
@@ -3786,11 +3813,16 @@ class NetCache {
       ];
       if (matching.isEmpty) continue;
       failures.matched++;
-      await _removeEntry(
+      await _removeIfStill(
         entry.id,
         entry.key,
         listedAt,
-        emit: true,
+        (now) => tests.any(
+          (test) =>
+              !test.gone &&
+              (_storedAt[now.id] ?? 0) < test.number &&
+              test.matches(now),
+        ),
         failures: failures,
       );
       if (failures.failed > failed) left.addAll(matching);
@@ -3802,6 +3834,7 @@ class NetCache {
     // below, in the same turn as the last look.
     do {
       await _removeStoredMeanwhile(tests, failures, left: left);
+      await _waitForIdLockedCommits();
     } while (tests.any((test) => test.storedMeanwhile.isNotEmpty) &&
         !failures.cut &&
         !_storeClosing);
@@ -3870,11 +3903,18 @@ class NetCache {
       ];
       if (matching.isEmpty) continue;
       failures.matched++;
-      if (await _removeEntry(
+      if (await _removeIfStill(
         entry.id,
         entry.key,
         listedAt,
-        emit: true,
+        (now) =>
+            !_isLeftoverId(now.id, authorized: now.authorized) &&
+            of.any(
+              (test) =>
+                  !test.gone &&
+                  (_storedAt[now.id] ?? 0) < test.number &&
+                  test.matches(now),
+            ),
         failures: failures,
       )) {
         removed++;
@@ -4001,15 +4041,29 @@ class NetCache {
         continue;
       }
       failures?.matched++;
-      if (await _removeEntry(
-        entry.id,
-        entry.key,
-        listedAt,
-        emit: true,
-        failures: failures,
-      )) {
-        removed++;
+      final bool gone;
+      if (kept == null) {
+        gone = await _removeEntry(
+          entry.id,
+          entry.key,
+          listedAt,
+          emit: true,
+          failures: failures,
+        );
+      } else {
+        gone = await _removeIfStill(
+          entry.id,
+          entry.key,
+          listedAt,
+          (now) =>
+              !kept.gone &&
+              !_isLeftoverId(now.id, authorized: now.authorized) &&
+              (_storedAt[now.id] ?? 0) < kept.number &&
+              test(now),
+          failures: failures,
+        );
       }
+      if (gone) removed++;
     }
     endSlice(watch);
     return removed;
@@ -4120,6 +4174,66 @@ class NetCache {
     }
     if (_countingRemovals > 0) _removedAt[id] = _entryRemovals++;
     return true;
+  }
+
+  /// Runs [action] once no other one for [id] runs (see [_idLocks]).
+  Future<T> _withIdLock<T>(String id, Future<T> Function() action) async {
+    for (var other = _idLocks[id]; other != null; other = _idLocks[id]) {
+      await other;
+    }
+    final done = Completer<void>();
+    _idLocks[id] = done.future;
+    try {
+      return await action();
+    } finally {
+      unawaited(_idLocks.remove(id));
+      done.complete();
+    }
+  }
+
+  /// [_withIdLock], for a commit (see [_idLockedCommits]).
+  Future<T> _commitUnderIdLock<T>(String id, Future<T> Function() action) {
+    final commit = _withIdLock(id, action);
+    final ended = commit.then<void>((_) {}, onError: (Object _) {});
+    _idLockedCommits.add(ended);
+    unawaited(ended.whenComplete(() => _idLockedCommits.remove(ended)));
+    return commit;
+  }
+
+  /// Waits for the commits under an id lock in progress now (see
+  /// [_idLockedCommits]). (None while the lock of the writes is held:
+  /// a commit takes an id lock under it.)
+  Future<void> _waitForIdLockedCommits() async {
+    if (_idLockedCommits.isEmpty) return;
+    await Future.wait(_idLockedCommits.toList());
+  }
+
+  /// [_removeEntry], for a removal for a sign-out that read the entry with
+  /// [id] and is to remove it: once no commit for that id runs, and only
+  /// when what the store holds under it then still passes [check]. A
+  /// commit of a write that began after the call (that of the next user)
+  /// may have stored in its place since the entry was read: that one is
+  /// neither removed nor counted, and a commit that comes while this
+  /// removes waits for it. When the store cannot be read again, the entry
+  /// is removed as it was read.
+  Future<bool> _removeIfStill(
+    String id,
+    String key,
+    int listedAt,
+    bool Function(CacheEntry entry) check, {
+    _SignOutRemoval? failures,
+  }) {
+    return _withIdLock(id, () async {
+      var read = true;
+      CacheEntry? now;
+      try {
+        now = await _store.get(id);
+      } on Object {
+        read = false;
+      }
+      if (read && (now == null || !check(now))) return false;
+      return _removeEntry(id, key, listedAt, emit: true, failures: failures);
+    });
   }
 
   /// Removes the responses stored from authorized requests (see
@@ -5598,8 +5712,13 @@ class NetCache {
         _supersede(key);
         // One that a sign-out could not remove is replaced, not updated.
         previous = stored == null || _isLeftover(stored) ? null : stored;
-        committed = await writer.commit(_withEvictionTime(entry));
-        _noteStored(committed.id, keptAt);
+        // One at a time with a removal for a sign-out of that id (see
+        // _removeIfStill).
+        committed = await _commitUnderIdLock(entry.id, () async {
+          final committed = await writer.commit(_withEvictionTime(entry));
+          _noteStored(committed.id, keptAt);
+          return committed;
+        });
       } on Object {
         await _abortWriter(writer);
         rethrow;
@@ -6150,7 +6269,11 @@ class NetCache {
   /// the store mark its removal), or a [flush] that removes again what a
   /// [clearAuthorized] could not remove, whose store never ends a
   /// removal, the mark or the delete of a file holds that lock, and keeps
-  /// the cache from closing: the limit of 5 seconds does not cut it.
+  /// the cache from closing: the limit of 5 seconds does not cut it. So
+  /// does the commit of a response or a [put] under the id of an entry
+  /// that a [removeWhere] with `forSignOut` is removing, when the store
+  /// never ends that removal (or its read of the entry): the commit waits
+  /// for it under that lock.
   Future<void> close() async {
     if (_closeEnded || Zone.current[_closingKey] != null) return;
     if (_closed) return _afterFirstClose();
