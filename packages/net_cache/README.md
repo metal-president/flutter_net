@@ -203,8 +203,9 @@ What the call does:
   `NetCacheStoreException` whose `incompleteClear` is set, with their
   number (after a `clear`, the `onError` of the store gets it). No entry
   names those files, so none of them is returned; the store tries again
-  to delete them when the app calls `flush` and when it closes, and
-  deletes them when it opens next.
+  to delete them when the app calls `flush` and when it closes, and up to
+  16 of them at each flush that it starts by itself (not the metadata
+  file of a part), and deletes them when it opens next.
 - It returns once the store wrote the removal (a `DiskStore` its index,
   with the files deleted), so that an app that ends or is killed right
   afterwards does not find those responses when it starts again. When

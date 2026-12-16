@@ -247,6 +247,11 @@
   up to an eighth of `memoryMaxBytes`). The read of an encrypted body hears
   of the cancel once it has bytes: its file still goes once it has a
   slot, and `flush`, `clear` and `close` do not wait for it. Since 0.1.0.
+- A `DiskStore` whose `clear` could not empty its directories (a file in
+  use, as on Windows) left their files there until it was opened next,
+  for the files of authorized responses too: it now tries again to delete
+  them at each `flush`, at a sign-out and as it closes, as it does with
+  the files that it deletes one by one. Since 0.1.0.
 
 ### New
 
@@ -399,6 +404,12 @@
   deletes in the background, and no longer one by one: on Windows, each
   delete that fails waits for its retries, about 0.4 s, so a flush after
   the removal of many such files took that long for each of them.
+- A `DiskStore` also tries again up to 16 of the deletes that failed
+  after each flush that it starts by itself (the next such flush tries the
+  others first), so that they no longer wait for a `flush` of the app or
+  the close; not that of the metadata file of an interrupted download,
+  whose name the part of a new download of the same response uses.
+  `close` waits for those in progress.
 
 ## 0.2.0
 

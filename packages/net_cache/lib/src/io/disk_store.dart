@@ -1138,20 +1138,23 @@ final class DiskStore extends CacheStore {
   /// number and no name (a clear goes on and returns, since no entry
   /// names them any more).
   Future<void> _reportLeftAfterClear(List<Directory> left) async {
-    final count = await _countLeftAfterClear(left);
+    await _retryLaterLeftByClear(left);
+    final count = await _countLeftAfterClear(const []);
     // Nothing is left.
     if (count == 0) return;
     final message =
         'After a clear, $count files of the disk cache in ${directory.path} '
-        'could not be deleted. No entry names them any more. Those that '
-        'are not parts of interrupted downloads are deleted when the store '
-        'is opened next. The store tries again to delete the parts of '
-        'interrupted downloads when the app calls flush, at a sign-out and '
-        'when it closes; while one is left, the next start of the app may '
-        'continue that download';
+        'could not be deleted. No entry names them any more. The store '
+        'tries again to delete them when the app calls flush, at a '
+        'sign-out, when it closes, and up to 16 at a time at the flushes '
+        'that it starts by itself (not the metadata file of a part). Those '
+        'that are not parts of interrupted downloads and are still there '
+        'are deleted when the store is opened next; while a part is left, '
+        'the next start of the app may continue that download';
     // Not complete: a part that is left may be continued, for the next
     // user too; the files that no entry names are not returned, and stay
-    // on the disk until the next start.
+    // on the disk until a delete tried again works, at the latest until
+    // the next start.
     final error = NetCacheStoreException.incompleteClear(
       message,
       CacheClearScope.all,
@@ -1165,6 +1168,33 @@ final class DiskStore extends CacheStore {
       time: DateTime.now(),
     );
     _report(error, StackTrace.current);
+  }
+
+  /// Puts the files that a clear left in the directories of [left], which
+  /// it could not empty, with the deletes to try again (see
+  /// [_retryPendingDeletes]): once the empty index is written, no entry
+  /// names them, and they are deleted while the store runs, and not just
+  /// when it is opened next. Not a file that an entry names, nor one of a
+  /// version being stored: a clear that waited for its directory to be
+  /// restored can empty it after a later clear ended, and the versions
+  /// stored meanwhile are indexed.
+  Future<void> _retryLaterLeftByClear(List<Directory> left) async {
+    for (final dir in left) {
+      final data = dir.path == _path('data');
+      try {
+        await for (final item in dir.list()) {
+          if (item is! File) continue;
+          final name = item.uri.pathSegments.last;
+          if (_isCommitting(item.path) ||
+              (data ? _isBodyFile(name) : _isHeadersFile(name))) {
+            continue;
+          }
+          _pendingDeletes.add(item.path);
+        }
+      } on FileSystemException {
+        // Not listed: deleted when the store is opened next.
+      }
+    }
   }
 
   /// What a clear that could not write its empty index tells of the files
@@ -1729,8 +1759,45 @@ final class DiskStore extends CacheStore {
     if (_flushTimer != null || _closed) return;
     _flushTimer = Timer(_flushDelayNow, () {
       _flushTimer = null;
-      _flushPending(ownAfter: _rewritesFailed).catchError(_reportFlushFailure);
+      final flushing = _flushPending(ownAfter: _rewritesFailed)
+          .catchError(_reportFlushFailure);
+      _retryingSome ??= flushing
+          .then((_) => _retrySomePendingDeletes())
+          .whenComplete(() => _retryingSome = null);
     });
+  }
+
+  /// The deletes that a flush that the store started by itself tries again
+  /// (see [_retrySomePendingDeletes]): [close] waits for them.
+  Future<void>? _retryingSome;
+
+  /// Tries again up to [_deleteBatch] of the deletes that failed, after a
+  /// flush that the store started by itself, and puts them at the end of
+  /// the list: the next such flush tries the others first. A delete that
+  /// fails on Windows waits for its retries, about 0.4 s, so not all of
+  /// them: [flush] and [close] try them all.
+  Future<void> _retrySomePendingDeletes() async {
+    if (_closing ||
+        _closed ||
+        _fallback != null ||
+        _directoryNotOpened ||
+        _directoriesGone ||
+        _restoring != null) {
+      return;
+    }
+    final some = _pendingDeletes.take(_deleteBatch).toList();
+    for (final path in some) {
+      _pendingDeletes
+        ..remove(path)
+        ..add(path);
+    }
+    await Future.wait([
+      for (final path in some)
+        // Not when it was deleted, or written again, meanwhile; nor the
+        // metadata file of a part, whose name a part stored again uses.
+        if (_pendingDeletes.contains(path) && !_isFixedName(path))
+          _delete(File(path), again: true).catchError(_report),
+    ]);
   }
 
   /// When the store flushes by itself after a change: after [flushDelay],
@@ -5074,6 +5141,7 @@ final class DiskStore extends CacheStore {
       await _deleting;
       await _restoring;
       await _deleteOwnFilesInUse();
+      await _retryingSome;
       // The store gave up the directory, and may still be closing its
       // index file and lock file there: close returns once they are
       // closed.
@@ -5129,6 +5197,7 @@ final class DiskStore extends CacheStore {
       }
     }
     if (!Platform.isWindows) await _deleteFilesOfReadsLetGo();
+    await _retryingSome;
     await _deleting;
     await _retryPendingDeletes();
     // The mark of a removal goes when what it marks is written now.

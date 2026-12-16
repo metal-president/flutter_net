@@ -4482,12 +4482,14 @@ class NetCache {
   /// A `DiskStore` that empties itself and cannot delete some of its files
   /// (they are in use, or the directory refuses) still returns. The files
   /// of its entries are not read any more, now or at the next start, and
-  /// are deleted when the store is opened next. The
-  /// part of an interrupted download, which the store keeps to continue
-  /// the download, is not used any more while the app runs, and the store
-  /// tries again to delete it at each [flush] that the app calls, at a
-  /// [clearAuthorized] and when it closes (not at the flushes that the
-  /// store starts by itself). If the
+  /// the part of an interrupted download, which the store keeps to
+  /// continue the download, is not used any more while the app runs. The
+  /// store tries again to delete those files at each [flush] that the app
+  /// calls, at a [clearAuthorized] and when it closes, and up to 16 of them
+  /// at each flush that it starts by itself (not the metadata file of a
+  /// part, whose name the part of a new download of the same response
+  /// uses); those of its entries that are still there are deleted when the
+  /// store is opened next. If the
   /// app ends while such a part is still there, the next start removes it
   /// again (the mark stays while it is there). The store's own `onError` and
   /// log (those of the `DiskStore`, not [onError] of the cache) get one
