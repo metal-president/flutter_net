@@ -404,6 +404,22 @@
   file slot. A `flush` waits for them once it has written and synced the
   index, so that the wait does not hold back what an app that goes to
   the background flushes.
+- A `DiskStore` does not open a directory that no store has used (it has
+  no `index` file) when one of the folders that the store empties there
+  (`data`, `files`, `headers`, `partial`, `tmp`) is not a folder, or holds
+  a folder or a file whose name is not of the forms of the store's files:
+  its operations throw a `NetCacheStoreException` that names it (with
+  `fallbackToMemory`, it works in memory), and nothing there is deleted.
+  A sign-out or a clear then deletes only the files of the store's names
+  there. Before, the store deleted what those folders held, folders too,
+  when it opened: an app that passed one of its own directories lost its
+  folders of these names. A directory that a store has used opens as
+  before, also one whose index file went and that holds only files of
+  the store (with the ids that `NetCache` gives, or with a cipher).
+- `getFile` of a cache whose `DiskStore` could not open its directory
+  (its operations throw) writes its files where it does for a store that
+  works in memory, and no longer in the `files` folder of that directory,
+  whose files older than `temporaryFileLifetime` it deleted.
 
 ### Changes
 

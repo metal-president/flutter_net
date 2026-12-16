@@ -96,11 +96,17 @@ final cache = NetCache(
 );
 ```
 
-Give the store a directory of its own: when it opens, it deletes from the
-folders that it uses there (`data`, `files`, `headers`, `partial`, `tmp`)
-every file that is not its own. In a Flutter app, use a directory below
-the one that `getApplicationCacheDirectory()` of `path_provider` returns,
-such as `<cache>/net_cache`.
+Give the store a directory of its own. Once it uses a directory, it
+deletes from the folders that it uses there (`data`, `files`, `headers`,
+`partial`, `tmp`) the files that are not its own when it opens (in `tmp`
+and `files`, folders too), and all that they hold at a clear. It does not
+use a directory that no store has used yet (it has no `index` file) when
+one of these folders is not a folder, or holds a folder or a file whose
+name is not of the forms of its files: it deletes nothing there, and its
+operations throw (with `fallbackToMemory`, it works in memory). In a
+Flutter app, use a directory below the one that
+`getApplicationCacheDirectory()` of `path_provider` returns, such as
+`<cache>/net_cache`.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served

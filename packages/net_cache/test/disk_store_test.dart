@@ -184,6 +184,11 @@ void main() {
   });
 
   test('leftover temporary files are removed when the store opens', () async {
+    // A directory that a store used (one that no store used, with files
+    // that are not of a store's names, is not opened).
+    final first = store();
+    await first.entries();
+    await first.close();
     final tmp = Directory('${dir().path}${Platform.pathSeparator}tmp');
     await tmp.create(recursive: true);
     final leftover = File('${tmp.path}${Platform.pathSeparator}x.part');
@@ -213,11 +218,19 @@ void main() {
   });
 
   test('body files without an entry are removed in the background', () async {
+    // A directory that a store used (see above).
+    final first = store();
+    await first.entries();
+    await first.close();
     await data().create(recursive: true);
     final orphan = File('${data().path}${Platform.pathSeparator}orphan.bin');
     await orphan.writeAsString('orphan');
     final s = store();
     await s.entries();
+    // In the background: a close stops it.
+    for (var i = 0; i < 200 && await orphan.exists(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
     await s.close();
     expect(await orphan.exists(), isFalse);
   });

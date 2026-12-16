@@ -526,7 +526,7 @@ Future<File> _temporaryFile(
   final store = cache.store;
   final Directory dir;
   try {
-    if (store is DiskStore && !store.isUsingMemoryFallback) {
+    if (store is DiskStore && store.usesItsDirectory) {
       // Emptied when the store opens.
       dir = store.transientDirectory;
       await dir.create(recursive: true);

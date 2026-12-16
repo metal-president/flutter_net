@@ -104,7 +104,15 @@ const _maxReadChunk = 1024 * 1024;
 /// ids (see [StoreCipher]).
 final class DiskStore extends CacheStore {
   /// Creates a store in [directory], which is created if needed and should be
-  /// used by nothing else.
+  /// used by nothing else. A directory that no store has used (it has no
+  /// `index` file) cannot be used when one of the folders that the store
+  /// empties when it opens (`data`, `files`, `headers`, `partial`, `tmp`)
+  /// is not a folder, or holds a folder or a file whose name is not of the
+  /// forms of the store's files (with the ids that `NetCache` gives, or
+  /// with a [cipher]): the store deletes nothing there, and the open fails
+  /// with a [NetCacheStoreException] (see [fallbackToMemory]). At a
+  /// sign-out or a clear of the cache, it deletes only the files of the
+  /// store's names there (see [beforeClear]).
   ///
   /// - [maxBytes]: the most bytes of bodies kept on disk.
   /// - [maxEntries]: the most entries, or null for no limit.
@@ -126,7 +134,9 @@ final class DiskStore extends CacheStore {
   ///   [isDiskAvailable] tells which happened.
   ///   Either way, a store that could not open its directory deletes what
   ///   earlier runs stored there at a sign-out or a clear of the cache,
-  ///   when it can take the directory then (see [beforeClear]). A
+  ///   when it can take the directory then (see [beforeClear]; in a
+  ///   directory that no store used, only the files of the store's names).
+  ///   A
   ///   store whose directory was deleted while it runs, and that finds the
   ///   directory locked by a store of another process when it makes it
   ///   again (or cannot write its owner file there, or cannot lock it
@@ -430,6 +440,13 @@ final class DiskStore extends CacheStore {
   /// (see [fallbackToMemory], also for the files that the store deletes
   /// then); see [isDiskAvailable].
   bool get isUsingMemoryFallback => _fallback != null;
+
+  /// Whether the store opened its directory and still uses it, as far as
+  /// is known now: `getFile` writes its files in [transientDirectory] then
+  /// (not in a directory that the store could not open, which may be
+  /// another store's, or the app's).
+  @internal
+  bool get usesItsDirectory => !_directoryNotOpened && _fallback == null;
 
   /// Opens the store if needed, and returns whether it uses its directory:
   /// false when it could not open it (it works in memory, see
@@ -846,6 +863,17 @@ final class DiskStore extends CacheStore {
         throw NetCacheStoreLockedException(directory.path, e);
       }
       _lockHandle = handle;
+      // A directory that no store used: not one whose folders hold what
+      // is not a store's, which an open would delete (see _foreignFolder).
+      if (!await _hasIndexFile()) {
+        if (await _foreignFolder() case final what?) {
+          throw NetCacheStoreException(
+            'The directory ${directory.path} has no index of a disk cache, '
+            'and $what: the store does not use the directory. Nothing there '
+            'was deleted. Give the store a directory of its own',
+          );
+        }
+      }
       // The index and the parts of interrupted downloads are read while
       // the stages below run, and before the index is taken: reads only.
       // What changes the directory runs as before, one stage after the
@@ -1038,6 +1066,59 @@ final class DiskStore extends CacheStore {
       return;
     }
     _ownFiles?.remove(path);
+  }
+
+  /// The folders that the store empties when it opens, and the forms of
+  /// the names of the files that it keeps in each: those of the versions
+  /// of entries ([_versionName], with an extension in `data`), of partial
+  /// bodies and their metadata, of the files being written in `tmp`, and of
+  /// the files of `getFile` in `files` (the [transientDirectory]). The ids
+  /// in the names are those that `NetCache` gives (64 hex digits), or
+  /// HMACs of the ids with a cipher: a store used directly with other ids
+  /// has files of other names.
+  static final _ownNames = {
+    'data': RegExp(r'^[0-9a-f]{64}-[0-9a-z]+(?:\.[0-9A-Za-z]+)?$'),
+    'headers': RegExp(r'^[0-9a-f]{64}-[0-9a-z]+$'),
+    'partial': RegExp(r'^[0-9a-f]{64}(?:-[0-9a-z]+\.body|\.json(?:\.tmp)?)$'),
+    'tmp': RegExp(
+      r'^(?:[0-9]+-[0-9a-f]+\.part|[0-9a-f]{64}-[0-9a-z]+\.[0-9a-f]+\.headers)$',
+    ),
+    'files': RegExp(
+      r'^(?:[0-9a-f]{64}|[0-9a-f]{32})-[0-9a-z]+-[0-9a-z]+'
+      // With `.part` while it is being written.
+      r'(?:\.[0-9A-Za-z]+)?(?:\.part)?$',
+    ),
+  };
+
+  /// Whether the directory has an index file: a store used it. (Not a
+  /// folder of that name.)
+  Future<bool> _hasIndexFile() async =>
+      await FileSystemEntity.type(_path('index'), followLinks: false) ==
+      FileSystemEntityType.file;
+
+  /// What is wrong with the first of the folders that the store empties
+  /// when it opens ([_ownNames]) that is not a folder, or that holds a
+  /// folder or a file whose name is not of the forms of the store's files;
+  /// null when there is none. A directory that no store used (it has no index file) and
+  /// has one is not opened, and a sign-out deletes only the store's files
+  /// there (see [_deleteStoredFiles]): it may be a directory of the app,
+  /// whose own folders have these names. In one that a store used, the
+  /// folders are the store's.
+  Future<String?> _foreignFolder() async {
+    for (final MapEntry(key: name, value: form) in _ownNames.entries) {
+      final path = _path(name);
+      final type = await FileSystemEntity.type(path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type != FileSystemEntityType.directory) {
+        return '"$name" is not a folder';
+      }
+      await for (final item in Directory(path).list(followLinks: false)) {
+        if (item is! File || !form.hasMatch(item.uri.pathSegments.last)) {
+          return 'its folder "$name" holds what is not the cache\'s';
+        }
+      }
+    }
+    return null;
   }
 
   /// Whether [path] is of a file whose name another store uses as well:
@@ -4058,12 +4139,16 @@ final class DiskStore extends CacheStore {
   /// opening it does, for the time of the deletion (it cannot while
   /// another store, of this isolate or of another process, holds it),
   /// deletes the index file, the partial bodies, the bodies and the
-  /// temporary files there, and gives the directory up again. It goes on
+  /// temporary files there, and gives the directory up again. In a
+  /// directory with no index file whose folders hold what is not a store's
+  /// (see the constructor), it deletes only the files of the store's names
+  /// there, one by one. It goes on
   /// as before: in memory, or throwing (except [findIds] and
   /// [partialBodies], which return none: such a store keeps none). (A
   /// store that throws keeps the
-  /// directory of [transientDirectory], which it may use while it runs:
-  /// it is emptied when a store opens the directory.) A store of this
+  /// directory of [transientDirectory], which a `getFile` that came before
+  /// its open failed may use: it is emptied when a store opens the
+  /// directory.) A store of this
   /// isolate that opens the directory meanwhile waits for the deletion; a
   /// store of another process cannot take the directory then, and works
   /// in memory (or throws) as when another store holds it. Body files
@@ -4555,8 +4640,11 @@ final class DiskStore extends CacheStore {
   /// others. Then the bodies, the files of headers, the temporary files
   /// and the files of new indexes that runs left, which nothing names
   /// once those are gone: those that cannot be deleted are told, in one
-  /// report.
+  /// report. In a directory with no index whose folders hold what is not a
+  /// store's (see [_foreignFolder]), only the files of the forms of the
+  /// store's names, one by one.
   Future<void> _deleteStoredFiles() async {
+    final foreign = !await _hasIndexFile() && await _foreignFolder() != null;
     Object? failure;
     StackTrace? failureStack;
     Future<void> deleteRead(String path) async {
@@ -4573,7 +4661,10 @@ final class DiskStore extends CacheStore {
     await deleteRead(_path('index'));
     try {
       await for (final item in Directory(_path('partial')).list()) {
-        if (item is File && _isFixedName(item.path)) {
+        if (item is File &&
+            _isFixedName(item.path) &&
+            (!foreign ||
+                _ownNames['partial']!.hasMatch(item.uri.pathSegments.last))) {
           await deleteRead(item.path);
         }
       }
@@ -4593,6 +4684,10 @@ final class DiskStore extends CacheStore {
       if (_fallback != null) 'files',
     ]) {
       final dir = Directory(_path(name));
+      if (foreign) {
+        left += await _deleteOwnNamed(dir, _ownNames[name]!);
+        continue;
+      }
       try {
         await _retry('delete', dir.path, () => dir.delete(recursive: true));
       } on PathNotFoundException {
@@ -4636,6 +4731,29 @@ final class DiskStore extends CacheStore {
       time: DateTime.now(),
     );
     _report(leftError, StackTrace.current);
+  }
+
+  /// Deletes the files in [dir] whose names have [form], and nothing else;
+  /// returns how many of them could not be deleted.
+  Future<int> _deleteOwnNamed(Directory dir, RegExp form) async {
+    var left = 0;
+    try {
+      await for (final item in dir.list(followLinks: false)) {
+        if (item is! File || !form.hasMatch(item.uri.pathSegments.last)) {
+          continue;
+        }
+        try {
+          await _retry('delete', item.path, item.delete);
+        } on PathNotFoundException {
+          // Gone meanwhile.
+        } on FileSystemException {
+          left++;
+        }
+      }
+    } on FileSystemException {
+      // Missing, or not a folder: none of the store's files.
+    }
+    return left;
   }
 
   /// The number of files in [dir] and below, as far as it can be listed.
