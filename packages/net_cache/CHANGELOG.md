@@ -291,6 +291,17 @@
   request (a `DiskStore` reads its index then), so that the first request
   waits less for it, or not at all once it is done. Without it, the store
   opens at the first call that uses it, as before.
+- `removeWhere` takes `forSignOut`: the removal is part of a sign-out,
+  that of what a layer over the cache stored itself for the user who
+  signs out (`NetImage.clearAuthorized` removes so what `NetImage.put`
+  stored). The cache has a `DiskStore` mark a removal of all before it
+  (the file `pending-clear`), and the removal is written before the call
+  returns. When it cannot end (a `close` that does not wait longer for
+  it), or the store cannot list, read or remove the entries, `onError`
+  gets one `incompleteClear` with `CacheClearScope.all`, and the mark
+  stays until a `clear` works: the next start empties the store. An
+  `IndexedDbStore` that works in memory tells the other tabs of the site
+  a clear of all at such a removal, as at a `clear`.
 
 ### Behaviour changes
 
@@ -406,6 +417,11 @@
 - The log messages that say that a wait gave up ("did not wait longer
   than", "did not stop within") give a limit under a second in
   milliseconds. They said `0 s`.
+- A `beforeClear` of all that no `clear` of a `DiskStore` follows (that
+  of a `removeWhere` with `forSignOut`) lets the mark of the removal (the
+  file `pending-clear`) go at `clearsDone`, once the removal is written.
+  After a `clear` that failed, the mark stays until a clear empties the
+  store, as before.
 - A `DiskStore` tries again the deletes that failed (files in use, as on
   Windows) up to 16 at a time at each `flush` and as it closes, as it
   deletes in the background, and no longer one by one: on Windows, each

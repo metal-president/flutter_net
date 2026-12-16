@@ -1265,7 +1265,9 @@ directory, and its removals do not reach it. So at `clearAuthorized` and
 does, and deletes all that earlier runs stored there, whatever the call:
 the responses of requests that were not authorized too. It then gives the
 directory up, and works in memory until the app restarts. `remove` and
-`removeWhere` do not do this. A store of this isolate that opens the
+`removeWhere` do not do this, except `removeWhere` with `forSignOut`
+(part of a sign-out), which does it as `clear` does. A store of this
+isolate that opens the
 directory meanwhile waits for that deletion; a store of another process
 that opens it then cannot take it, and works in memory (or throws) as
 when another store holds it. A `DiskStore` without `fallbackToMemory`
@@ -1294,7 +1296,9 @@ the database: at those calls it opens it, if it can at that moment, and
 empties it (for every tab of the site), and it works in memory until the
 page reloads. It tells the other tabs of those calls, and learns of
 theirs, as a store that uses the database does (see
-[On the web](#on-the-web)).
+[On the web](#on-the-web)); a `removeWhere` with `forSignOut` empties it
+too, and is told to the other tabs as a `clear`, so that they empty their
+caches as well.
 
 A store that left its directory while it ran deletes the files of its
 entries there, those of earlier runs included, and no other file (the

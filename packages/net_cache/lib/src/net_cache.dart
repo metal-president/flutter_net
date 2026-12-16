@@ -392,6 +392,22 @@ class NetCache {
   /// [_clearsMayBeDone]).
   int _clearsRunning = 0;
 
+  /// How many [removeWhere] calls with `forSignOut` are running: the mark
+  /// of all that each had the store write stays while one runs, also when
+  /// [close] did not wait longer for it (see [_clearsMayBeDone]).
+  int _signOutRemovals = 0;
+
+  /// Whether a [removeWhere] with `forSignOut` did not end (a [close] did
+  /// not wait longer for it) or could not remove or list what it was to
+  /// remove: the mark of all that it had the store write stays, so that
+  /// the next start empties the store, until a [clear] worked (see
+  /// [_clearsMayBeDone]).
+  bool _signOutRemovalLeft = false;
+
+  /// Whether [close] told [onError] that it did not wait longer for a
+  /// [removeWhere] with `forSignOut`: such a call tells nothing more.
+  bool _signOutRemovalToldAtClose = false;
+
   /// The [remove] and [removeWhere] calls in progress, which [close] waits
   /// for before it closes the store (see [_startRemoval]).
   final _removalsInProgress = <Future<void>>{};
@@ -417,8 +433,11 @@ class NetCache {
   /// `DiskStore`) lets the mark go once it wrote them: unless a
   /// [clearAuthorized] or [clear] is running ([closing] counts none: close
   /// waited for their removals), or a sign-out left something (see
-  /// [_leftovers]). (A `DiskStore` keeps the mark of a [clear] that failed
-  /// until it emptied its entries.) Not once [close] began to close the
+  /// [_leftovers]), nor while a [removeWhere] with `forSignOut` runs (also
+  /// at close: it did not wait longer for it) or after one left something
+  /// (see [_signOutRemovalLeft]). (A `DiskStore` keeps the mark of a
+  /// [clear] that failed until it emptied its entries.) Not once [close]
+  /// began to close the
   /// store: that store is asked nothing more (a sign-out whose write of
   /// the store ends after that; [close] told the store before it closed
   /// it, or did not, when its limit was over).
@@ -426,6 +445,7 @@ class NetCache {
     if (_storeClosing) return;
     if (!closing && _clearsRunning > 0) return;
     if (_hasLeftovers) return;
+    if (_signOutRemovals > 0 || _signOutRemovalLeft) return;
     await _guardStore(_store.clearsDone, null, 'write the cache');
   }
 
@@ -3372,17 +3392,137 @@ class NetCache {
   ///
   /// The entries are tested a slice at a time, returning to the event loop
   /// between slices.
-  Future<int> removeWhere(bool Function(CacheEntry entry) test) async {
+  ///
+  /// With [forSignOut], the removal is part of a sign-out: that of the
+  /// data that a layer over the cache stored itself for the user who signs
+  /// out, after [clearAuthorized] (as `NetImage.clearAuthorized` removes
+  /// the images that `NetImage.put` stored). Before it removes anything,
+  /// the cache has a store that marks removals on its storage (a
+  /// `DiskStore`) write the mark of a removal of all
+  /// ([CacheClearScope.all]), and the removal is written before this
+  /// returns. The mark goes once the removal is written and nothing of it
+  /// was left. When the removal cannot end ([close] did not wait longer
+  /// for it), or the store cannot list, read or remove what [test] is to
+  /// be given, [onError] gets a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
+  /// once for the call, and the mark stays until a [clear] worked: if the
+  /// app ends before, the next start of the store empties it (the
+  /// responses of other users and requests too: the cache downloads them
+  /// again). When the mark cannot be written and [test] matched an entry,
+  /// [onError] gets such an error too, and the removal goes on: if the
+  /// app ends before it is written, the next start may find what it
+  /// removed. An `IndexedDbStore` marks nothing: it keeps what such a
+  /// removal did not remove (call this again then); one that works in
+  /// memory (see `IndexedDbStore.beforeClear`) empties its database
+  /// before the removal and tells the stores of the other tabs a clear of
+  /// all, as a [clear] does, so that those tabs empty their caches too.
+  Future<int> removeWhere(
+    bool Function(CacheEntry entry) test, {
+    bool forSignOut = false,
+  }) async {
     _checkOpen();
     final removal = _startRemoval();
     try {
+      if (forSignOut) return await _removeWhereForSignOut(test);
       return await _removeWhere(test);
     } finally {
       _endRemoval(removal);
     }
   }
 
-  Future<int> _removeWhere(bool Function(CacheEntry entry) test) async {
+  /// [removeWhere] with `forSignOut`.
+  Future<int> _removeWhereForSignOut(
+    bool Function(CacheEntry entry) test,
+  ) async {
+    _signOutRemovals++;
+    final int removed;
+    try {
+      // Under the lock, as before the removals of a sign-out.
+      final before = await _writeLock.run(
+        () => _beforeClear(CacheClearScope.all),
+      );
+      final failures = _SignOutRemoval();
+      try {
+        removed = await _removeWhere(test, failures: failures);
+      } on Object {
+        // [test] threw: the caller gets it, and the mark stays.
+        _signOutRemovalLeft = true;
+        rethrow;
+      }
+      // Written before this returns, as the removal of a sign-out.
+      if (!_storeClosing) {
+        await _guardStore(_store.flush, null, 'write the cache');
+      }
+      _tellSignOutRemoval(failures, before);
+    } finally {
+      _signOutRemovals--;
+    }
+    await _clearsMayBeDone();
+    return removed;
+  }
+
+  /// Tells [onError], once, what a [removeWhere] with `forSignOut` left,
+  /// with the failure to mark it ([before]), and notes that the mark
+  /// stays. Not once the store closes: [close] told that it did not wait
+  /// longer for the removal, and kept the mark.
+  void _tellSignOutRemoval(
+    _SignOutRemoval failures,
+    (NetCacheStoreException, StackTrace)? before,
+  ) {
+    if (failures.cut || _storeClosing || _signOutRemovalToldAtClose) return;
+    if (!failures.any) {
+      // Not when [test] matched nothing: the mark was for nothing.
+      if (before case (final error, final stack)? when failures.matched > 0) {
+        _reportError(error, stack);
+      }
+      return;
+    }
+    _signOutRemovalLeft = true;
+    final what = failures.unlisted
+        ? 'the stored responses could not be listed'
+        : failures.failed == 1
+        ? '1 stored response could not be read or removed'
+        : '${failures.failed} stored responses could not be read or removed';
+    final then = before == null
+        ? 'the cache may still return them while the app runs, and the mark '
+              'of the removal stays until a clear of the cache works: a store '
+              'that marks removals empties itself when it is opened next'
+        : 'the cache may still return them while the app runs, and the mark '
+              'of the removal could not be written either: the store may '
+              'return them when it is opened next (call removeWhere again '
+              'then, or clear the cache)';
+    _reportError(
+      NetCacheStoreException.incompleteClear(
+        'At a removal for a sign-out (removeWhere with forSignOut), $what; '
+        '$then',
+        CacheClearScope.all,
+        failures.firstError,
+      ),
+      failures.firstStack ?? StackTrace.current,
+    );
+  }
+
+  /// [removeWhere]; with [failures], for a sign-out: the failures of the
+  /// store are noted there instead of going to [onError].
+  Future<int> _removeWhere(
+    bool Function(CacheEntry entry) test, {
+    _SignOutRemoval? failures,
+  }) async {
+    Future<T> guarded<T>(
+      Future<T> Function() operation,
+      T fallback,
+      String action, {
+      bool listing = false,
+    }) {
+      if (failures == null) return _guardStore(operation, fallback, action);
+      return failures.attempt(
+        operation,
+        fallback,
+        closing: () => _storeClosing,
+        listing: listing,
+      );
+    }
+
     // A close that comes meanwhile waits for these, and then for this.
     if (!await _afterCommits('removeWhere')) {
       // None of the responses that it did not wait for is stored: [test]
@@ -3391,30 +3531,40 @@ class NetCache {
       await _afterSuperseding(true);
     }
     final listedAt = _entryRemovals;
-    final ids = await _guardStore(
+    final ids = await guarded(
       () => _store.findIds((_) => true),
       const <String>[],
       'read the cache',
+      listing: true,
     );
     var removed = 0;
     final watch = Stopwatch()..start();
     for (final id in ids) {
       // Not once the store closes (a close that did not wait longer).
-      if (_storeClosing) break;
+      if (_storeClosing) {
+        failures?.cut = true;
+        break;
+      }
       if (watch.elapsedMicroseconds > 500) {
         await yieldSlice(watch);
         watch.reset();
-        if (_storeClosing) break;
+        if (_storeClosing) {
+          failures?.cut = true;
+          break;
+        }
       }
-      final entry = await _guardStore(
-        () => _store.get(id),
-        null,
-        'read the cache',
-      );
+      final entry = await guarded(() => _store.get(id), null, 'read the cache');
       // Not one that a sign-out could not remove: it is not returned, and
       // its removal is tried again at the next flush (see _leftovers).
       if (entry == null || _isLeftover(entry) || !test(entry)) continue;
-      if (await _removeEntry(entry.id, entry.key, listedAt, emit: true)) {
+      failures?.matched++;
+      if (await _removeEntry(
+        entry.id,
+        entry.key,
+        listedAt,
+        emit: true,
+        failures: failures,
+      )) {
         removed++;
       }
     }
@@ -3462,12 +3612,19 @@ class NetCache {
     String key,
     int listedAt, {
     required bool emit,
+    _SignOutRemoval? failures,
   }) async {
-    final removed = await _guardStore(
-      () => _removeOnce(id, listedAt),
-      false,
-      'update the cache',
-    );
+    final removed = failures == null
+        ? await _guardStore(
+            () => _removeOnce(id, listedAt),
+            false,
+            'update the cache',
+          )
+        : await failures.attempt(
+            () => _removeOnce(id, listedAt),
+            false,
+            closing: () => _storeClosing,
+          );
     _negative.remove(key);
     if (removed && emit) {
       _emit(CacheChange(key: key, type: CacheChangeType.invalidated));
@@ -4543,6 +4700,7 @@ class NetCache {
         await _store.clear();
         // Nothing is left of what a sign-out could not remove.
         _forgetLeftovers();
+        _signOutRemovalLeft = false;
       } on Object catch (error, stack) {
         // In the same turn of the lock: a close that was called
         // meanwhile closes the store after this, as it does after the
@@ -5331,7 +5489,10 @@ class NetCache {
   /// the [remove] and [removeWhere] calls in progress, also those called
   /// right before it and not waited for: what they remove is removed
   /// before the store closes, which writes it. One that has not ended by
-  /// then stops, and returns what it removed, with a warning in the log.
+  /// then stops, and returns what it removed, with a warning in the log;
+  /// for a [removeWhere] with `forSignOut`, [onError] gets an error with
+  /// [NetCacheStoreException.incompleteClear] instead, and the mark of
+  /// the removal stays (see [removeWhere]).
   /// Wait for your other calls in progress ([put], [entries] and the
   /// like) before you call this: one that is still at work may fail with
   /// a [StateError], and what it changes once a `DiskStore` began to
@@ -5515,12 +5676,30 @@ class NetCache {
     // removed.
     if (_removalsInProgress.isNotEmpty &&
         !await _within(limit, Future.wait([..._removalsInProgress]))) {
-      _log(
-        LogLevel.warning,
-        'close did not wait longer than 5 s for the removals in progress '
-        '(remove, removeWhere): what they did not remove may still be '
-        'stored',
-      );
+      if (_signOutRemovals > 0) {
+        // The mark of all stays (see _clearsMayBeDone), also when the
+        // removal ends before the store closes: as this tells.
+        _signOutRemovalLeft = true;
+        _signOutRemovalToldAtClose = true;
+        _reportError(
+          NetCacheStoreException.incompleteClear(
+            'close did not wait longer than 5 s for the removals in '
+            'progress (remove, removeWhere), one of them for a sign-out '
+            '(removeWhere with forSignOut): what they did not remove may '
+            'still be stored; a store that marks removals empties itself '
+            'when it is opened next',
+            CacheClearScope.all,
+          ),
+          StackTrace.current,
+        );
+      } else {
+        _log(
+          LogLevel.warning,
+          'close did not wait longer than 5 s for the removals in progress '
+          '(remove, removeWhere): what they did not remove may still be '
+          'stored',
+        );
+      }
     }
     // The files of getFile that a sign-out could not delete, once more.
     if (!expired && _clearSteps.isNotEmpty) {
@@ -6889,4 +7068,54 @@ final class _Leftovers {
   StackTrace? firstStack;
 
   bool get any => unlisted || ids.isNotEmpty || partialKeys.isNotEmpty;
+}
+
+/// What a [NetCache.removeWhere] with `forSignOut` could not do, told to
+/// `onError` once it ended.
+final class _SignOutRemoval {
+  /// How many entries could not be read or removed.
+  var failed = 0;
+
+  /// How many entries the test of the removal matched.
+  var matched = 0;
+
+  /// Whether the entries could not be listed.
+  var unlisted = false;
+
+  /// Whether the store closed before the removal ended (a close that did
+  /// not wait longer for it).
+  var cut = false;
+
+  Object? firstError;
+  StackTrace? firstStack;
+
+  /// Whether the store failed to list, read or remove.
+  bool get any => unlisted || failed > 0;
+
+  /// Runs [operation] of the store, and returns [fallback] when it
+  /// throws: a failure is noted (of the listing, with [listing]), unless
+  /// the store closes ([closing]), which cuts the removal.
+  Future<T> attempt<T>(
+    Future<T> Function() operation,
+    T fallback, {
+    required bool Function() closing,
+    bool listing = false,
+  }) async {
+    try {
+      return await operation();
+    } on Object catch (error, stack) {
+      if (closing()) {
+        cut = true;
+        return fallback;
+      }
+      if (listing) {
+        unlisted = true;
+      } else {
+        failed++;
+      }
+      firstError ??= error;
+      firstStack ??= stack;
+      return fallback;
+    }
+  }
 }

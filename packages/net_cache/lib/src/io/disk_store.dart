@@ -318,9 +318,11 @@ final class DiskStore extends CacheStore {
   /// The write or the delete of [_markFile] in progress: one at a time.
   Future<void> _markWork = Future.value();
 
-  /// Whether a removal of all (a `clear` of the cache) was marked, and the
-  /// store has not emptied its entries since (its clear failed before, or
-  /// did not come): [_markFile] stays until it has.
+  /// Whether a [clear] started, and the store has not emptied its entries
+  /// since (it failed): [_markFile] stays until it has. Not a [beforeClear]
+  /// of all alone: a removal of the cache for a sign-out (a `removeWhere`
+  /// with `forSignOut`) marks a removal of all too, and removes entries
+  /// one by one.
   bool _clearPending = false;
 
   /// The files of the entries of authorized requests that the store
@@ -4004,6 +4006,9 @@ final class DiskStore extends CacheStore {
     final fallback = _fallback;
     if (fallback != null) return fallback.clear();
     _generation++;
+    // The mark of all that the cache wrote before stays until the entries
+    // are emptied (see _reset): also when this fails.
+    _clearPending = true;
     // Set at once, so that a commit that comes meanwhile waits for it.
     final clearing = _clearUnlessTaken();
     _clearing = clearing;
@@ -4056,7 +4061,8 @@ final class DiskStore extends CacheStore {
   /// removals ended and left nothing ([clearsDone]: at the end of the
   /// sign-out or clear, at a flush that the app calls, or when the cache
   /// closes), the index is written and synced, and no file of a partial
-  /// body waits to be deleted again. A store that opens
+  /// body waits to be deleted again; after a [clear] that failed, once a
+  /// clear emptied the entries. A store that opens
   /// and finds the file (an earlier run ended before) removes the entries
   /// and the partial bodies of its scope again, before anything reads the
   /// store, and writes that removal to its index, as a sign-out does (a
@@ -4103,7 +4109,6 @@ final class DiskStore extends CacheStore {
     } else {
       Object? markFailure;
       StackTrace? markStack;
-      if (scope == CacheClearScope.all) _clearPending = true;
       _removedFiles ??= {};
       try {
         await _mark(scope);
