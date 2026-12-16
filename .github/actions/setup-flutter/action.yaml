@@ -1,0 +1,159 @@
+name: Set up Flutter
+description: >-
+  Installs a Flutter SDK from its release archive, after checking the
+  archive against the SHA-256 and the SDK against the commit in Flutter's
+  release list, and caches the SDK and the pub cache.
+
+# Every repository keeps the same copy of this file. The actions it uses are
+# pinned to commits, so that it runs where actions must be pinned.
+inputs:
+  flutter-version-file:
+    description: The .fvmrc file with the Flutter version (stable channel).
+    default: .fvmrc
+  channel:
+    description: >-
+      stable: the version in flutter-version-file. beta: the latest beta
+      release.
+    default: stable
+  cache:
+    description: Cache the SDK and the pub cache.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Find the Flutter release
+      id: release
+      shell: bash
+      env:
+        VERSION_FILE: ${{ inputs.flutter-version-file }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+        arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        base=https://storage.googleapis.com/flutter_infra_release/releases
+        manifest="$RUNNER_TEMP/flutter_releases_$os.json"
+        curl --fail --silent --show-error --location --proto '=https' \
+          --proto-redir '=https' --tlsv1.2 --retry 5 --connect-timeout 15 \
+          -o "$manifest" "$base/releases_$os.json"
+        version=""
+        case "$CHANNEL" in
+          stable)
+            version=$(jq -er '.flutter' "$VERSION_FILE")
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+              fail "$VERSION_FILE: \"$version\" is not a stable version"
+            ;;
+          beta) ;;
+          *) fail "channel must be stable or beta, not \"$CHANNEL\"" ;;
+        esac
+        release=$(jq -c --arg channel "$CHANNEL" --arg version "$version" \
+          --arg arch "$arch" '
+          (if $channel == "beta" then .current_release.beta else null end)
+            as $hash
+          | [.releases[]
+              | select(.channel == $channel)
+              | select(if $hash then .hash == $hash
+                       else .version == $version end)
+              | select((.dart_sdk_arch // "x64") == $arch)]
+          | first // empty' "$manifest")
+        rm -f "$manifest"
+        [ -n "$release" ] ||
+          fail "no Flutter $CHANNEL ${version:-release} for $os $arch"
+        version=$(echo "$release" | jq -r '.version')
+        hash=$(echo "$release" | jq -r '.hash')
+        sha256=$(echo "$release" | jq -r '.sha256')
+        archive=$(echo "$release" | jq -r '.archive')
+        [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || fail "bad version: $version"
+        [[ "$hash" =~ ^[0-9a-f]{40}$ ]] || fail "bad commit: $hash"
+        [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || fail "bad SHA-256: $sha256"
+        [[ "$archive" =~ ^(stable|beta)/$os/[0-9A-Za-z._-]+\.(zip|tar\.xz)$ ]] ||
+          fail "bad archive path: $archive"
+        if [ -z "${PUB_CACHE:-}" ]; then
+          if [ "$os" = windows ]; then
+            PUB_CACHE="$LOCALAPPDATA\\Pub\\Cache"
+          else
+            PUB_CACHE="$HOME/.pub-cache"
+          fi
+        fi
+        key="$os-$CHANNEL-$version-$arch-$hash"
+        {
+          echo "version=$version"
+          echo "hash=$hash"
+          echo "sha256=$sha256"
+          echo "archive=$base/$archive"
+          echo "sdk=$RUNNER_TOOL_CACHE/flutter/$CHANNEL-$version-$arch"
+          echo "sdk-key=flutter-sdk-$key"
+          echo "pub-cache=$PUB_CACHE"
+          echo "pub-key=flutter-pub-$key"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Restore the Flutter SDK
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.release.outputs.sdk }}
+        key: ${{ steps.release.outputs.sdk-key }}
+
+    - name: Restore the pub cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.release.outputs.pub-cache }}
+        key: ${{ steps.release.outputs.pub-key }}-${{ hashFiles('**/pubspec.lock') }}
+
+    - name: Install Flutter ${{ steps.release.outputs.version }}
+      shell: bash
+      env:
+        SDK: ${{ steps.release.outputs.sdk }}
+        ARCHIVE: ${{ steps.release.outputs.archive }}
+        SHA256: ${{ steps.release.outputs.sha256 }}
+        HASH: ${{ steps.release.outputs.hash }}
+        PUB_CACHE_PATH: ${{ steps.release.outputs.pub-cache }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        if [ ! -x "$SDK/flutter/bin/flutter" ]; then
+          file="$RUNNER_TEMP/${ARCHIVE##*/}"
+          curl --fail --silent --show-error --location --proto '=https' \
+            --proto-redir '=https' --tlsv1.2 --retry 5 --connect-timeout 15 \
+            -o "$file" "$ARCHIVE"
+          # From standard input: with a file name that has a backslash (on
+          # Windows), sha256sum puts a backslash before the hash.
+          if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum <"$file" | cut -d ' ' -f 1)
+          else
+            actual=$(shasum -a 256 <"$file" | cut -d ' ' -f 1)
+          fi
+          [ "$actual" = "$SHA256" ] ||
+            fail "the SHA-256 of ${ARCHIVE##*/} is $actual, expected $SHA256"
+          rm -rf "$SDK"
+          mkdir -p "$SDK"
+          case "$file" in
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -q "$file" -d "$SDK"
+              else
+                # Windows runners have 7-Zip but no unzip.
+                7z x -y -bd -bso0 -o"$SDK" "$file"
+              fi
+              ;;
+            *) tar --no-same-owner -xf "$file" -C "$SDK" ;;
+          esac
+          rm -f "$file"
+        fi
+        # Also checks an SDK restored from the cache. A cache saved by a
+        # pull request run is restored only in that pull request.
+        head=$(git -C "$SDK/flutter" rev-parse HEAD)
+        [ "$head" = "$HASH" ] ||
+          fail "the Flutter SDK is at commit $head, expected $HASH"
+        {
+          echo "FLUTTER_ROOT=$SDK/flutter"
+          echo "PUB_CACHE=$PUB_CACHE_PATH"
+        } >>"$GITHUB_ENV"
+        {
+          echo "$SDK/flutter/bin"
+          echo "$SDK/flutter/bin/cache/dart-sdk/bin"
+          echo "$PUB_CACHE_PATH/bin"
+        } >>"$GITHUB_PATH"
