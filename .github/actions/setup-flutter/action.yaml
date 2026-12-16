@@ -131,7 +131,14 @@ runs:
           rm -rf "$SDK"
           mkdir -p "$SDK"
           case "$file" in
-            *.zip) unzip -q "$file" -d "$SDK" ;;
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -q "$file" -d "$SDK"
+              else
+                # Windows runners have 7-Zip but no unzip.
+                7z x -y -bd -bso0 -o"$SDK" "$file"
+              fi
+              ;;
             *) tar --no-same-owner -xf "$file" -C "$SDK" ;;
           esac
           rm -f "$file"
