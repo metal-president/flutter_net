@@ -301,19 +301,22 @@
   signs out (`NetImage.clearAuthorized` removes so what `NetImage.put`
   stored). The cache has a `DiskStore` mark a removal of all before it
   (the file `pending-clear`), and the removal is written before the call
-  returns. When it cannot end (a `close` that does not wait longer for
-  it), or the store cannot list, read or remove the entries, `onError`
-  gets one `incompleteClear` with `CacheClearScope.all`, and the mark
-  stays until a `clear` works: the next start empties the store. What
-  the test matches is not returned while the call runs, nor after it
-  when it left something (on the web: in this tab), unless the cache
-  stored in its place a response whose request or `put` began after the
-  call started (such as that of the next user): the cache keeps the
-  test, and the removal is tried again at the next
-  `flush`, sign-out (`clearAuthorized`, `removeWhere` with `forSignOut`)
-  and `close`, until nothing that the test matches is left or a `clear`
-  works. An `IndexedDbStore` that works in memory tells the other tabs
-  of the site a clear of all at such a removal, as at a `clear`.
+  returns. It removes too what a request or a `put` that began before
+  the call stores while it runs, and the test matches. When it cannot
+  end (a `close` that does not wait longer for it), or the store cannot
+  list, read or remove the entries, `onError` gets one `incompleteClear`
+  with `CacheClearScope.all`, and the mark stays until a `clear` works:
+  the next start empties the store. What the test matches is not
+  returned while the call runs, nor after it when it left something (on
+  the web: in this tab), unless the cache stored in its place a response
+  whose request or `put` began after the call started (such as that of
+  the next user): the cache keeps the test, and the removal is tried
+  again at the next `flush`, sign-out (`clearAuthorized`, `removeWhere`
+  with `forSignOut`) and `close`, until nothing that the test matches is
+  left or a `clear` works. An `IndexedDbStore` that works in memory tells the other tabs
+  of the site a clear of all at such a removal, as at a `clear`. A
+  subclass of `NetCache` that overrides `removeWhere` has to add the
+  parameter.
 
 ### Behaviour changes
 
@@ -374,16 +377,16 @@
   versions kept are deleted (those downloads start again). When that
   cannot be written, a `DiskStore` adds nothing to its index file and
   tries again at each flush (and at `clearAuthorized` and `clear`, which
-  delete the file when it still cannot be written: the next start then
-  begins empty), and an `IndexedDbStore` works in memory until the next
-  page load. The records with the values that a tab of an earlier version,
-  still open, writes into a database of 0.2.1 are written anew with the
-  hashes when a store opens the database, and when it reads its index
-  again before a sign-out. A store of your own keeps the values that an
-  earlier version gave it until each entry is replaced or removed; such
-  an entry no longer matches a request. A `DiskStore` or an
-  `IndexedDbStore` that an earlier version opens after 0.2.1 starts
-  empty.
+  delete the file when it still cannot be written, and at a close after
+  them when they could not: the next start then begins empty), and an
+  `IndexedDbStore` works in memory until the next page load. The records
+  with the values that a tab of an earlier version, still open, writes
+  into a database of 0.2.1 are written anew with the hashes when a store
+  opens the database, and when it reads its index again before a sign-out.
+  A store of your own keeps the values that an earlier version gave it
+  until each entry is replaced or removed; such an entry no longer matches
+  a request. A `DiskStore` or an `IndexedDbStore` that an earlier version
+  opens after 0.2.1 starts empty.
 - `clearAuthorized` returns how many entries it removed: one that the
   store could not remove is no longer counted. `clearAuthorizedKeys`
   still returns the key of each entry, those too. The failures of those

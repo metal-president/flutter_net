@@ -511,7 +511,13 @@ class NetCache {
   /// [keptAt] (see [_storedAt]).
   void _noteStored(String id, int keptAt) {
     _leftovers.remove(id);
-    if (_signOutTests.isNotEmpty) _storedAt[id] = keptAt;
+    if (_signOutTests.isEmpty) return;
+    _storedAt[id] = keptAt;
+    // Of a write that began before these tests were kept: what their
+    // removals were for (see _removeStoredMeanwhile).
+    for (final test in _signOutTests) {
+      if (keptAt < test.number) test.storedMeanwhile.add(id);
+    }
   }
 
   /// [_isLeftover] for the entry with [id].
@@ -3459,10 +3465,12 @@ class NetCache {
   /// the cache has a store that marks removals on its storage (a
   /// `DiskStore`) write the mark of a removal of all
   /// ([CacheClearScope.all]), and the removal is written before this
-  /// returns. The mark goes once the removal is written and nothing of it
-  /// was left. When the removal cannot end ([close] did not wait longer
-  /// for it), or the store cannot list, read or remove what [test] is to
-  /// be given, [onError] gets a [NetCacheStoreException] with
+  /// returns. It removes too what a request or a [put] that began before
+  /// the call stores while it runs, and [test] matches. The mark goes once
+  /// the removal is written and nothing of it was left. When the removal
+  /// cannot end ([close] did not wait longer for it), or the store cannot
+  /// list, read or remove what [test] is to be given, [onError] gets a
+  /// [NetCacheStoreException] with
   /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
   /// once for the call, and the mark stays until a [clear] worked: if the
   /// app ends before, the next start of the store empties it (the
@@ -3521,9 +3529,20 @@ class NetCache {
       try {
         // Under the lock, as before the removals of a sign-out.
         before = await _writeLock.run(() => _beforeClear(CacheClearScope.all));
-        kept.marked = before == null;
+        kept
+          ..marked = before == null
+          ..markTried = true;
         await _removeForSignOutAgain(again);
-        removed = await _removeWhere(test, failures: failures);
+        var count = await _removeWhere(test, failures: failures, kept: kept);
+        // What a write that began before the call stored once the store
+        // listed the entries: until none is left, so that the test goes
+        // (below) with none of them stored.
+        do {
+          count += await _removeStoredMeanwhile([kept], failures);
+        } while (kept.storedMeanwhile.isNotEmpty &&
+            !failures.cut &&
+            !_storeClosing);
+        removed = count;
       } on Object {
         // [test] threw: the caller gets it, and the mark stays.
         _signOutRemovalLeft = true;
@@ -3596,7 +3615,7 @@ class NetCache {
       _signOutRemovalLeft = true;
       return;
     }
-    _signOutTests.remove(test);
+    if (_signOutTests.remove(test)) test.gone = true;
     if (_signOutTests.isEmpty) _storedAt.clear();
   }
 
@@ -3626,15 +3645,25 @@ class NetCache {
 
   /// [what], a report at [close] of what [tests] match, with what it
   /// says of the next start of the store: a store that marks removals
-  /// empties itself when the mark of one of them was written.
+  /// empties itself when the mark of one of them was written (also when
+  /// there is none: a clear forgot them once it worked), or may still be
+  /// written (a removal that runs, and had not tried to write it).
   static String _whenOpenedNext(String what, Iterable<_SignOutTest> tests) {
-    if (tests.any((test) => test.marked)) {
+    if (tests.isEmpty || tests.any((test) => test.marked)) {
       return '$what: a store that marks removals empties itself when it is '
           'opened next';
     }
+    if (tests.any(
+      (test) => test.running && !test.markTried && !test.elsewhere,
+    )) {
+      return '$what, and the mark of the removal was not written yet: a '
+          'store that marks removals empties itself when it is opened next '
+          'if it writes that mark before it closes, else it may return them '
+          '(clear the cache then)';
+    }
     final mark = tests.any((test) => test.elsewhere)
         ? 'no mark of the removal was written'
-        : 'the mark of the removal could not be written';
+        : 'the mark of the removal was not written';
     return '$what, and $mark: the store may return them when it is opened '
         'next (clear the cache then)';
   }
@@ -3684,11 +3713,14 @@ class NetCache {
         id: id,
       );
       if (failures.failed > failed) unread = true;
+      // Once a clear that worked (or another retry) let them go: what is
+      // stored since is of the next user.
+      if (tests.every((test) => test.gone)) return;
       if (entry == null) continue;
       final storedAt = _storedAt[entry.id] ?? 0;
       final matching = [
         for (final test in tests)
-          if (storedAt < test.number && test.matches(entry)) test,
+          if (!test.gone && storedAt < test.number && test.matches(entry)) test,
       ];
       if (matching.isEmpty) continue;
       failures.matched++;
@@ -3703,10 +3735,92 @@ class NetCache {
     }
     endSlice(watch);
     if (failures.unlisted || failures.cut || unread || _storeClosing) return;
-    _signOutTests.removeWhere(
-      (test) => tests.contains(test) && !left.contains(test),
-    );
+    // And what writes that began before the tests were kept stored since
+    // (see _removeStoredMeanwhile), until none is left: the tests go
+    // below, in the same turn as the last look.
+    do {
+      await _removeStoredMeanwhile(tests, failures, left: left);
+    } while (tests.any((test) => test.storedMeanwhile.isNotEmpty) &&
+        !failures.cut &&
+        !_storeClosing);
+    if (failures.cut || _storeClosing) return;
+    _signOutTests.removeWhere((test) {
+      if (!tests.contains(test) || left.contains(test)) return false;
+      test.gone = true;
+      return true;
+    });
     if (_signOutTests.isEmpty) _storedAt.clear();
+  }
+
+  /// Removes, as a removal for a sign-out with [tests] removes, what
+  /// writes (requests and puts) that began before those tests were kept
+  /// stored while they were (see [_SignOutTest.storedMeanwhile]): the
+  /// listing of the store that the removal went through could not include
+  /// them, and the tests hide them only while they are kept. Not one that
+  /// a write that began later stored again in its place (see [_storedAt]).
+  /// Adds to [left] the tests of what it could not read or remove, and
+  /// notes the failures in [failures]. Returns how many it removed.
+  Future<int> _removeStoredMeanwhile(
+    Iterable<_SignOutTest> tests,
+    _SignOutRemoval failures, {
+    Set<_SignOutTest>? left,
+  }) async {
+    final pending = <String, List<_SignOutTest>>{};
+    for (final test in tests) {
+      for (final id in test.storedMeanwhile) {
+        (pending[id] ??= []).add(test);
+      }
+      test.storedMeanwhile.clear();
+    }
+    var removed = 0;
+    final watch = Stopwatch()..start();
+    for (final MapEntry(key: id, value: of) in pending.entries) {
+      if (_storeClosing) {
+        failures.cut = true;
+        break;
+      }
+      if (watch.elapsedMicroseconds > 500) {
+        await yieldSlice(watch);
+        watch.reset();
+        if (_storeClosing) {
+          failures.cut = true;
+          break;
+        }
+      }
+      final listedAt = _entryRemovals;
+      final failed = failures.failed;
+      final entry = await failures.attempt(
+        () => _store.get(id),
+        null,
+        closing: () => _storeClosing,
+        id: id,
+      );
+      if (failures.failed > failed) left?.addAll(of);
+      if (entry == null ||
+          _isLeftoverId(entry.id, authorized: entry.authorized)) {
+        continue;
+      }
+      final storedAt = _storedAt[entry.id] ?? 0;
+      final matching = [
+        for (final test in of)
+          // Not once a clear that worked let it go (see _SignOutTest.gone).
+          if (!test.gone && storedAt < test.number && test.matches(entry)) test,
+      ];
+      if (matching.isEmpty) continue;
+      failures.matched++;
+      if (await _removeEntry(
+        entry.id,
+        entry.key,
+        listedAt,
+        emit: true,
+        failures: failures,
+      )) {
+        removed++;
+      }
+      if (failures.failed > failed) left?.addAll(matching);
+    }
+    endSlice(watch);
+    return removed;
   }
 
   /// [_removeForSignOutAgain] at a [flush] or a [clearAuthorized], or
@@ -3750,6 +3864,7 @@ class NetCache {
   Future<int> _removeWhere(
     bool Function(CacheEntry entry) test, {
     _SignOutRemoval? failures,
+    _SignOutTest? kept,
   }) async {
     Future<T> guarded<T>(
       Future<T> Function() operation,
@@ -3804,6 +3919,10 @@ class NetCache {
         'read the cache',
         id: id,
       );
+      // For a removal for a sign-out whose test is [kept]: not once a
+      // clear that worked let it go, which removed all that it was for;
+      // what is stored since is of the next user (see _SignOutTest.gone).
+      if (kept != null && kept.gone) break;
       // Not one that a sign-out could not remove: it is not returned, and
       // its removal is tried again at the next flush (see _leftovers). For
       // a sign-out, one that an earlier removal for a sign-out could not
@@ -3812,6 +3931,10 @@ class NetCache {
           (failures == null
               ? _isLeftover(entry)
               : _isLeftoverId(entry.id, authorized: entry.authorized)) ||
+          // For a removal for a sign-out whose test is [kept]: not a
+          // response that a request or a put that began after the call
+          // stored (that of the next user; see _storedAt).
+          (kept != null && (_storedAt[entry.id] ?? 0) >= kept.number) ||
           !test(entry)) {
         continue;
       }
@@ -4364,6 +4487,11 @@ class NetCache {
     _leftoverPartials.clear();
     _leftoversOverflowed = false;
     _authorizedUnreliable = false;
+    for (final test in _signOutTests) {
+      test
+        ..gone = true
+        ..storedMeanwhile.clear();
+    }
     _signOutTests.clear();
     _storedAt.clear();
   }
@@ -5245,15 +5373,17 @@ class NetCache {
     bool authorized = false,
   }) async {
     _checkOpen();
-    // (See _storedAt.)
+    // Both taken when the put is called, as for a request, before
+    // anything is awaited: a sign-out called after the put (also in the
+    // same turn) is one of the user who put it. As for an authorized
+    // request, a marked put is not stored for a user who signed out
+    // meanwhile; and see _storedAt.
+    final generation = _authorizedGeneration;
     final keptAt = _signOutTestsKept;
     await _afterCommits('put');
     // The cache may have closed meanwhile.
     _checkOpen();
     final key = keyFor(target);
-    // As for an authorized request: not stored for a user who signed out
-    // meanwhile.
-    final generation = _authorizedGeneration;
     final id = entryId(key, const {});
     // The mark of a response that this replaces is kept (also of one that
     // a sign-out could not remove): replaced by one without it, its
@@ -6062,13 +6192,21 @@ class NetCache {
         // removal ends before the store closes: as this tells.
         _signOutRemovalLeft = true;
         _signOutRemovalToldAtClose = true;
+        // Whether their marks were written (none while a call waits for
+        // the lock, or when the store failed to write it).
+        final running = [
+          for (final test in _signOutTests)
+            if (test.running) test,
+        ];
         _reportError(
           NetCacheStoreException.incompleteClear(
-            'close did not wait longer than 5 s for the removals in '
-            'progress (remove, removeWhere), one of them for a sign-out '
-            '(removeWhere with forSignOut): what they did not remove may '
-            'still be stored; a store that marks removals empties itself '
-            'when it is opened next',
+            _whenOpenedNext(
+              'close did not wait longer than 5 s for the removals in '
+              'progress (remove, removeWhere), one of them for a sign-out '
+              '(removeWhere with forSignOut): what they did not remove may '
+              'still be stored',
+              running,
+            ),
             CacheClearScope.all,
           ),
           StackTrace.current,
@@ -7610,8 +7748,25 @@ final class _SignOutTest {
   /// for one [elsewhere].
   var marked = false;
 
+  /// Whether the removal tried to write its mark: until then (it waits for
+  /// the lock, or writes it), [marked] is false while the mark may still
+  /// be written.
+  var markTried = false;
+
   /// Whether its removal still runs.
   var running = false;
+
+  /// Whether it went from the tests kept: a clear that worked forgot it,
+  /// or a removal left nothing that it matched. What it matched before is
+  /// gone, and what is stored since is of the next user, which its
+  /// removals that still run leave (see `NetCache._forgetLeftovers`).
+  var gone = false;
+
+  /// The ids of the responses that writes (requests and puts) that began
+  /// before it was kept stored since: what its removal was for, which the
+  /// listing of the store may not include (see
+  /// `NetCache._removeStoredMeanwhile`).
+  final storedMeanwhile = <String>{};
 
   /// Whether [entry] is one that the removal was to remove: also when the
   /// test throws.

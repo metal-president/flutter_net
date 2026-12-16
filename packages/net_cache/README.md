@@ -346,7 +346,8 @@ still there tries once more to write it anew, and deletes it when it
 cannot: a start of the app before the store writes its index then finds
 none, and starts empty (the lock and owner files stay). When it cannot
 delete the file either, `onError` gets a `NetCacheStoreException` whose
-`incompleteClear` is set. A tab of an earlier version that stays open
+`incompleteClear` is set, and the store tries to delete it again when it
+closes. A tab of an earlier version that stays open
 (not loaded again since 0.2.1 came) still writes the values into an
 `IndexedDbStore` database of 0.2.1: a store writes such a record anew
 with the hashes when it opens the database, and when it reads its index
@@ -1342,10 +1343,13 @@ tells nothing; a warning in the log of the store tells of each file the
 first time, and of their number at a later `flush` or close; the store of
 the default disk cache of `net_image` has its log turned off). When both
 files of an entry stay, a later run that can use the directory may find
-that response. A body file that a reader still reads is deleted when the
-reader has read it or let go of it, with no warning. If the app ends
-before that, the file stays, and a later run does not find it as a
-response.
+that response. An entry whose files it deleted is still named in the
+index file there, which it does not delete: a later run that can use the
+directory can list it in `entries()`, with its URL, until it is first
+read; its response is not returned. A body file that a reader still
+reads is deleted when the reader has read it or let go of it, with no
+warning. If the app ends before that, the file stays, and a later run
+does not find it as a response.
 
 `isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns
 false for all of these stores, and does not throw. When the `onError` of

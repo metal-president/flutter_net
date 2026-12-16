@@ -312,6 +312,12 @@ final class DiskStore extends CacheStore {
   /// deletes, which [close] tries again; null when none is owed.
   CacheClearScope? _clearOwed;
 
+  /// The widest scope of a [beforeClear] that could neither write anew nor
+  /// delete the index file of the version before (see
+  /// [_dropIndexOfVersionBefore]), which [close] tries to delete again;
+  /// null when none is owed.
+  CacheClearScope? _indexDropOwed;
+
   /// The file that marks a removal of the cache that is not written yet
   /// (see [beforeClear]): it holds the scope of that removal, and the next
   /// start removes that scope again while it is there.
@@ -4253,29 +4259,58 @@ final class DiskStore extends CacheStore {
         markFailure = error;
         markStack = stack;
       }
-      await _deletePartsLeft(scope);
+      // Each is tried whatever the one before did; the first that failed
+      // is thrown (the mark, the partial bodies, the index file), the
+      // others go to the log.
+      Object? partsFailure;
+      StackTrace? partsStack;
+      try {
+        await _deletePartsLeft(scope);
+      } on Object catch (error, stack) {
+        partsFailure = error;
+        partsStack = stack;
+      }
       Object? indexFailure;
       StackTrace? indexStack;
       try {
         await _dropIndexOfVersionBefore();
+        _indexDropOwed = null;
       } on FileSystemException catch (error, stack) {
         indexFailure = error;
         indexStack = stack;
+        _indexDropOwed = _wider(_indexDropOwed, scope);
       }
-      if (markFailure != null) {
-        if (indexFailure != null) {
-          // Told once: the failure of the mark, often for the same reason.
+      void logAlso(String message, Object error, StackTrace stack) =>
           logMessage(
             enabled: logLevel,
             handler: onLog,
             package: 'net_cache',
             level: LogLevel.warning,
-            message: _indexOfVersionBeforeLeft,
+            message: message,
             time: DateTime.now(),
-            error: indexFailure,
-            stackTrace: indexStack,
+            error: error,
+            stackTrace: stack,
           );
+      if (markFailure != null || partsFailure != null) {
+        if (indexFailure != null) {
+          // Told once: the failure before it, often for the same reason.
+          logAlso(_indexOfVersionBeforeLeft, indexFailure, indexStack!);
         }
+      }
+      if (partsFailure != null) {
+        if (markFailure != null) {
+          logAlso(
+            partsFailure is NetCacheStoreException
+                ? partsFailure.message
+                : '$partsFailure',
+            partsFailure,
+            partsStack!,
+          );
+        } else {
+          Error.throwWithStackTrace(partsFailure, partsStack!);
+        }
+      }
+      if (markFailure != null) {
         Error.throwWithStackTrace(
           NetCacheStoreException.incompleteClear(
             'The disk cache in ${directory.path} could not mark the removal '
@@ -4866,9 +4901,11 @@ final class DiskStore extends CacheStore {
   }
 
   /// What [close] does when a [beforeClear] could not delete everything:
-  /// tries once more, and tells a failure to [onError] and the log. A
-  /// store that left its directory while it ran also tries once more to
-  /// delete its own files there without that (see [_deleteOwnFilesLeft]).
+  /// tries once more (the files of partial bodies, and the index file of
+  /// the version before, see [_indexDropOwed]), and tells a failure to
+  /// [onError] and the log. A store that left its directory while it ran
+  /// also tries once more to delete its own files there without that (see
+  /// [_deleteOwnFilesLeft]).
   Future<void> _retryOwedClear() async {
     try {
       await _sweeping;
@@ -4885,18 +4922,38 @@ final class DiskStore extends CacheStore {
         await _deletePartsLeft(scope);
       }
     } on Object catch (error, stack) {
-      logMessage(
-        enabled: logLevel,
-        handler: onLog,
-        package: 'net_cache',
-        level: LogLevel.warning,
-        message: 'When the store closed: $error',
-        time: DateTime.now(),
-        error: error,
-        stackTrace: stack,
-      );
-      _report(error, stack);
+      _toldAtClose(error, stack);
     }
+    final indexScope = _indexDropOwed;
+    if (indexScope != null && !_directoryNotOpened && _fallback == null) {
+      try {
+        await _dropIndexOfVersionBefore();
+        _indexDropOwed = null;
+      } on FileSystemException catch (error, stack) {
+        _toldAtClose(
+          NetCacheStoreException.incompleteClear(
+            _indexOfVersionBeforeLeft,
+            indexScope,
+            error,
+          ),
+          stack,
+        );
+      }
+    }
+  }
+
+  void _toldAtClose(Object error, StackTrace stack) {
+    logMessage(
+      enabled: logLevel,
+      handler: onLog,
+      package: 'net_cache',
+      level: LogLevel.warning,
+      message: 'When the store closed: $error',
+      time: DateTime.now(),
+      error: error,
+      stackTrace: stack,
+    );
+    _report(error, stack);
   }
 
   static CacheClearScope _wider(CacheClearScope? a, CacheClearScope b) =>

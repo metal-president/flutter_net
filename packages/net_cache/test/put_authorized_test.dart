@@ -202,6 +202,19 @@ void main() {
       expect(await stored(h), isNull);
     });
 
+    test('an entry with the mark whose put was called in the same turn '
+        'before $name is not stored, as the response of an authorized '
+        'request', () async {
+      final h = Harness();
+      addTearDown(h.close);
+      final putting = put(h, authorized: true);
+      await signOut(h.cache);
+      final info = await putting;
+      expect(info.isStored, isFalse);
+      expect(info.notStoredReason, NotStoredReason.authorized);
+      expect(await stored(h), isNull);
+    });
+
     test('an entry without the mark whose put was in progress when $name '
         'ran is stored, as before', () async {
       final h = Harness();

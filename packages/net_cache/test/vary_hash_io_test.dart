@@ -587,18 +587,21 @@ void main() {
                   refused.contains(operation)) ||
               (operation == 'delete' &&
                   at == path('index') &&
-                  refused.contains(operation))) {
+                  refused.contains(operation)) ||
+              (operation == 'delete' &&
+                  at.startsWith(path('partial')) &&
+                  refused.contains('parts'))) {
             throw FileSystemException('Refused by the test', at);
           }
         };
       });
 
       /// A cache over the directory of the earlier version, open, whose
-      /// index file could not be written anew.
-      Future<NetCache> opened() async {
+      /// index file could not be written anew (a server that [breaksOff]).
+      Future<NetCache> opened({bool breaksOff = false}) async {
         await writtenByTheVersionBefore();
         refused = {'rename'};
-        final cache = open(diskStore());
+        final cache = open(diskStore(), breaksOff: breaksOff);
         expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
         expect(_versionOf(directory), 8);
         ownerBefore = File(path('owner')).readAsStringSync();
@@ -704,6 +707,122 @@ void main() {
           ),
           hasLength(1),
         );
+      });
+
+      test('a close with no sign-out before it keeps that file, which the '
+          'next start writes anew', () async {
+        final cache = await opened();
+        await cache.close();
+        expect(indexDeletes, isEmpty);
+        expect(_versionOf(directory), 8);
+        refused = {};
+        final next = open(diskStore());
+        expect(await get(next, _secretOfA), _bodyFor(_secretOfA));
+        expect(requests, isEmpty);
+        await next.flush();
+        expect(_versionOf(directory), 9);
+      });
+
+      group('when a file of a partial body cannot be deleted either', () {
+        /// [opened], with the part of a download of user B that broke off,
+        /// which a first sign-out could not delete (nor the index file):
+        /// the store deletes it again at the next. With [markRefused], the
+        /// first could not write the mark of the removal either.
+        Future<NetCache> withPart({bool markRefused = false}) async {
+          final cache = await opened(breaksOff: true);
+          await expectLater(
+            get(cache, _secretOfB),
+            throwsA(isA<NetCacheNetworkException>()),
+          );
+          // The part is kept once it is written, which the flush waits for.
+          await cache.flush();
+          refused = {'rename', 'delete', 'parts', if (markRefused) 'mark'};
+          await cache.clearAuthorized();
+          expect(incomplete(), isNotEmpty);
+          expect(
+            filesOf(directory).where((file) => file.path.contains('partial')),
+            isNotEmpty,
+          );
+          expect(holding('secret-of-A'), [_index]);
+          errors.clear();
+          logs.clear();
+          return cache;
+        }
+
+        test(
+          'the sign-out still deletes that file, and tells the part',
+          () async {
+            final cache = await withPart();
+            refused = {'rename', 'parts'};
+            await cache.clearAuthorized();
+            expect(File(path('index')).existsSync(), isFalse);
+            expect(holding('secret-of-A'), isEmpty);
+            expect(incomplete(), hasLength(1));
+            expect(incomplete().single.message, contains('partial bodies'));
+          },
+        );
+
+        test('when that file cannot be deleted either, the sign-out tells '
+            'the part, the log that file, and the close deletes it once it '
+            'can', () async {
+          final cache = await withPart();
+          refused = {'rename', 'delete', 'parts'};
+          await cache.clearAuthorized();
+          expect(incomplete(), hasLength(1));
+          expect(incomplete().single.message, contains('partial bodies'));
+          expect(
+            logs.where(
+              (log) =>
+                  log.level == LogLevel.warning &&
+                  log.message.contains('could neither write anew nor delete'),
+            ),
+            hasLength(1),
+          );
+          expect(holding('secret-of-A'), [_index]);
+          // The index still cannot be written anew at the close, but it
+          // can be deleted.
+          refused = {'rename'};
+          errors.clear();
+          await cache.close();
+          expect(File(path('index')).existsSync(), isFalse);
+          expect(holding('secret-of-A'), isEmpty);
+        });
+
+        test('a close that cannot delete that file tells it with '
+            'incompleteClear', () async {
+          final cache = await withPart();
+          refused = {'rename', 'delete', 'parts'};
+          await cache.clearAuthorized();
+          errors.clear();
+          await cache.close();
+          expect(
+            incomplete().map((error) => error.incompleteClear),
+            everyElement(CacheClearScope.authorized),
+          );
+          expect(
+            incomplete().map((error) => error.message),
+            contains(contains('could neither write anew nor delete')),
+          );
+          expect(holding('secret-of-A'), [_index]);
+        });
+
+        test('when the mark cannot be written either, the sign-out tells '
+            'the mark, and the log the part and that file', () async {
+          final cache = await withPart(markRefused: true);
+          refused = {'rename', 'delete', 'parts', 'mark'};
+          await cache.clearAuthorized();
+          expect(incomplete(), hasLength(1));
+          expect(incomplete().single.message, contains('could not mark'));
+          final warnings = [
+            for (final log in logs)
+              if (log.level == LogLevel.warning) log.message,
+          ];
+          expect(warnings, contains(contains('partial bodies')));
+          expect(
+            warnings,
+            contains(contains('could neither write anew nor delete')),
+          );
+        });
       });
 
       test('when that file can be written anew by then, it is written, '
