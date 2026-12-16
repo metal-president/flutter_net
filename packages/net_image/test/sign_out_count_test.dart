@@ -1,9 +1,8 @@
 // What NetImage.clearAuthorized returns and tells when a cache cannot
 // remove a response of an authorized request: the count includes it
-// (unlike NetCache.clearAuthorized since 0.2.1), and the flush that
-// writes the removal of what is stored without the mark of an authorized
-// request under a key that counts (what NetImage.put stored) tells it once
-// more.
+// (unlike NetCache.clearAuthorized since 0.2.1), and it is told once, also
+// when the call removes what is stored without the mark of an authorized
+// request under a key that counts (what NetImage.put stored).
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
@@ -139,8 +138,8 @@ void main() {
   );
 
   testWidgets('when it also removes an image that NetImage.put stored '
-      'without the mark, the flush that writes that removal tells the one '
-      'left once more', (tester) async {
+      'without the mark, that removal (part of the sign-out) does not tell '
+      'the one left once more', (tester) async {
     await tester.runAsync(() async {
       await cache.get(Uri.parse(_kept), headers: _a);
       // The app stores an upload before any request of its URL with
@@ -152,7 +151,7 @@ void main() {
       store.refused.add(_kept);
       expect(await NetImage.clearAuthorized(cache: cache), 2);
       expect((await store.entries()).map((entry) => entry.key), [_kept]);
-      expect(incomplete(), hasLength(2));
+      expect(incomplete(), hasLength(1));
     });
   });
 

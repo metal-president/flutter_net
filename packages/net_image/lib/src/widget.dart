@@ -800,11 +800,7 @@ class NetImage extends StatefulWidget {
   /// response of an authorized request that a cache could not remove
   /// counts too (`NetCache.clearAuthorized` leaves it out of its count):
   /// the `onError` of that cache gets an `incompleteClear` for it
-  /// (`onCacheError` of [configure], for a default cache), and once more
-  /// from the flush that writes the removal of what is stored without the
-  /// mark under a key that counts (such as what [put] stored, or a public
-  /// image that a widget that may send credentials got from the cache;
-  /// see below), when the call removed such an entry from that cache.
+  /// (`onCacheError` of [configure], for a default cache).
   ///
   /// An image counts when its request was authorized, whether its response
   /// was stored or not: by the `headers` it was given, or by those its
@@ -812,9 +808,13 @@ class NetImage extends StatefulWidget {
   /// `client` adds itself cannot be told: such images are not found. What
   /// is stored under the URL of an image that counts, without the mark of
   /// an authorized request (an image that [put] stored), is removed too,
-  /// and that removal is written before this returns, unless the store
-  /// can neither write its index nor delete the files (see
-  /// `NetCache.clearAuthorized`). An image counts for that from such a
+  /// as part of the sign-out (`NetCache.removeWhere` with `forSignOut`):
+  /// that removal is written before this returns, unless the store can
+  /// neither write its index nor delete the files (see
+  /// `NetCache.clearAuthorized`); when it cannot end (a `close` that does
+  /// not wait longer for it) or the store fails, the `onError` of that
+  /// cache gets an `incompleteClear`, and the next start empties a disk
+  /// cache. An image counts for that from such a
   /// load by a widget or a provider, or a [prefetch] with such `headers`,
   /// to the next call of this method or of [clearAll] without [cache]
   /// (a call with [cache] removes what [put] stored under its URL from
@@ -843,8 +843,10 @@ class NetImage extends StatefulWidget {
   /// example). Close a cache that this call clears only once the call
   /// has returned. One that is closed while the call runs still loses
   /// its responses of authorized requests (its `close` waits for their
-  /// removal), but what [put] stored under their URLs can stay, and a
-  /// warning can be logged.
+  /// removal). When its `close` does not wait longer for the removal of
+  /// what [put] stored under their URLs (5 seconds), that removal stops,
+  /// its `onError` gets an `incompleteClear`, and the next start empties
+  /// it when it is a disk cache.
   ///
   /// The sign-out lasts from the call to its end. An image that may be
   /// requested with credentials (one with a `headersBuilder`, whatever it
@@ -1071,15 +1073,17 @@ class NetImage extends StatefulWidget {
         final c = asked[passed++];
         if (keys.isEmpty && requested.isEmpty) continue;
         try {
-          final count = await c.removeWhere(
+          // As part of the sign-out: written before it returns, like the
+          // removal of the responses of authorized requests, so that an
+          // app that ends right afterwards does not find the image at its
+          // next start; and when it cannot end (a close that does not wait
+          // longer, a store that fails), the cache tells it and keeps the
+          // mark of a removal of all, so that the next start empties it.
+          removed += await c.removeWhere(
             (entry) =>
                 keys.contains(entry.key) || requested.contains(entry.key),
+            forSignOut: true,
           );
-          removed += count;
-          // Written before the call returns, like the removal of the
-          // responses of authorized requests: an app that ends right
-          // afterwards does not find the image at its next start.
-          if (count > 0) await c.flush();
         } on Object catch (error, stack) {
           passFailed = true;
           failed(error, stack);

@@ -123,8 +123,11 @@ void main() {
     await earlierRun();
     final told = <Object>[];
     NetImage.configure(onCacheError: (error, _) => told.add(error));
+    // Every sync of the index, also of a new index file that a flush
+    // writes in its place.
     DiskStore.debugBeforeFileOperation = (operation, path) async {
-      if (operation == 'sync' && path.endsWith('index')) {
+      final name = path.split(Platform.pathSeparator).last;
+      if (operation == 'sync' && name.startsWith('index')) {
         throw FileSystemException('Refused by the test', path);
       }
     };

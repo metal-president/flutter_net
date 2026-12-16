@@ -28,12 +28,6 @@
 - `NetImage.clearAuthorized` still counts, in what it returns, a
   response of an authorized request that a cache could not remove
   (`NetCache.clearAuthorized` no longer does, since `net_cache` 0.2.1).
-  When the call also removes from that cache an image stored without the
-  mark of an authorized request under a URL that counts (such as one
-  that `NetImage.put` stored, or a public image that a widget that may
-  send credentials got from the cache), the flush that writes that
-  removal gives the `onError` of the cache a second `incompleteClear`
-  for the response that is left.
 - When the disk cache could not be used since the app started,
   `NetImage.clearAuthorized` and `NetImage.clearAll` delete what earlier
   runs stored on the disk if the directory can be used at that moment
@@ -69,7 +63,12 @@
   forget that URL, so the two calls can come in either order. A
   `NetImage.prefetch` with the headers of an authorized request now
   counts as such a load too. Before, such an image could stay in the
-  default caches and be shown to the next user.
+  default caches and be shown to the next user. That removal is part of
+  the sign-out (`removeWhere` with `forSignOut` of `net_cache` 0.2.1):
+  it is written before the call returns, and when a `close` of the cache
+  does not wait longer for it, or the cache cannot remove the image, the
+  `onError` of the cache gets an `incompleteClear`, and the next start
+  empties a disk cache.
 - `NetImage.put` stores an image as one of an authorized request (see
   `put` of `NetCache` 0.2.1) when its URL was requested with credentials
   since the last `NetImage.clearAuthorized` or `NetImage.clearAll`
