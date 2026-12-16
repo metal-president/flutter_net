@@ -895,6 +895,103 @@ void main() {
       expect((await fetch(before)).$1.statusCode, 403);
     });
 
+    for (final call in ['clearAuthorized', 'clear']) {
+      for (final during in [false, true]) {
+        test('forgets the lengths of the bodies of earlier responses ($call'
+            '${during ? ', one that arrives during the sign-out' : ''}): a '
+            'range of the next user is not taken for the whole body by the '
+            'length of the body of the user who signed out', () async {
+          // A body of each user, of another length: 80 bytes for a.
+          const aLength = 80;
+          final held = Completer<void>();
+          origin.routes['/own.mp4'] = (request) async {
+            // Closed by the server's handler.
+            // ignore: close_sinks
+            final response = request.response;
+            final user = request.headers.value('authorization')!;
+            final ofA = user.endsWith('a');
+            if (ofA && during) await held.future;
+            final body = utf8.encode(user * (ofA ? 10 : 30));
+            response.headers
+              ..set('content-type', 'video/mp4')
+              ..set('accept-ranges', 'bytes');
+            var start = 0;
+            var end = body.length;
+            final range = request.headers.value('range');
+            if (range != null) {
+              final match = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(range)!;
+              start = int.parse(match[1]!);
+              if (match[2]!.isNotEmpty) end = int.parse(match[2]!) + 1;
+              response
+                ..statusCode = 206
+                ..headers.set(
+                  'content-range',
+                  'bytes $start-${end - 1}/${body.length}',
+                );
+            }
+            response
+              ..contentLength = end - start
+              ..add(body.sublist(start, end));
+          };
+          final own = origin.base.resolve('/own.mp4');
+          Future<void> signOut() =>
+              call == 'clear' ? cache.clear() : cache.clearAuthorized();
+          const b = {'authorization': 'Bearer b'};
+          if (during) {
+            // Sent before the sign-out; its response reaches the player
+            // once the sign-out began, and a URL of the next user was
+            // made, and before the sign-out ends the requests of that
+            // user (its store waits until then).
+            final head = Completer<void>();
+            var holding = false;
+            DiskStore.debugBeforeFileOperation = (_, _) async {
+              if (holding) await head.future;
+            };
+            addTearDown(() {
+              DiskStore.debugBeforeFileOperation = null;
+              if (!head.isCompleted) head.complete();
+            });
+            final request = await player.openUrl(
+              'GET',
+              proxy.urlFor(own, headers: a),
+            );
+            final responding = request.close();
+            while (origin.count('/own.mp4') == 0) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
+            holding = true;
+            final signingOut = signOut();
+            proxy.urlFor(own, headers: b);
+            held.complete();
+            final first = await responding;
+            expect(first.statusCode, 200);
+            holding = false;
+            head.complete();
+            await first.drain<void>().then((_) {}, onError: (Object _) {});
+            await signingOut;
+          } else {
+            final (first, firstBody) = await fetch(
+              proxy.urlFor(own, headers: a),
+            );
+            expect(first.statusCode, 200);
+            expect(firstBody, hasLength(aLength));
+            await signOut();
+          }
+
+          final (response, body) = await fetch(
+            proxy.urlFor(own, headers: b),
+            range: 'bytes=0-${aLength - 1}',
+          );
+          expect(response.statusCode, 206);
+          expect(
+            response.headers.value('content-range'),
+            startsWith('bytes 0-${aLength - 1}/'),
+          );
+          expect(body, hasLength(aLength));
+        });
+      }
+    }
+
     test('the origins of the user who signed out no longer count', () async {
       final plain = movie();
       for (var i = 0; i < 5; i++) {

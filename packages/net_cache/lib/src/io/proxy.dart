@@ -164,6 +164,9 @@ final class NetCacheProxy {
     if (signOuts != _tokenSignOuts) {
       _token = _newToken();
       _tokenSignOuts = signOuts;
+      // And the lengths of the bodies of earlier responses: the body of
+      // the next user at the same URL may have another one (see _serve).
+      _lengths.clear();
     }
     return _token;
   }
@@ -616,7 +619,10 @@ final class NetCacheProxy {
       )?.length,
       _ => null,
     };
-    if (total != null && !encoded) _rememberLength(url, total);
+    // Not that of a user who signed out meanwhile (see _currentToken).
+    if (total != null && !encoded && !_signedOut(origin)) {
+      _rememberLength(url, total);
+    }
 
     // The first bytes, to recognize a playlist.
     final first = <List<int>>[];

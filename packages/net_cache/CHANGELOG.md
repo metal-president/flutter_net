@@ -207,6 +207,10 @@
   earlier URL (the player of the user who signed out, or an app that saw
   it) could still ask the proxy for any path of the origins registered
   without headers, and get what the cache returns for it. Since 0.1.0.
+  The proxy also forgets then the lengths of the bodies that it served:
+  a range that the next user asked for at the same URL, up to the length
+  of the body of the user who signed out, was taken for the whole body,
+  and answered with the whole body of the next user. Since 0.1.0.
 - A `DiskStore` that discarded its index when it opened (one that is not
   valid, for example) and could not delete the files of the parts of
   interrupted downloads took those parts on, although it tried again to
@@ -301,9 +305,10 @@
   that still plays one, also media that needs no headers, gets 403 at
   its next request (a seek, the next HLS segment, a reload of a live
   playlist), also after a `clear` that only frees space. Make the URLs
-  anew when the call has returned. The requests for URLs made without
-  headers that the proxy had accepted before the call go on, and the URLs
-  of the proxy in an HLS playlist that one of them gets are refused.
+  anew with `urlFor` when the call has returned. The requests for URLs
+  made without headers that the proxy had accepted before the call go
+  on, and the URLs of the proxy in an HLS playlist that one of them gets
+  are refused.
 - An entry that `put` or `putStream` stores in place of one stored for
   an authorized request keeps that mark, so that `clearAuthorized`
   removes it: also when that response has `Vary` values, since the entry
