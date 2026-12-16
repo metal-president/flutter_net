@@ -3550,12 +3550,15 @@ class NetCache {
   /// rest from the store: it fails. A file that a reader is still reading
   /// stays until the reader has read it, or let go of it (with a response
   /// whose body is never read and that the app still holds: until the
-  /// store is opened next; closing the cache does not delete that file):
-  /// the body of a stored response, and the part of an
-  /// earlier download that such a request continues. The files that
-  /// `NetCacheFiles.getFile` returned for such requests are deleted, also
-  /// a stored file that it protects, and a `getFile` of such a request in
-  /// progress throws [NetCacheCancelledException] (see `getFile`). A
+  /// store is opened next; closing the cache does not delete that file),
+  /// for the body of a stored response and for the part of an earlier
+  /// download that such a request continues. A read whose stream was
+  /// cancelled closes the file a moment later, later on Windows: this
+  /// call, [flush] and [close] wait for that, 1 second at most. The files
+  /// that `NetCacheFiles.getFile` returned for such requests are deleted,
+  /// also a stored file that it protects, and a `getFile` of such a
+  /// request in progress throws [NetCacheCancelledException] (see
+  /// `getFile`). A
   /// response that starts to arrive after the call is not written at all: its
   /// [CacheInfo.isStored] is false, with [NotStoredReason.authorized].
   /// If a store does not end the write of a body within [responseTimeout]

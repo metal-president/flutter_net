@@ -276,9 +276,11 @@ The details:
 - A file that a reader is still reading stays until the reader has read
   it, or let go of it (with a response whose body is never read and that
   the app still holds: until the store is opened next; closing the cache
-  does not delete that file). This holds for the
-  body of a stored response, and for the part of an earlier download that
-  such a request continues.
+  does not delete that file), for the body of a stored response and for
+  the part of an earlier download that such a request continues. A read
+  whose stream was cancelled closes the file a moment later, later on
+  Windows: the call, `flush` and `close` wait for that, 1 second at most,
+  so that the file is gone when they return.
 - The files that `getFile` returned for such requests are deleted, also
   a stored file that it protects, and a `getFile` of such a request that
   is still in progress fails with `NetCacheCancelledException` (see

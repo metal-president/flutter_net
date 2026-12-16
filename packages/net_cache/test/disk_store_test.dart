@@ -2567,13 +2567,8 @@ void main() {
     ]) {
       test('the part that a continued download of an authorized request '
           'reads stays after clearAuthorized until $ending', () async {
-        // Not on Windows (it does not apply): where closing a file takes
-        // longer, the cache can be closed before the read that it stopped
-        // has closed the file, which then stays until the store is opened
-        // next (the last ending).
-        if (ending.startsWith('the cache is closed') && _skippedOnWindows()) {
-          return;
-        }
+        // Also on Windows, where closing a file takes longer: the close
+        // waits for the read that it stopped to close the file.
         const mb = 1 << 20;
         const headers = {
           'cache-control': 'max-age=3600',
@@ -2641,6 +2636,10 @@ void main() {
         await cache.clearAuthorized();
         // Only the part, which the reader still reads.
         expect(responseFiles(), [contains('${6 * mb} B')]);
+        // As where closing a file takes longer (Windows).
+        DiskStore.debugBeforeReadClose = (_) =>
+            Future<void>.delayed(const Duration(milliseconds: 300));
+        addTearDown(() => DiskStore.debugBeforeReadClose = null);
 
         switch (ending) {
           case 'its reader read it':
@@ -2666,17 +2665,9 @@ void main() {
             expect(responseFiles(killed), isEmpty);
             return;
         }
+        // When its reader left: the flush waits for the read that used the
+        // file to close it, which takes a moment, longer on Windows.
         await cache.flush();
-        if (ending == 'its reader left') {
-          // The file goes once the read that used it has closed it, which
-          // a flush does not wait for: a moment later where closing a
-          // file takes longer.
-          final leaving = Stopwatch()..start();
-          while (responseFiles().isNotEmpty &&
-              leaving.elapsed < const Duration(seconds: 10)) {
-            await Future<void>.delayed(const Duration(milliseconds: 5));
-          }
-        }
         expect(responseFiles(), isEmpty);
         expect(await cache.count(), 0);
       });

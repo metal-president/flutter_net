@@ -198,6 +198,12 @@ final class DiskStore extends CacheStore {
   @visibleForTesting
   static int debugFilesOpened = 0;
 
+  /// Called by a read of a body file (or of a partial body) with the path
+  /// of the file, before it closes the file and gives it back, for tests:
+  /// the read waits for the future it returns.
+  @visibleForTesting
+  static Future<void> Function(String path)? debugBeforeReadClose;
+
   /// How many files reads use now (see [debugState]). For tests.
   @visibleForTesting
   int get debugFilesInUse => _pins.length;
@@ -2413,11 +2419,15 @@ final class DiskStore extends CacheStore {
   /// Whether [name] is the headers file of an entry.
   bool _isHeadersFile(String name) => _entryNamed(name) != null;
 
-  /// Deletes [file], unless a read uses it or the index file still names
-  /// it. With [summarized], the caller tells the deletes that failed in
-  /// one report (see [_reportLeftAfterClear]): each one is logged for
-  /// debugging only.
-  Future<void> _delete(File file, {bool summarized = false}) async {
+  /// Deletes [file], unless a read uses it ([inUse]: also then) or the
+  /// index file still names it. With [summarized], the caller tells the
+  /// deletes that failed in one report (see [_reportLeftAfterClear]), and
+  /// each one is logged at the debug level.
+  Future<void> _delete(
+    File file, {
+    bool summarized = false,
+    bool inUse = false,
+  }) async {
     // After a fallback to memory, the directory may be another store's:
     // only the store's own files are deleted. (A second defence: what is
     // deleted after a fallback is chosen by _deleteOwn and by the list
@@ -2425,7 +2435,7 @@ final class DiskStore extends CacheStore {
     if (_fallback != null && !(_ownFiles?.contains(file.path) ?? false)) {
       return;
     }
-    if (_pins.containsKey(file.path)) {
+    if (!inUse && _pins.containsKey(file.path)) {
       // Deleted when the reads that use it end.
       _deferredDeletes.add(file.path);
       return;
@@ -2787,11 +2797,37 @@ final class DiskStore extends CacheStore {
     if (cipher == null) {
       return _readFile(file, start: start, end: end, onClose: onClose);
     }
-    final body = _decrypted(meta, cipher, _readFile(file, onClose: onClose));
+    final givenBack = Completer<void>();
+    final path = file.path;
+    var started = false;
+    var letGo = false;
+    final body = _decrypted(
+      meta,
+      cipher,
+      _readFile(
+        file,
+        onClose: onClose,
+        givenBack: givenBack,
+        onListen: () {
+          started = true;
+          if (letGo) _letGo(givenBack, path);
+        },
+      ),
+    );
     if (meta.storedSize > decryptWholeBytes) {
-      return start == 0 && end == null
-          ? body
-          : sliceBody(body, start, end ?? meta.size);
+      // The decryption hears of a cancel at its next chunk, not before:
+      // the read counts as let go at the cancel (see _letGo), or when it
+      // starts after it. One that never starts gives nothing back (the
+      // file goes back when its stream is collected).
+      return _onCancelAtOnce(
+        start == 0 && end == null
+            ? body
+            : sliceBody(body, start, end ?? meta.size),
+        () {
+          letGo = true;
+          if (started) _letGo(givenBack, path);
+        },
+      );
     }
     final builder = BytesBuilder();
     try {
@@ -2973,17 +3009,22 @@ final class DiskStore extends CacheStore {
   }
 
   /// The bytes of [file], or those from [start] to [end] (exclusive).
-  /// [onClose] runs once the file was read or the read was cancelled.
+  /// [onClose] runs once the file was read or the read was cancelled, and
+  /// [givenBack] (when given) completes right after it. [onListen] runs
+  /// when the returned stream is listened to.
   Stream<List<int>> _readFile(
     File file, {
     int start = 0,
     int? end,
     void Function()? onClose,
+    Completer<void>? givenBack,
+    void Function()? onListen,
   }) {
     late final StreamController<List<int>> controller;
     var cancelled = false;
     Completer<void>? resumed;
     final done = Completer<void>();
+    final released = givenBack ?? Completer<void>();
     void wake() {
       final waiting = resumed;
       if (waiting != null && !waiting.isCompleted) waiting.complete();
@@ -3020,6 +3061,8 @@ final class DiskStore extends CacheStore {
         // After a cancel, nothing listens.
         if (!cancelled) controller.addError(error, stack);
       } finally {
+        final hook = debugBeforeReadClose;
+        if (hook != null) await hook(file.path);
         try {
           await handle?.close();
         } on Object {
@@ -3027,6 +3070,7 @@ final class DiskStore extends CacheStore {
         }
         if (acquired) _files.release();
         onClose?.call();
+        if (!released.isCompleted) released.complete();
         if (!cancelled) unawaited(controller.close());
         done.complete();
       }
@@ -3036,11 +3080,13 @@ final class DiskStore extends CacheStore {
     final unread = Object();
     controller = StreamController<List<int>>(
       onListen: () {
+        onListen?.call();
         if (onClose != null) _unread.detach(unread);
         unawaited(read());
       },
       onResume: wake,
       onCancel: () {
+        _letGo(released, file.path);
         cancelled = true;
         wake();
         // Once the file is closed and its slot free.
@@ -3054,6 +3100,100 @@ final class DiskStore extends CacheStore {
 
   /// Runs the `onClose` of a read whose stream was dropped unread.
   static final _unread = Finalizer<void Function()>((onClose) => onClose());
+
+  /// The reads of body files that were let go before their end (their
+  /// streams cancelled, by the app or by the cache as it closes) and that
+  /// have not given their files back yet (see [_readFile]), with the path
+  /// of each file.
+  final _readsLetGo = <Future<void>, String>{};
+
+  /// Records a read let go before it gave its file back ([givenBack] not
+  /// completed yet), once: [flush] and [close] wait for it (see
+  /// [_waitForReadsLetGo]).
+  void _letGo(Completer<void> givenBack, String path) {
+    if (givenBack.isCompleted) return;
+    final giving = givenBack.future;
+    if (_readsLetGo.containsKey(giving)) return;
+    _readsLetGo[giving] = path;
+    unawaited(giving.then((_) => _readsLetGo.remove(giving)));
+  }
+
+  /// [body], whose cancel calls [onCancel] at once, before it reaches what
+  /// [body] reads.
+  static Stream<List<int>> _onCancelAtOnce(
+    Stream<List<int>> body,
+    void Function() onCancel,
+  ) {
+    late StreamSubscription<List<int>> source;
+    final controller = StreamController<List<int>>(sync: true);
+    controller.onListen = () {
+      source = body.listen(
+        controller.add,
+        onError: controller.addError,
+        onDone: controller.close,
+      );
+    };
+    controller.onPause = () => source.pause();
+    controller.onResume = () => source.resume();
+    controller.onCancel = () {
+      onCancel();
+      return source.cancel();
+    };
+    return controller.stream;
+  }
+
+  /// How long [flush] and [close] wait for [_readsLetGo].
+  static const _readsLetGoLimit = Duration(seconds: 1);
+
+  /// Waits until the reads let go so far have given their files back,
+  /// which lets the file of an entry removed meanwhile be deleted (see
+  /// [_unpin]), within [_readsLetGoLimit] ([flush], [clear] and [close]): a read closes its file a moment
+  /// after the cancel, later on Windows, and a read that waits for a file
+  /// slot gives its file back once it has one. A read that goes on is not
+  /// waited for.
+  Future<void> _waitForReadsLetGo(String call) async {
+    if (_readsLetGo.isEmpty) return;
+    final reads = [..._readsLetGo.keys];
+    final limit = Completer<void>();
+    final timer = Timer(_readsLetGoLimit, limit.complete);
+    try {
+      await Future.any([Future.wait(reads), limit.future]);
+    } finally {
+      timer.cancel();
+    }
+    final left = reads.where(_readsLetGo.containsKey).length;
+    if (left == 0) return;
+    final String then;
+    if (call != 'close') {
+      then = 'goes when the read ends, or when the store is opened next';
+    } else if (Platform.isWindows) {
+      then = 'stays until the store is opened next';
+    } else {
+      then = 'is deleted all the same, unless something else still uses it';
+    }
+    _warn(
+      '$call did not wait longer than ${_readsLetGoLimit.inSeconds} s for '
+      'the end of $left ${left == 1 ? 'read' : 'reads'} that '
+      '${left == 1 ? 'was' : 'were'} let go: the file of an entry removed '
+      'or cleared meanwhile $then',
+    );
+  }
+
+  /// As the store closes, where a file that is open can be deleted: the
+  /// files to be deleted that no use holds but reads let go (which did not
+  /// give them back within [_readsLetGoLimit]) go now. They would go when
+  /// those reads end, which a closed store no longer does (see [_unpin]).
+  Future<void> _deleteFilesOfReadsLetGo() async {
+    final uses = <String, int>{};
+    for (final path in _readsLetGo.values) {
+      uses[path] = (uses[path] ?? 0) + 1;
+    }
+    for (final MapEntry(key: path, value: count) in uses.entries) {
+      if (_pins[path] == count && _deferredDeletes.remove(path)) {
+        await _delete(File(path), inUse: true);
+      }
+    }
+  }
 
   @override
   Future<CacheWriter> openWrite(CacheEntry entry) async {
@@ -3760,6 +3900,10 @@ final class DiskStore extends CacheStore {
     } finally {
       if (identical(_clearing, clearing)) _clearing = null;
     }
+    // The files that reads let go still used are deleted once those reads
+    // give them back, as after a flush.
+    await _waitForReadsLetGo('clear');
+    await _deleting;
   }
 
   /// Before the cache removes the entries of [scope] (at a sign-out, or a
@@ -4688,6 +4832,7 @@ final class DiskStore extends CacheStore {
   @override
   Future<void> flush() async {
     await _ensureReady();
+    await _waitForReadsLetGo('flush');
     if (_fallback != null) {
       // Nothing to write in memory. The files that this store wrote in
       // the directory it left are deleted in the background: gone when
@@ -4782,6 +4927,15 @@ final class DiskStore extends CacheStore {
   /// opened next. So wait for the calls in progress, a `remove` for
   /// example, before you close the store.
   ///
+  /// The file of an entry removed while a read uses it is deleted when the
+  /// read ends. A read that was let go before its end (its stream
+  /// cancelled, by the app or by a cache that closes) closes its file a
+  /// moment later, later on Windows: close, like [flush] and [clear],
+  /// waits for that, 1 second at most, with a warning in the log past it.
+  /// Past it, close deletes such a file all the same on platforms other
+  /// than Windows (unless something else still uses it); on Windows the
+  /// file stays until the store is opened next.
+  ///
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;
   /// a `close` called during that returns once the store closed its index
@@ -4862,6 +5016,7 @@ final class DiskStore extends CacheStore {
     _flushTimer?.cancel();
     _flushTimer = null;
     await _retryOwedClear();
+    await _waitForReadsLetGo('close');
     final fallback = _fallback;
     if (fallback != null) {
       _closed = true;
@@ -4926,6 +5081,7 @@ final class DiskStore extends CacheStore {
         _reportFlushFailure(error, stack);
       }
     }
+    if (!Platform.isWindows) await _deleteFilesOfReadsLetGo();
     await _deleting;
     await _retryPendingDeletes();
     // The mark of a removal goes when what it marks is written now.

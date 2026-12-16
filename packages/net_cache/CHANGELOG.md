@@ -224,6 +224,19 @@
   lock the directory again) could return while the store still had its
   lock file open there, or its index file while a write to it was in
   progress. It now returns once the store closed both. Since 0.2.0.
+- The file of a response removed while a read used it (by a sign-out,
+  for example: a stored body, or the part of an earlier download that a
+  request continued) could stay after a `DiskStore.close` until the store
+  was opened next, when the read's stream had been cancelled (by the app,
+  or by the cache as it closed) and the read had not closed the file yet:
+  on Windows, where closing a file takes longer. After a `flush` or a
+  `clear`, it went a moment later. `flush`, `clear` and `close` now wait
+  for such reads to close their files, 1 second at most (see Behaviour
+  changes): the file is gone when they return. Past that, a warning goes
+  to the log; after a `flush` or a `clear`, the file goes when the read
+  ends; as the store closes, it is deleted all the same on platforms
+  other than Windows (unless something else still uses it), and stays
+  until the store is opened next on Windows. Since 0.1.0.
 
 ### New
 
@@ -351,6 +364,11 @@
   `NetCache.updates` that awaits `close` inside an `await for` loop over
   `updates`, while another call closes the cache, waits the 10 seconds:
   the first call, which closes that stream, waits for that listener.
+- `DiskStore.flush`, `clear` and `close`, and with them `flush`,
+  `clearAuthorized`, `clear` and `close` of the cache, wait 1 second at
+  most for the reads of bodies whose streams were cancelled before their
+  end to close their files (see Fixes). A read that goes on is not
+  waited for.
 
 ### Changes
 
