@@ -7,6 +7,12 @@ import 'package:meta/meta.dart';
 @internal
 void Function(int microseconds)? debugSliceObserver;
 
+/// The length of a slice of the work of the cache that writes bodies,
+/// evicts entries and trims, in microseconds: 500. For tests that need a
+/// slice to go on past an operation that they hold.
+@internal
+int debugSliceMicroseconds = 500;
+
 /// Whether the work that the cache does in slices goes on without
 /// returning to the event loop between them. For tests with a fake clock,
 /// which runs no timer unless the test elapses time: set through

@@ -5112,6 +5112,12 @@ class NetCache {
   /// least recently used entries until the store is within its limits.
   /// Runs automatically in small steps (first a minute after the cache is
   /// first used, then every few hours); call it to run it now.
+  ///
+  /// A response that is stored, a [put], a sign-out or a [close] that comes
+  /// meanwhile waits for one step (about half a millisecond, and one
+  /// operation of the store), not for the whole trim; the next step goes on
+  /// from what the store holds then. A [close] ends it: a store left over
+  /// its limits gets back within them at the next write.
   Future<void> trim() async {
     _checkOpen();
     await _afterCommits('trim');
@@ -5119,7 +5125,7 @@ class NetCache {
     _checkOpen();
     final running = _trimming;
     if (running != null) return running;
-    final future = _writeLock.run(_trimNow);
+    final future = _writeLock.runInSlices(_trimNow);
     _trimming = future;
     try {
       await future;
@@ -5128,7 +5134,9 @@ class NetCache {
     }
   }
 
-  Future<void> _trimNow() async {
+  /// The work of [trim], under the write lock, which [pause] frees between
+  /// two slices (see [_Lock.runInSlices]).
+  Future<void> _trimNow(Future<void> Function() pause) async {
     _lastTrim = now();
     final time = now();
     _protected.removeWhere((_, until) => !until.isAfter(time));
@@ -5159,65 +5167,88 @@ class NetCache {
       final cutoff = time.subtract(maxUnused);
       final skip = {..._protected.keys};
       final watch = Stopwatch()..start();
-      Future<void> yieldIfLong() async {
-        if (watch.elapsedMicroseconds > _sliceMicroseconds) {
-          await yieldSlice(watch);
-          watch.reset();
-        }
+      // The end of a slice, with the lock free meanwhile: false once the
+      // cache closed then.
+      Future<bool> nextSlice() async {
+        endSlice(watch);
+        await pause();
+        watch.reset();
+        return !_closed;
       }
 
       batches:
       for (;;) {
-        await yieldIfLong();
-        final batch = await _guardStore(
-          () => _store.evictionCandidates(
-            // A store that sorts for each call gives everything at once.
-            count: _store.keepsEvictionOrder ? 64 : 1 << 30,
-            // Before every eviction time: only the order of use.
-            now: _beforeAnyTime,
-            skip: skip,
-          ),
-          const <CacheEntry>[],
-          'read the cache',
-        );
-        if (batch.isEmpty) break;
-        for (final entry in batch) {
-          if (_closed) return;
-          if (!entry.lastAccessedAt.isBefore(cutoff)) break batches;
-          skip.add(entry.id);
-          // Protected meanwhile.
-          if (_protected.containsKey(entry.id)) continue;
-          final removed = await _guardStore(
-            () async {
-              await _store.remove(entry.id);
-              return true;
-            },
-            false,
-            'update the cache',
+        if (watch.elapsedMicroseconds > _sliceMicroseconds &&
+            !await nextSlice()) {
+          return;
+        }
+        // Counts from the listing to the removals: an entry that a remove
+        // or a removeWhere removes meanwhile is told by it, not here (see
+        // _removeOnce).
+        _countingRemovals++;
+        try {
+          final listedAt = _entryRemovals;
+          final batch = await _guardStore(
+            () => _store.evictionCandidates(
+              // A store that sorts for each call gives everything at once.
+              count: _store.keepsEvictionOrder ? 64 : 1 << 30,
+              // Before every eviction time: only the order of use.
+              now: _beforeAnyTime,
+              skip: skip,
+            ),
+            const <CacheEntry>[],
+            'read the cache',
           );
-          if (removed) {
-            _emit(CacheChange(key: entry.key, type: CacheChangeType.evicted));
+          if (batch.isEmpty) break;
+          for (final entry in batch) {
+            if (_closed) return;
+            if (!entry.lastAccessedAt.isBefore(cutoff)) break batches;
+            skip.add(entry.id);
+            // Protected meanwhile.
+            if (_protected.containsKey(entry.id)) continue;
+            final removed = await _guardStore(
+              () => _removeOnce(entry.id, listedAt),
+              false,
+              'update the cache',
+            );
+            if (removed) {
+              _emit(CacheChange(key: entry.key, type: CacheChangeType.evicted));
+            }
+            if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+              if (!await nextSlice()) return;
+              // Entries may have been used, stored or removed meanwhile:
+              // take new candidates.
+              continue batches;
+            }
           }
-          if (watch.elapsedMicroseconds > _sliceMicroseconds) {
-            await yieldSlice(watch);
-            watch.reset();
-            // Entries may have been used meanwhile: take new candidates.
-            continue batches;
-          }
+        } finally {
+          _endCountingRemoval();
         }
       }
       endSlice(watch);
     }
-    await _enforceLimits(protect: const {});
+    _trimWrites = {};
+    try {
+      await _enforceLimits(protect: const {}, pause: pause);
+    } finally {
+      _trimWrites = null;
+    }
   }
+
+  /// While [trim] evicts (see [_enforceLimits]), the entries that writes
+  /// stored between two of its slices: each write leaves its eviction to
+  /// the trim, which does not evict these, as the write's own eviction
+  /// would not.
+  Set<String>? _trimWrites;
 
   /// The freshness of [entry] at [time], for this kind of cache.
   Freshness _freshnessOf(CacheEntry entry, DateTime time) =>
       computeFreshness(entry, time, freshness, shared: shared);
 
   /// The longest stretch of eviction work before it returns to the event
-  /// loop (0.5 ms; one step of the store can take as long again).
-  static const _sliceMicroseconds = 500;
+  /// loop, and, in a trim, before it frees the write lock (0.5 ms; one step
+  /// of the store can take as long again). See [debugSliceMicroseconds].
+  static int get _sliceMicroseconds => debugSliceMicroseconds;
 
   /// The most bytes written and digested between two checks of the time
   /// of a slice.
@@ -5282,11 +5313,25 @@ class NetCache {
   /// limits: first the entries past [CacheEntry.evictFirstAfter], then the
   /// least recently used. The store gives them a few at a time in that
   /// order, so nothing sorts every entry, and the work returns to the event
-  /// loop about every half millisecond. Must run inside [_writeLock].
+  /// loop about every half millisecond. Must run inside [_writeLock]: with
+  /// [pause] (see [_Lock.runInSlices]), the lock is free between two
+  /// slices, and the next slice reads again what the store holds (it stops
+  /// once the cache closed); without, the lock is kept to the end.
   Future<void> _enforceLimits({
     required Set<String> protect,
     String? keepPartial,
+    Future<void> Function()? pause,
   }) async {
+    // A write between two slices of the eviction of a trim: the next slice
+    // reads again what the store holds, with this write, and evicts what
+    // is over, but not what this write protects. Not a part kept to
+    // continue a download, which protects its part itself.
+    if (pause == null && keepPartial == null) {
+      if (_trimWrites case final writes?) {
+        writes.addAll(protect);
+        return;
+      }
+    }
     final maxBytes = _store.maxBytes;
     final maxEntries = _store.maxEntries;
     var total = await _store.totalBytes();
@@ -5332,46 +5377,78 @@ class NetCache {
       }
     }
 
-    while (over()) {
-      if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+    // The end of a slice: false once the cache closed while the lock was
+    // free.
+    Future<bool> nextSlice() async {
+      if (pause == null) {
         await yieldSlice(watch);
         watch.reset();
+        return true;
       }
-      final batch = await _store.evictionCandidates(
-        count: _evictionBatch(total, targetBytes, count, targetEntries),
-        now: now(),
-        skip: skip,
-      );
-      if (batch.isEmpty) {
-        if (!partialsEvicted) {
-          await evictPartials();
-          continue;
-        }
-        break;
-      }
-      for (final entry in batch) {
+      endSlice(watch);
+      await pause();
+      watch.reset();
+      if (_closed) return false;
+      // What the writes meanwhile protect (see _trimWrites).
+      skip.addAll(_trimWrites ?? const {});
+      // Other writes, removals and sign-outs may have changed the store.
+      total = await _store.totalBytes();
+      if (targetEntries != null) count = await _store.entryCount();
+      return true;
+    }
+
+    while (over()) {
+      if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+        if (!await nextSlice()) return;
+        // Within the limits now, after what others removed.
         if (!over()) break;
-        final due = entry.evictFirstAfter;
-        if (!partialsEvicted && (due == null || due.isAfter(now()))) {
-          await evictPartials();
-          if (!over()) break;
-        }
-        // Protected meanwhile.
-        if (_protected.containsKey(entry.id)) {
-          skip.add(entry.id);
-          continue;
-        }
-        await _store.remove(entry.id);
-        skip.add(entry.id);
-        total -= entry.size;
-        count--;
-        _emit(CacheChange(key: entry.key, type: CacheChangeType.evicted));
-        if (watch.elapsedMicroseconds > _sliceMicroseconds) {
-          await yieldSlice(watch);
-          watch.reset();
-          // Entries may have been used meanwhile: take new candidates.
+      }
+      // Counts from the listing to the removals: an entry that a remove or
+      // a removeWhere removes meanwhile is told by it, not here (see
+      // _removeOnce).
+      _countingRemovals++;
+      try {
+        final listedAt = _entryRemovals;
+        final batch = await _store.evictionCandidates(
+          count: _evictionBatch(total, targetBytes, count, targetEntries),
+          now: now(),
+          skip: skip,
+        );
+        if (batch.isEmpty) {
+          if (!partialsEvicted) {
+            await evictPartials();
+            continue;
+          }
           break;
         }
+        for (final entry in batch) {
+          if (!over()) break;
+          final due = entry.evictFirstAfter;
+          if (!partialsEvicted && (due == null || due.isAfter(now()))) {
+            await evictPartials();
+            if (!over()) break;
+          }
+          // Protected meanwhile.
+          if (_protected.containsKey(entry.id)) {
+            skip.add(entry.id);
+            continue;
+          }
+          final removed = await _removeOnce(entry.id, listedAt);
+          skip.add(entry.id);
+          total -= entry.size;
+          count--;
+          if (removed) {
+            _emit(CacheChange(key: entry.key, type: CacheChangeType.evicted));
+          }
+          if (watch.elapsedMicroseconds > _sliceMicroseconds) {
+            if (!await nextSlice()) return;
+            // Entries may have been used, stored or removed meanwhile: take
+            // new candidates.
+            break;
+          }
+        }
+      } finally {
+        _endCountingRemoval();
       }
       // The sizes subtracted are those of the bodies; a store may count
       // more for them (such as encrypted sizes), so that the total would
@@ -6923,6 +7000,35 @@ final class _Lock {
       if (identical(_last, end)) _last = null;
       completer.complete();
     });
+  }
+
+  /// Runs [operation] like [run], and gives it [pause]: between two slices
+  /// of its work, [pause] frees the lock for the operations that wait for
+  /// it, returns to the event loop (see [afterEventLoop]), and takes the
+  /// lock again after the operations that came meanwhile. So a long
+  /// operation keeps the others waiting for one slice, not for all of it;
+  /// what the lock guards may have changed when [pause] returns.
+  Future<T> runInSlices<T>(
+    Future<T> Function(Future<void> Function() pause) operation,
+  ) {
+    final previous = _last ?? Future<void>.value();
+    var completer = Completer<void>();
+    var end = _last = completer.future;
+    void free() {
+      if (identical(_last, end)) _last = null;
+      completer.complete();
+    }
+
+    Future<void> pause() async {
+      free();
+      await afterEventLoop();
+      final others = _last ?? Future<void>.value();
+      completer = Completer<void>();
+      end = _last = completer.future;
+      await others;
+    }
+
+    return previous.then((_) => operation(pause)).whenComplete(free);
   }
 }
 

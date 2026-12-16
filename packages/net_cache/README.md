@@ -416,7 +416,12 @@ the store is at 90% of the limit, so that the next writes do not have to
 evict again. A response larger than 90% of `maxBytes` is not stored, since
 the store could not get back below that. The 90% is fixed. The store keeps
 its entries in the order of use, so eviction only reads the entries it
-removes, and works in steps of about half a millisecond.
+removes, and works in steps of about half a millisecond. `trim` (also the
+automatic one, which first removes the entries not used for
+`maxUnusedAge`) lets the responses being stored, `put`, `clear`, the
+sign-outs and `close` in between its steps, so they wait for one step,
+not for the whole trim. The eviction that a write starts runs within that
+write, and the next writes wait for it.
 
 By default the cache follows the server. When the server sends no caching
 headers, heuristic freshness applies: 10% of the time since

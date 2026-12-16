@@ -2582,12 +2582,17 @@ final class DiskStore extends CacheStore {
   /// Completes when the batch of deletes in progress is done.
   Completer<void>? _batchDone;
 
+  /// The batches of [_runDeletes] started, and those that ended.
+  int _batchesStarted = 0;
+  int _batchesEnded = 0;
+
   Future<void> _runDeletes() async {
     try {
       while (_deleteQueue.isNotEmpty) {
         final batch = _deleteQueue.take(_deleteBatch).toList();
         _deleteQueue.removeAll(batch);
         final done = _batchDone = Completer<void>();
+        _batchesStarted++;
         try {
           await Future.wait([
             for (final path in batch)
@@ -2595,12 +2600,31 @@ final class DiskStore extends CacheStore {
           ]);
         } finally {
           batch.forEach(_deletingNow.remove);
+          _batchesEnded++;
           done.complete();
         }
       }
     } finally {
       _batchDone = null;
       _deleting = null;
+    }
+  }
+
+  /// Waits for the deletes in the background that are queued or in
+  /// progress now, not for those queued later ([_deleting] goes on until
+  /// the queue is empty, which removals that go on, as those of a trim,
+  /// may keep from happening). The queue goes in the order it was filled,
+  /// a batch at a time: what it holds now is in the batches up to the
+  /// last one counted here.
+  Future<void> _deletesQueuedNow() async {
+    final last =
+        _batchesStarted +
+        (_deleteQueue.length + _deleteBatch - 1) ~/ _deleteBatch;
+    while (_batchesEnded < last) {
+      // None in progress: the queue is empty.
+      final done = _batchDone;
+      if (done == null) return;
+      await done.future;
     }
   }
 
@@ -4288,7 +4312,9 @@ final class DiskStore extends CacheStore {
       await _unmarkIfDone();
     }
     if (removed == null || removed.isEmpty) return;
-    await _deleting;
+    // The removed files are queued already: those of the removals that go
+    // on meanwhile (as those of a trim) are not waited for.
+    await _deletesQueuedNow();
     final left = removed.where(_pendingDeletes.contains).length;
     if (left == 0) return;
     throw NetCacheStoreException.incompleteClear(
@@ -5013,8 +5039,9 @@ final class DiskStore extends CacheStore {
       // Also when the index could not be written: the files of removed
       // entries are gone when this returns or throws (what a sign-out
       // relies on, see NetCache.clearAuthorized), unless they cannot be
-      // deleted either.
-      await _deleting;
+      // deleted either. Those of the removals that go on meanwhile (as
+      // those of a trim) are not waited for.
+      await _deletesQueuedNow();
       await _retryPendingDeletes();
     }
     await _unmarkIfDone();

@@ -75,8 +75,9 @@
   what it removed, with a warning in the log.
 - Removals at the same time count each entry once: two `remove` calls
   for a URL, two `removeWhere` calls, or one of them and
-  `clearAuthorized`; `updates` gets the change of that entry from the
-  one that counts it. `remove` and `removeWhere` no longer count an entry
+  `clearAuthorized`, `trim` or the eviction that a write starts; `updates`
+  gets the change of that entry from the one that counts it (`evicted`
+  from `trim` and eviction). `remove` and `removeWhere` no longer count an entry
   that the store could not remove, and send no change for a URL of which
   they removed nothing. Before, both could count it, and a removal that
   the store refused counted too.
@@ -433,6 +434,18 @@
   the close; not that of the metadata file of an interrupted download,
   whose name the part of a new download of the same response uses.
   `close` waits for those in progress.
+- `trim`, also the automatic one, frees the cache's write lock between
+  its steps: the store of a response, `put`, `clear`, the sign-outs and
+  `close` wait for one step, not for the whole trim, and a write leaves
+  its eviction to a trim that is evicting. The `flush` of a `DiskStore`
+  waits for the deletes of the files removed before it, no longer also
+  for those that a trim removes meanwhile. With 50,000 entries not used
+  for `maxUnusedAge` in a `DiskStore` (a Linux VM with 4 vCPUs, AOT,
+  median of 4 runs), the store of a response waited 10 ms (3.2 s before),
+  and `clearAuthorized` returned after 53 ms (3.2 s before; 41 ms with no
+  trim running). The trim takes as long as before. The eviction that a
+  write starts when the store goes over its limits still runs to its end
+  before the next write (0.6 s for 5,000 of 50,000 entries).
 
 ## 0.2.0
 
