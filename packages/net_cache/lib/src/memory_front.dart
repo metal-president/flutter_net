@@ -117,17 +117,35 @@ final class MemoryFrontStore extends CacheStore {
     return inner.readHeaders(entry);
   }
 
+  // Not an async* with await for, which passes a cancel on to the read
+  // when the next chunk comes (a read that waits for a file slot would keep
+  // its file until it has one), nor with yield*, which does not listen to
+  // the read when the cancel comes in the step of the listen (nothing would
+  // tell the read that it was let go). The transform listens to the read
+  // when the body is listened to, and passes a cancel on at once.
   Stream<List<int>> _keepWhileReading(
     Stream<List<int>> stream,
     CacheEntry entry,
     Map<String, String> headers,
-  ) async* {
+  ) {
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in stream) {
-      builder.add(chunk);
-      yield chunk;
-    }
-    _keep(entry, headers, builder.takeBytes());
+    var failed = false;
+    return stream.transform(
+      StreamTransformer.fromHandlers(
+        handleData: (chunk, sink) {
+          builder.add(chunk);
+          sink.add(chunk);
+        },
+        handleError: (error, stackTrace, sink) {
+          failed = true;
+          sink.addError(error, stackTrace);
+        },
+        handleDone: (sink) {
+          if (!failed) _keep(entry, headers, builder.takeBytes());
+          sink.close();
+        },
+      ),
+    );
   }
 
   @override

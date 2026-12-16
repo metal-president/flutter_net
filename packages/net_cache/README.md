@@ -280,7 +280,10 @@ The details:
   the part of an earlier download that such a request continues. A read
   whose stream was cancelled closes the file a moment later, later on
   Windows: the call, `flush` and `close` wait for that, 1 second at most,
-  so that the file is gone when they return.
+  so that the file is gone when they return. They do not wait for the
+  read of an encrypted body that still waits for a file slot (all
+  `maxOpenFiles` in use): its file goes once that read has one, or as the
+  store closes (on Windows, when the store is opened next).
 - The files that `getFile` returned for such requests are deleted, also
   a stored file that it protects, and a `getFile` of such a request that
   is still in progress fails with `NetCacheCancelledException` (see

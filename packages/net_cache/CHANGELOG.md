@@ -237,6 +237,16 @@
   ends; as the store closes, it is deleted all the same on platforms
   other than Windows (unless something else still uses it), and stays
   until the store is opened next on Windows. Since 0.1.0.
+- A read of a body (stored, or the part of an earlier download) whose
+  stream was cancelled while it waited for a file slot of a `DiskStore`
+  (all `maxOpenFiles` in use) kept its file until it had a slot: a
+  sign-out, a removal or a `clear` meanwhile left that file, which went
+  once a slot was free, or when the store was opened next. The read now
+  gives the file back at the cancel, also under the memory layer of the
+  cache, which passed a cancel on when the next chunk came (for bodies of
+  up to an eighth of `memoryMaxBytes`). The read of an encrypted body hears
+  of the cancel once it has bytes: its file still goes once it has a
+  slot, and `flush`, `clear` and `close` do not wait for it. Since 0.1.0.
 
 ### New
 
@@ -368,7 +378,8 @@
   `clearAuthorized`, `clear` and `close` of the cache, wait 1 second at
   most for the reads of bodies whose streams were cancelled before their
   end to close their files (see Fixes). A read that goes on is not
-  waited for.
+  waited for, nor the read of an encrypted body that still waits for a
+  file slot.
 
 ### Changes
 

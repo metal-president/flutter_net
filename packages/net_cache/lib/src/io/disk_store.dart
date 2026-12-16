@@ -192,7 +192,8 @@ final class DiskStore extends CacheStore {
       'free file slots ${_files._permits} of $maxOpenFiles, '
       '${_files._waiters.length} waiting, files in use $_pins, '
       'deletes left for later $_deferredDeletes, '
-      'partial writers $_partialWriters, committing $_committing';
+      'partial writers $_partialWriters, committing $_committing, '
+      'slot requests of reads ${_slotRequests.length}';
 
   /// How many body files reads opened (or tried to). For tests.
   @visibleForTesting
@@ -3025,16 +3026,30 @@ final class DiskStore extends CacheStore {
     Completer<void>? resumed;
     final done = Completer<void>();
     final released = givenBack ?? Completer<void>();
+    var acquired = false;
     void wake() {
       final waiting = resumed;
       if (waiting != null && !waiting.isCompleted) waiting.complete();
     }
 
+    // The file is given back once: when the read ends, or when it is
+    // cancelled while it still waits for a file slot.
+    void giveBack() {
+      if (released.isCompleted) return;
+      onClose?.call();
+      released.complete();
+    }
+
     Future<void> read() async {
       RandomAccessFile? handle;
-      var acquired = false;
+      final key = released.future;
       try {
-        await _files.acquire();
+        final slot = _slotRequests[key] = _files.request();
+        try {
+          await slot.future;
+        } finally {
+          _slotRequests.remove(key);
+        }
         acquired = true;
         // Cancelled while it waited for a file: the file is not opened.
         if (cancelled) return;
@@ -3069,8 +3084,7 @@ final class DiskStore extends CacheStore {
           // The bytes were read.
         }
         if (acquired) _files.release();
-        onClose?.call();
-        if (!released.isCompleted) released.complete();
+        giveBack();
         if (!cancelled) unawaited(controller.close());
         done.complete();
       }
@@ -3086,9 +3100,12 @@ final class DiskStore extends CacheStore {
       },
       onResume: wake,
       onCancel: () {
-        _letGo(released, file.path);
         cancelled = true;
         wake();
+        // Still waiting for a file slot: the file is given back at once
+        // (the read ends without opening it once it has a slot).
+        if (!acquired) giveBack();
+        _letGo(released, file.path);
         // Once the file is closed and its slot free.
         return done.future;
       },
@@ -3106,6 +3123,12 @@ final class DiskStore extends CacheStore {
   /// have not given their files back yet (see [_readFile]), with the path
   /// of each file.
   final _readsLetGo = <Future<void>, String>{};
+
+  /// The file slot requests (see [_files]) of the reads of body files, until
+  /// each read has its slot, by the future that completes when the read
+  /// gives its file back: [flush], [clear] and [close] do not wait for
+  /// those that were let go and still wait (see [_waitForReadsLetGo]).
+  final _slotRequests = <Future<void>, Completer<void>>{};
 
   /// Records a read let go before it gave its file back ([givenBack] not
   /// completed yet), once: [flush] and [close] wait for it (see
@@ -3137,7 +3160,10 @@ final class DiskStore extends CacheStore {
     controller.onResume = () => source.resume();
     controller.onCancel = () {
       onCancel();
-      return source.cancel();
+      // What the decryption meets after the cancel (a file that a close
+      // deleted while the read waited for a slot, for example) reaches
+      // nobody, as with a body that is not encrypted.
+      return source.cancel().then((_) {}, onError: (Object _) {});
     };
     return controller.stream;
   }
@@ -3147,13 +3173,20 @@ final class DiskStore extends CacheStore {
 
   /// Waits until the reads let go so far have given their files back,
   /// which lets the file of an entry removed meanwhile be deleted (see
-  /// [_unpin]), within [_readsLetGoLimit] ([flush], [clear] and [close]): a read closes its file a moment
-  /// after the cancel, later on Windows, and a read that waits for a file
-  /// slot gives its file back once it has one. A read that goes on is not
-  /// waited for.
+  /// [_unpin]), within [_readsLetGoLimit] (for [flush], [clear] and
+  /// [close]): a read closes its file a moment after the cancel, later on
+  /// Windows. A read that goes on is not waited for, nor one that still
+  /// waits for a file slot.
   Future<void> _waitForReadsLetGo(String call) async {
-    if (_readsLetGo.isEmpty) return;
-    final reads = [..._readsLetGo.keys];
+    // Not those that wait for a file slot, which no wait here would give
+    // them: one whose cancel reached it gave its file back already, and
+    // one whose cancel has not (the decryption of an encrypted body hears
+    // of it once the read has bytes) gives it back once it has a slot.
+    final reads = [
+      for (final read in _readsLetGo.keys)
+        if (_slotRequests[read]?.isCompleted ?? true) read,
+    ];
+    if (reads.isEmpty) return;
     final limit = Completer<void>();
     final timer = Timer(_readsLetGoLimit, limit.complete);
     try {
@@ -4931,10 +4964,12 @@ final class DiskStore extends CacheStore {
   /// read ends. A read that was let go before its end (its stream
   /// cancelled, by the app or by a cache that closes) closes its file a
   /// moment later, later on Windows: close, like [flush] and [clear],
-  /// waits for that, 1 second at most, with a warning in the log past it.
-  /// Past it, close deletes such a file all the same on platforms other
-  /// than Windows (unless something else still uses it); on Windows the
-  /// file stays until the store is opened next.
+  /// waits for that, 1 second at most, with a warning in the log past it,
+  /// but not for the read of an encrypted body that still waits for a file
+  /// slot (see [maxOpenFiles]). Past the wait, and for such a read, close
+  /// deletes the file all the same on platforms other than Windows (unless
+  /// something else still uses it); on Windows the file stays until the
+  /// store is opened next.
   ///
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;

@@ -1554,8 +1554,8 @@ class NetCache {
       // _deliverBodyWriting: its body is not listened to then) would leave
       // the file in use until the stream is collected, and a sign-out or a
       // removal meanwhile could not delete it. So the cancel ends the read
-      // itself (the store gives the file back when the read has had its
-      // turn for a file slot: at once, unless every slot is taken).
+      // itself (the store gives the file back at the cancel, also while
+      // the read still waits for a file slot).
       // Whether the read was listened to is asked of the read, and not of
       // the body made here, which can be listened to and given up before
       // it comes to the read.
@@ -3554,7 +3554,11 @@ class NetCache {
   /// for the body of a stored response and for the part of an earlier
   /// download that such a request continues. A read whose stream was
   /// cancelled closes the file a moment later, later on Windows: this
-  /// call, [flush] and [close] wait for that, 1 second at most. The files
+  /// call, [flush] and [close] wait for that, 1 second at most. They do not
+  /// wait for the read of an encrypted body that still waits for a file
+  /// slot of a `DiskStore` (all `maxOpenFiles` in use): its file goes once
+  /// that read has one, or as the store closes (on Windows, when the store
+  /// is opened next). The files
   /// that `NetCacheFiles.getFile` returned for such requests are deleted,
   /// also a stored file that it protects, and a `getFile` of such a
   /// request in progress throws [NetCacheCancelledException] (see
