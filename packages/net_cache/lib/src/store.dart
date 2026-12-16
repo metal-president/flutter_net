@@ -77,6 +77,10 @@ abstract class CacheStore {
 
   /// The body of [entry] with all its stored headers, or null when it is
   /// missing. A store that finds the body missing removes the entry.
+  ///
+  /// The stream of the body ends at its first error: the cache passes on
+  /// what a stream sends after an error as it comes, and the stores of
+  /// this package close their streams after one.
   Future<StoredResponse?> openRead(CacheEntry entry);
 
   /// Like [openRead], but the body holds only the bytes from [start]

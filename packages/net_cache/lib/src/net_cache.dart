@@ -3604,10 +3604,11 @@ class NetCache {
   /// do not). A response that the
   /// cache stores for the same request (for the next user), or a [put] for
   /// its key, takes the place of one of them. When they cannot be listed,
-  /// no stored response of an authorized request is returned until a
-  /// removal of all of them worked; when more than 1,000 cannot be removed
-  /// at once, until a [clear] worked (the cache then removes the stored
-  /// responses of authorized requests at each [flush]). Meanwhile,
+  /// no stored response of an authorized request is returned, nor what a
+  /// [put] stored in place of one of them (it keeps the mark, see [put]),
+  /// until a removal of all of them worked; when more than 1,000 cannot be
+  /// removed at once, until a [clear] worked (the cache then removes the
+  /// stored responses of authorized requests at each [flush]). Meanwhile,
   /// [entries], [removeWhere] and [remove] leave out every stored response
   /// of an authorized request.
   ///

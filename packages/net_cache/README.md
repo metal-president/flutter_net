@@ -679,8 +679,12 @@ same directory opens. `AuthorizedStorage.memoryOnly` does not change this:
 `clearAuthorized` (which does nothing in a shared cache) deletes the
 files that `getFile` returned for authorized requests: a temporary file at once, and a stored file with
 its entry, also while it is protected. `clear` deletes every file that
-`getFile` returned. A `getFile` of an authorized request that is still in
-progress when one of them starts throws `NetCacheCancelledException`, and
+`getFile` returned. To free space and keep the files that the app still
+uses, call `removeWhere` (or `remove`) instead: a file that `getFile`
+returned stays until it is released, also when its entry is removed.
+(`trim` frees nothing while the store is within its limits.) A
+`getFile` of an authorized request that is still in progress when one of
+them starts throws `NetCacheCancelledException`, and
 what it wrote is deleted before the call returns; it does not download
 the body again with the headers it was given. A file that cannot be
 deleted (one that a player holds open on Windows, for example) goes to
