@@ -6257,23 +6257,22 @@ class NetCache {
   /// is still there, or that removal did not end, [onError] gets such an
   /// error with [CacheClearScope.all].
   ///
-  /// What is not covered: a discard that started under the cache's write
-  /// lock before the close holds that lock while it lasts, so a store
-  /// that never ends it keeps the cache from closing, as a store whose
-  /// commit never ends does. Such a discard is that of a response which
-  /// [clear], [clearAuthorized], or a method or response that removes or
-  /// replaces it, kept from being stored; of a response whose commit
-  /// failed; and of a [put] or [putStream] that waited for the lock when
-  /// the cache closed. In the same way, a sign-out ([clearAuthorized],
-  /// [clear], or the start of a [removeWhere] with `forSignOut`, which has
-  /// the store mark its removal), or a [flush] that removes again what a
-  /// [clearAuthorized] could not remove, whose store never ends a
-  /// removal, the mark or the delete of a file holds that lock, and keeps
-  /// the cache from closing: the limit of 5 seconds does not cut it. So
-  /// does the commit of a response or a [put] under the id of an entry
-  /// that a [removeWhere] with `forSignOut` is removing, when the store
-  /// never ends that removal (or its read of the entry): the commit waits
-  /// for it under that lock.
+  /// What is not covered: a discard that started under the cache's write lock
+  /// before the close holds that lock while it lasts, so a store that never
+  /// ends it keeps the cache from closing, as a store whose commit never ends
+  /// does. Such a discard is that of a response which [clear],
+  /// [clearAuthorized], or a method or response that removes or replaces it,
+  /// kept from being stored; of a response whose commit failed; and of a [put]
+  /// or [putStream] that waited for the lock when the cache closed. In the same
+  /// way, a sign-out ([clearAuthorized], [clear], or the start of a
+  /// [removeWhere] with `forSignOut`, which has the store mark its removal), or
+  /// a [flush] that removes again what a [clearAuthorized] could not remove,
+  /// whose store never ends a removal, the mark, the delete of a file, or the
+  /// write or sync of its index file, holds that lock, and keeps the cache from
+  /// closing: the limit of 5 seconds does not cut it. So does the commit of a
+  /// response or a [put] under the id of an entry that a [removeWhere] with
+  /// `forSignOut` is removing, when the store never ends that removal (or its
+  /// read of the entry): the commit waits for it under that lock.
   Future<void> close() async {
     if (_closeEnded || Zone.current[_closingKey] != null) return;
     if (_closed) return _afterFirstClose();

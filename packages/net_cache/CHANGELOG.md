@@ -39,7 +39,8 @@
   response of an authorized request is returned until a removal of all
   of them worked (after more than 1,000, until a `clear` worked). A
   `clear` whose store cannot be emptied keeps them in the same way, and
-  its caller gets the failure (as before, `onError` gets nothing then).
+  its caller gets the failure (`onError` gets it as well, once: see
+  Behaviour changes).
   Before, a request of the next user for the same URL could get such a
   response.
 - A request made while `clearAuthorized` or `clear` removed the stored

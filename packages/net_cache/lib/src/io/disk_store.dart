@@ -4470,10 +4470,12 @@ final class DiskStore extends CacheStore {
   /// of those [beforeClear] calls) when files of the entries of authorized
   /// requests that the store removed since [beforeClear] could not be
   /// deleted, or of any entry that it removed after a [beforeClear] of all
-  /// (as a `removeWhere` with `forSignOut` does, marked authorized or not):
-  /// no entry names them, so none is returned, and the store deletes them
-  /// when it opens next (it tries again when the app calls [flush], and
-  /// when it closes). Once for those files.
+  /// (as a `removeWhere` with `forSignOut` does, marked authorized or not),
+  /// until a [clear] emptied the entries (after it, those of authorized
+  /// requests only, with [CacheClearScope.authorized]): no entry names
+  /// them, so none is returned, and the store deletes them when it opens
+  /// next (it tries again when the app calls [flush], and when it closes).
+  /// Once for those files.
   @override
   Future<void> clearsDone() async {
     if (_closed) return;
