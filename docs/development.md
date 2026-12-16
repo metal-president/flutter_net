@@ -140,7 +140,15 @@ The weekly workflow runs many seeds on Linux, macOS and Windows.
     (a runner chosen by name).
 - **Dependabot.** Packages and examples have separate Gradle entries. The
   package entry ignores the Android Gradle Plugin and the Kotlin Gradle
-  plugin; the example entry ignores the Android Gradle Plugin.
+  plugin; the example entry ignores the Android Gradle Plugin. Every entry
+  waits 7 days after a release (`cooldown`), so that a malicious release is
+  likely to be found and removed first; security updates do not wait. The
+  GitHub Actions entry also updates the actions in `.github/actions/`.
+- **GitHub Actions.** Every action is pinned to a full-length commit SHA,
+  which the repository settings require. Flutter is installed by
+  `.github/actions/setup-flutter`, the same file in every repository: it
+  checks the release archive against the SHA-256 and the SDK against the
+  commit in Flutter's release list.
 - **pub dependencies.**
   - Dependencies use caret ranges (`^`). The lower bound is the oldest
     version that has the needed features and no known bug or vulnerability
@@ -151,6 +159,10 @@ The weekly workflow runs many seeds on Linux, macOS and Windows.
   - CI runs analyze and the tests with the versions in `pubspec.lock`,
     which Dependabot updates every week, and again after
     `flutter pub downgrade`.
+  - Pull request CI runs `flutter pub get --enforce-lockfile`, which fails
+    when `pubspec.lock` does not match the pubspecs or a downloaded package
+    does not match its content hash. Commit `pubspec.lock` with every
+    change to a pubspec.
 - **Where versions are written.** The policy and the values live in this
   document. The README states only the requirements users need: the lowest
   supported Flutter (for example "Flutter 3.50 or later") and the minimum

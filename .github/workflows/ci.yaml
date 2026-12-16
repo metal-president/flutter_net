@@ -24,18 +24,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         with:
           flutter-version-file: .fvmrc
           cache: true
-      # First, on the clean checkout: a warning (such as a changed file)
+      # The lock file must match the pubspecs, and each package must match
+      # the content hash in the lock file. Runs before the dry run, which
+      # would update the lock file; it changes no file of the checkout.
+      - run: flutter pub get --enforce-lockfile
+      # Next, on the clean checkout: a warning (such as a changed file)
       # fails the dry run.
       - name: Check the published contents
         run: |
           for dir in packages/*/; do
             (cd "$dir" && dart pub publish --dry-run)
           done
-      - run: flutter pub get
       - run: dart format --output=none --set-exit-if-changed .
       - run: dart analyze --fatal-infos
       - name: Check README code examples
@@ -62,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         with:
           flutter-version-file: .fvmrc
           cache: true
@@ -112,12 +115,12 @@ jobs:
         if: env.CODE == 'true'
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
         if: env.CODE == 'true'
       - run: dart test ${{ matrix.args }}
         if: env.CODE == 'true'
@@ -145,12 +148,12 @@ jobs:
         if: env.CODE == 'true'
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
         if: env.CODE == 'true'
       - run: flutter test ${{ matrix.args }}
         if: env.CODE == 'true'
@@ -180,7 +183,7 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc
@@ -204,7 +207,7 @@ jobs:
         if: env.CODE == 'true'
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc
@@ -231,7 +234,7 @@ jobs:
         if: env.CODE == 'true'
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc
@@ -272,7 +275,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         if: env.CODE == 'true'
         with:
           flutter-version-file: .fvmrc

@@ -17,10 +17,12 @@ on:
     paths:
       - packages/net_cache/**
       - .github/workflows/benchmark.yaml
+      - .github/actions/setup-flutter/**
   pull_request:
     paths:
       - packages/net_cache/**
       - .github/workflows/benchmark.yaml
+      - .github/actions/setup-flutter/**
   schedule:
     - cron: "41 0 * * 4"
   workflow_dispatch:
@@ -40,11 +42,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - name: Run the benchmarks
         working-directory: packages/net_cache/benchmark
         run: |
