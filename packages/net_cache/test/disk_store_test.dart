@@ -4807,8 +4807,10 @@ void main() {
           addTearDown(() => _fileOperationHook = null);
           final watch = Stopwatch()..start();
           var n = 0;
+          // Up to 20 s for the 4 attempts: a slow runner (Windows) took 3.4 s
+          // to the first one.
           while (attempts.length < 4 &&
-              watch.elapsed < const Duration(seconds: 8)) {
+              watch.elapsed < const Duration(seconds: 20)) {
             await cache.getBytes(Uri.parse('https://example.com/c${n++}'));
             await Future<void>.delayed(const Duration(milliseconds: 5));
           }
@@ -10125,6 +10127,9 @@ void main() {
         serveParts(h, path);
       }
       await h.get(path: '$url/1');
+      // Stored first: the store moves the body into data once the response
+      // ended, which could meet the delete of data below.
+      await h.cache.flush();
       // The lock file stays, the file that tells it is this store's goes.
       await File('${dir().path}/owner').delete();
       await data().delete(recursive: true);
