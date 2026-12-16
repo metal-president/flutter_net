@@ -394,6 +394,11 @@
 - The log messages that say that a wait gave up ("did not wait longer
   than", "did not stop within") give a limit under a second in
   milliseconds. They said `0 s`.
+- A `DiskStore` tries again the deletes that failed (files in use, as on
+  Windows) up to 16 at a time at each `flush` and as it closes, as it
+  deletes in the background, and no longer one by one: on Windows, each
+  delete that fails waits for its retries, about 0.4 s, so a flush after
+  the removal of many such files took that long for each of them.
 
 ## 0.2.0
 

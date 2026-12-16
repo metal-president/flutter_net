@@ -2428,6 +2428,7 @@ final class DiskStore extends CacheStore {
     File file, {
     bool summarized = false,
     bool inUse = false,
+    bool again = false,
   }) async {
     // After a fallback to memory, the directory may be another store's:
     // only the store's own files are deleted. (A second defence: what is
@@ -2454,6 +2455,9 @@ final class DiskStore extends CacheStore {
       _deletedOwn(file.path);
       _logDelete(file.path, error, stack);
     } on FileSystemException catch (error, stack) {
+      // Tried again, and taken off the list meanwhile (by a clear, or a
+      // write of the same name): not put back.
+      if (again && !_pendingDeletes.contains(file.path)) return;
       // After a fallback to memory, an own file stays in _ownFiles, and
       // is tried again at a flush, a removal and the close (see
       // _retryOwnFiles, which tells their number). Before, it is tried
@@ -2541,8 +2545,16 @@ final class DiskStore extends CacheStore {
   }
 
   Future<void> _retryPendingDeletes() async {
-    for (final path in _pendingDeletes.toList()) {
-      await _delete(File(path));
+    // Several at a time, as in the background (see _runDeletes): a delete
+    // that fails on Windows waits for its retries, about 0.4 s.
+    final paths = _pendingDeletes.toList();
+    for (var i = 0; i < paths.length; i += _deleteBatch) {
+      await Future.wait([
+        for (final path in paths.skip(i).take(_deleteBatch))
+          // Not when it was deleted, or written again, meanwhile.
+          if (_pendingDeletes.contains(path))
+            _delete(File(path), again: true).catchError(_report),
+      ]);
     }
   }
 
