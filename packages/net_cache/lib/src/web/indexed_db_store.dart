@@ -86,7 +86,10 @@ const _clearedMessage = 'net_cache.cleared:';
 /// works in memory instead, with a warning in the log and a call to
 /// [onError]; [isUsingMemoryFallback] tells. At a sign-out or a clear of
 /// the cache, it then empties the database, when it can open it at that
-/// moment (see [beforeClear]).
+/// moment (see [beforeClear]). The records with the values themselves that
+/// a tab of an earlier version, still open, writes into the database are
+/// written anew with the hashes when the store opens it, and when it reads
+/// the index again before a sign-out.
 ///
 /// With a [cipher], the store encrypts the bodies and the index records,
 /// and the keys of both object stores are an HMAC of the entry ids (see
@@ -280,7 +283,9 @@ final class IndexedDbStore extends CacheStore {
   static bool debugFailOpen = false;
 
   /// Aborts the transaction that writes anew an index of the version
-  /// before (see [_formatVersionBefore]), for tests.
+  /// before (see [_formatVersionBefore]), and the one that writes anew the
+  /// records with the values themselves that a version before wrote into
+  /// an index of this version (see [_writePlainVaryAnew]), for tests.
   @visibleForTesting
   static bool debugFailUpgrade = false;
 
@@ -469,9 +474,15 @@ final class IndexedDbStore extends CacheStore {
       await _upgrade();
       return _load(upgraded: true);
     }
-    for (final (_, record) in records) {
-      _index(record);
+    // Records that a tab of a version before 0.2.1 wrote since the index
+    // is of this version: with the hashes in memory, and written anew.
+    final plain = <String>[];
+    for (final (key, record) in records) {
+      final current = record.withPlainVaryHashed();
+      if (!identical(current, record)) plain.add(key);
+      _index(current);
     }
+    if (plain.isNotEmpty) await _writePlainVaryAnew(plain);
     if (undecryptable > 0) {
       _warn(
         'Discarded $undecryptable records of the cache index that could not '
@@ -548,6 +559,52 @@ final class IndexedDbStore extends CacheStore {
       if (debugFailUpgrade) tx.abort();
     }.toJS;
     await _complete(tx, 'upgrade of the index');
+  }
+
+  /// Writes anew, with the hashes of their Vary values, the records with
+  /// [keys] that hold the values themselves (see
+  /// [_Record.withPlainVaryHashed]): those that a tab of a version before
+  /// 0.2.1, which was not loaded again since, wrote into the index of this
+  /// version. Each record is read in the transaction that writes it, so
+  /// that what another tab changed meanwhile is kept. When the
+  /// transaction fails, the records stay as they are (the store keeps the
+  /// hashes in memory), and [onError] is told: the next start, or the next
+  /// read of the index before a sign-out, tries again.
+  Future<void> _writePlainVaryAnew(List<String> keys) async {
+    try {
+      final tx = await _transaction([_indexStore], 'readwrite');
+      final index = tx.objectStore(_indexStore);
+      for (final key in keys) {
+        final request = index.get(key.toJS);
+        request.onsuccess = (web.Event _) {
+          final record = _openRecord(_bytesOf(request.result));
+          if (record == null || _keyOf(record.entry.id) != key) return;
+          final hashed = record.withPlainVaryHashed();
+          if (!identical(hashed, record)) {
+            index.put(_buffer(_sealRecord(hashed)), key.toJS);
+          }
+        }.toJS;
+      }
+      if (debugFailUpgrade) tx.abort();
+      await _complete(tx, 'write');
+    } on Object catch (error, stack) {
+      final one = keys.length == 1;
+      final records = one
+          ? '1 record of the index of the IndexedDB database $name holds'
+          : '${keys.length} records of the index of the IndexedDB database '
+                '$name hold';
+      _report(
+        NetCacheStoreException(
+          '$records the values of request headers that a Vary field names, '
+          'as a tab of a version before 0.2.1 wrote them, and could not be '
+          'written anew with their hashes: ${one ? 'it stays' : 'they stay'} '
+          'so until the store tries again (at the next start, or before a '
+          'sign-out)',
+          error,
+        ),
+        stack,
+      );
+    }
   }
 
   Uint8List _header() => utf8.encode(
@@ -783,7 +840,7 @@ final class IndexedDbStore extends CacheStore {
     final latest = _entries[id];
     if (latest == null) return null;
     final stored = _bytesOf(value);
-    final current = _openRecord(_bytesOf(indexValue));
+    final current = _openRecord(_bytesOf(indexValue))?.withPlainVaryHashed();
     if (stored == null ||
         current == null ||
         current.entry.id != id ||
@@ -1073,7 +1130,8 @@ final class IndexedDbStore extends CacheStore {
   ) async {
     final id = base.entry.id;
     final key = _keyOf(id).toJS;
-    final stored = _openRecord(_bytesOf(await _result(index.get(key))));
+    final stored = _openRecord(_bytesOf(await _result(index.get(key))))
+        ?.withPlainVaryHashed();
     if (stored != null && stored.entry.id == id && _sameVersion(stored, base)) {
       index.put(_buffer(_sealRecord(record)), key);
       return true;
@@ -1190,6 +1248,7 @@ final class IndexedDbStore extends CacheStore {
       // store cannot read: an entry of it with such a key stays.
       final present = <String>{};
       final found = <_Record>[];
+      final plain = <String>[];
       for (var i = 0; i < keyList.length; i++) {
         if (watch.elapsedMicroseconds > _sliceMicroseconds) {
           await _yieldSlice(watch);
@@ -1203,7 +1262,10 @@ final class IndexedDbStore extends CacheStore {
         present.add(key);
         final record = _openRecord(bytes);
         if (record != null && _keyOf(record.entry.id) == key) {
-          found.add(record);
+          // (See _load.)
+          final current = record.withPlainVaryHashed();
+          if (!identical(current, record)) plain.add(key);
+          found.add(current);
         }
       }
       if (stale()) {
@@ -1240,6 +1302,7 @@ final class IndexedDbStore extends CacheStore {
         _unindexQuietly(id);
       }
       endSlice(watch);
+      if (plain.isNotEmpty && !stale()) await _writePlainVaryAnew(plain);
     } on Object catch (error, stack) {
       Error.throwWithStackTrace(
         NetCacheStoreException.incompleteClear(
@@ -1459,6 +1522,24 @@ final class _Record {
           entry.copyWith(varyValues: hashVaryValues(entry.varyValues)),
           storedSize,
         );
+
+  /// This record with the hashes of the Vary values of its entry in place
+  /// of the values (see [withHashedVary]) when it holds the values
+  /// themselves, as a version before 0.2.1 wrote it: when the id of its
+  /// entry is the one that those values give (see `entryId`), and one of
+  /// them is a header value. Itself otherwise: one with the hashes gives
+  /// another id.
+  _Record withPlainVaryHashed() {
+    final entry = this.entry;
+    final values = entry.varyValues;
+    if (!values.entries.any(
+          (e) => e.value != null && e.key != CacheEntry.postRequest,
+        ) ||
+        entryId(entry.key, values) != entry.id) {
+      return this;
+    }
+    return withHashedVary();
+  }
 
   /// Reads a record written by [encode], or returns null.
   static _Record? decode(Uint8List bytes) {

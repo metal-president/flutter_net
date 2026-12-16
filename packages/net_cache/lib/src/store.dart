@@ -138,10 +138,12 @@ abstract class CacheStore {
   Future<void> clear();
 
   /// Called by the cache before it removes the entries of [scope]: at the
-  /// start of `NetCache.clearAuthorized` ([CacheClearScope.authorized])
-  /// and of `NetCache.clear` ([CacheClearScope.all]), before their calls
-  /// of [findIds], [remove] or [clear], under the lock that the commits
-  /// and the removals of the cache take.
+  /// start of `NetCache.clearAuthorized` ([CacheClearScope.authorized]),
+  /// of `NetCache.clear` ([CacheClearScope.all]) and of a
+  /// `NetCache.removeWhere` with `forSignOut` (a removal for a sign-out:
+  /// [CacheClearScope.all], although it removes only what its test
+  /// matches), before their calls of [findIds], [remove] or [clear], under
+  /// the lock that the commits and the removals of the cache take.
   ///
   /// For a store that keeps what those calls do not reach, such as what
   /// earlier runs stored in a directory that the store could not open
@@ -157,9 +159,10 @@ abstract class CacheStore {
   /// Called by the cache once the removals that it began with
   /// [beforeClear] have ended, the cache had the store write them
   /// ([flush]), and the cache keeps nothing that it could not remove: at
-  /// the end of `NetCache.clearAuthorized` and `NetCache.clear` (unless
-  /// another one is running), and of `NetCache.flush` and `NetCache.close`
-  /// (before it calls [close]; never after). It can come when nothing was
+  /// the end of `NetCache.clearAuthorized`, `NetCache.clear` and a
+  /// `NetCache.removeWhere` with `forSignOut` (unless another one is
+  /// running), and of `NetCache.flush` and `NetCache.close` (before it
+  /// calls [close]; never after). It can come when nothing was
   /// removed too.
   ///
   /// For a store that marks a removal on its storage, so that the next

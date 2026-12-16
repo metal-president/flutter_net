@@ -32,6 +32,15 @@ final class _Shared extends CacheStore {
   /// Whether removals throw.
   var refuseRemovals = false;
 
+  /// Whether listing throws.
+  var refuseListing = false;
+
+  @override
+  Future<List<String>> findIds(bool Function(EntrySummary entry) test) {
+    if (refuseListing) throw StateError('refused');
+    return inner.findIds(test);
+  }
+
   @override
   Stream<CacheClearScope> get clearedElsewhere => elsewhere.stream;
 
@@ -282,6 +291,95 @@ void main() {
     // Not returned all the same.
     expect(await stored(cache, _mine), isNull);
     store.refuseRemovals = false;
+  });
+
+  test('a clear of everything elsewhere whose listing fails goes to '
+      'onError as a removal that is not complete, and the cache still tells '
+      'its clear', () async {
+    final cache = open();
+    await storeBoth(cache);
+    store.refuseListing = true;
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    expect(errors, isNotEmpty);
+    expect(
+      errors,
+      everyElement(
+        isA<NetCacheStoreException>().having(
+          (e) => e.incompleteClear,
+          'incompleteClear',
+          isNotNull,
+        ),
+      ),
+    );
+    expect(
+      errors.whereType<NetCacheStoreException>().map((e) => e.incompleteClear),
+      contains(CacheClearScope.all),
+    );
+    expect(changes.map((c) => c.scope), [CacheClearScope.all]);
+    // Not returned all the same, nor what was stored without
+    // credentials, in this tab.
+    expect(await stored(cache, _mine), isNull);
+    expect(await stored(cache, _open), isNull);
+    store.refuseListing = false;
+  });
+
+  test('a clear of everything elsewhere whose removals fail: what was '
+      'stored before is not returned in this tab, and goes at the next '
+      'flush; what is stored after is returned', () async {
+    final cache = open();
+    await storeBoth(cache);
+    store.refuseRemovals = true;
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    store.refuseRemovals = false;
+    expect(
+      errors.whereType<NetCacheStoreException>().map((e) => e.incompleteClear),
+      contains(CacheClearScope.all),
+    );
+    expect(await stored(cache, _open), isNull);
+    expect(await stored(cache, _mine), isNull);
+    await cache.flush();
+    expect(await store.inner.findIds((_) => true), isEmpty);
+    expect((await cache.get(_open)).body, 'of anyone');
+    expect(await stored(cache, _open), 'of anyone');
+  });
+
+  test('what a clear of everything elsewhere could not remove is told as '
+      'such when a flush and close try again: no mark of it was '
+      'written', () async {
+    final cache = open();
+    await storeBoth(cache);
+    store.refuseRemovals = true;
+    store.elsewhere.add(CacheClearScope.all);
+    await settle();
+    errors.clear();
+    await cache.flush();
+    await cache.close();
+    store.refuseRemovals = false;
+    final again = [
+      for (final error in errors.whereType<NetCacheStoreException>())
+        if (error.message.startsWith('Removing again')) error.message,
+    ];
+    expect(again, hasLength(2));
+    for (final message in again) {
+      expect(
+        message,
+        contains('what the removal after a clear in another tab could not'),
+      );
+      expect(message, isNot(contains('forSignOut) could not')));
+    }
+    expect(again.first, contains('tried again at the next flush'));
+    expect(
+      again.last,
+      allOf(
+        contains(
+          'before the cache closed, and no mark of the removal was '
+          'written',
+        ),
+        contains('may return them when it is opened next'),
+      ),
+    );
   });
 
   test('a closed cache does nothing with it, and no longer listens', () async {

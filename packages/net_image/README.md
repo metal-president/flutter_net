@@ -454,19 +454,25 @@ to `NetImage`, so pass each cache of your own as well:
 
 <!-- no-check -->
 ```dart
-await NetImage.clearAuthorized();
 await NetImage.clearAuthorized(cache: avatars);
+await NetImage.clearAuthorized();
 ```
 
-The two calls can come in either order: a call with `cache` removes the
+Pass the caches of your own first: a call with `cache` removes the
 images that `NetImage.put` stored under the URLs that were loaded with
-credentials from that cache only, and the call without `cache` still
-removes them from the default caches.
+credentials from that cache only, and keeps those URLs for the call
+without `cache`, which removes such images from the default caches and
+from the caches that it knows, and then forgets the URLs. A cache of
+your own that it does not know (one made anew) keeps those images when
+its call comes after.
 
 Clear such a cache through `NetImage` (`clearAuthorized(cache: ...)`,
-`clearAll(cache: ...)`), not with its own `clear` or `clearAuthorized`:
-those do not tell `NetImage`, so the decoded images would stay on screen
-and in memory.
+`clearAll(cache: ...)`), not with its own `clearAuthorized`: that one
+does not remove what `NetImage.put` stored under the URLs that were
+loaded with credentials. (After its own `clear` or `clearAuthorized`,
+`NetImage` drops the decoded images once the cache has removed, and an
+image of an authorized request that was loading then is shown to
+nobody.)
 
 `NetImage.clearAll()` does the same for the images of authorized
 requests, also in those other caches, besides removing every other image

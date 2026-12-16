@@ -211,8 +211,10 @@ class NetImage extends StatefulWidget {
   ///
   /// Clear such a cache through [NetImage.clearAuthorized] or
   /// [NetImage.clearAll] (given as their `cache`), not with its own
-  /// `clear` or `clearAuthorized`: those do not tell the widgets, and the
-  /// decoded images would stay on screen and in memory.
+  /// `clearAuthorized`: that one does not remove what [NetImage.put]
+  /// stored under the URLs that were loaded with credentials. (After its
+  /// own `clear` or `clearAuthorized`, the widgets drop the decoded images
+  /// once the cache has removed.)
   final NetCache? cache;
 
   /// Which default cache to use.
@@ -814,10 +816,13 @@ class NetImage extends StatefulWidget {
   /// `NetCache.clearAuthorized`); when it cannot end (a `close` that does
   /// not wait longer for it) or the store fails, the `onError` of that
   /// cache gets an `incompleteClear`, and the next start empties a disk
-  /// cache. An image counts for that from such a
-  /// load by a widget or a provider, or a [prefetch] with such `headers`,
-  /// to the next call of this method or of [clearAll] without [cache]
-  /// (a call with [cache] removes what [put] stored under its URL from
+  /// cache; while the app runs, that cache does not return the images
+  /// that this removal was for (on the web: in this tab), unless it stores
+  /// one in its place (such as one of the next user), and removes them
+  /// again at its next flush, sign-out and close. An image counts for that
+  /// from such a load by a widget or a provider, or a [prefetch] with such
+  /// `headers`, to the next call of this method or of [clearAll] without
+  /// [cache] (a call with [cache] removes what [put] stored under its URL from
   /// that cache only: the image still counts for that at the next call).
   /// An image counts too when a widget or a provider that may send
   /// credentials (a `headersBuilder`, or `headers` with credentials) got

@@ -99,14 +99,21 @@ final cache = NetCache(
 Give the store a directory of its own. Once it uses a directory, it
 deletes from the folders that it uses there (`data`, `files`, `headers`,
 `partial`, `tmp`) the files that are not its own when it opens (in `tmp`
-and `files`, folders too), and all that they hold at a clear. It does not
-use a directory that no store has used yet (it has no `index` file) when
-one of these folders is not a folder, or holds a folder or a file whose
-name is not of the forms of its files: it deletes nothing there, and its
-operations throw (with `fallbackToMemory`, it works in memory). In a
-Flutter app, use a directory below the one that
-`getApplicationCacheDirectory()` of `path_provider` returns, such as
-`<cache>/net_cache`.
+and `files`, folders too), and at a clear all that `data` and `headers`
+hold and the files in `partial`. It does not use a directory that no store
+has used yet (it has no `index` file) when one of these folders is not a
+folder, or holds a folder or a file whose name is not of the forms of its
+files: it deletes nothing there, and its operations throw a
+`NetCacheStoreException` that names the folder (with, when it holds what
+is not the store's, how many such items there are and the name of one;
+with `fallbackToMemory`, the store works in memory). Give the store a
+directory of its own then, or empty that folder (or move away what is
+not a folder). The files that a
+system writes in the folders that it shows (`.DS_Store`, those whose names
+start with `._`, `Thumbs.db` and `desktop.ini`) do not count: the store
+deletes them as it deletes the other files there. In a Flutter app, use a
+directory below the one that `getApplicationCacheDirectory()` of
+`path_provider` returns, such as `<cache>/net_cache`.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
@@ -235,7 +242,9 @@ What the call does:
     removes all the same. If the app then ends before the removal is
     written, the next start still finds those responses: `entries()` can
     list them, with their URLs, until each is first read; none of them
-    is returned.
+    is returned, unless their files could not be deleted either
+    (`onError` got that failure too): then the next start can return
+    them, and continue the parts of their downloads.
   - A store that works in memory since it opened, or that could not open
     its directory, deletes there what earlier runs stored only when it
     can take the directory during the call, or when it closes: see
@@ -265,20 +274,24 @@ the store fails. For a store that could not open its directory, see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
-for a cache that it shows images from: that call also drops the decoded
-images, which a call on the cache itself does not tell `net_image` to do.
+for a cache that it shows images from: that call also removes the images
+that `NetImage.put` stored under the URLs that were loaded with
+credentials, and drops the decoded images at the call (after a call on
+the cache itself, `net_image` drops them once the cache has removed).
 
 The details:
 
-- A body of such a request that is being downloaded, or that was read
-  and is not stored yet, is no longer written from the call on. What was
+- A body of such a request that is being downloaded, or that was read and
+  is not stored yet, is no longer written from the call on. What was
   written of it (a temporary file of a `DiskStore`) is deleted before the
   call returns (or, when the cache is closed meanwhile, before `close`
-  returns, which waits 5 seconds at most). When a store does not end the
-  write of a body within `responseTimeout` + `idleTimeout`, the call goes
-  on without it, and the temporary file is deleted when that write ends,
-  or when the store is opened next. Its readers still get the rest
-  of the body, except a reader that had fallen behind the others and
+  returns, which waits 5 seconds at most). When the store cannot delete
+  that file, it can stay until the store is opened next, and nothing is
+  told: the cache never returns what such a file holds. When a store does
+  not end the write of a body within `responseTimeout` + `idleTimeout`,
+  the call goes on without it, and the temporary file is deleted when that
+  write ends, or when the store is opened next. Its readers still get the
+  rest of the body, except a reader that had fallen behind the others and
   would have read the rest from the store, which fails.
 - A file that a reader is still reading stays until the reader has read
   it, or let go of it (with a response whose body is never read and that
@@ -333,8 +346,13 @@ still there tries once more to write it anew, and deletes it when it
 cannot: a start of the app before the store writes its index then finds
 none, and starts empty (the lock and owner files stay). When it cannot
 delete the file either, `onError` gets a `NetCacheStoreException` whose
-`incompleteClear` is set. A store
-of your own keeps what an earlier version gave it until each entry is
+`incompleteClear` is set. A tab of an earlier version that stays open
+(not loaded again since 0.2.1 came) still writes the values into an
+`IndexedDbStore` database of 0.2.1: a store writes such a record anew
+with the hashes when it opens the database, and when it reads its index
+again before a sign-out; when it cannot, `onError` gets a
+`NetCacheStoreException`, and the store tries again then. A store of
+your own keeps what an earlier version gave it until each entry is
 replaced or removed, and such an entry no longer matches a request.
 
 `storeAuthorizedResponses` chooses where these responses go:
@@ -687,24 +705,23 @@ the temporary file; files left over are deleted after 24 hours
 same directory opens. `AuthorizedStorage.memoryOnly` does not change this:
 `getFile` writes the body of such a response to a temporary file too.
 
-`clearAuthorized` (which does nothing in a shared cache) deletes the
-files that `getFile` returned for authorized requests: a temporary file at once, and a stored file with
-its entry, also while it is protected. `clear` deletes every file that
-`getFile` returned. To free space and keep the files that the app still
-uses, call `removeWhere` (or `remove`) instead: a file that `getFile`
-returned stays until it is released, also when its entry is removed.
-(`trim` frees nothing while the store is within its limits.) A
-`getFile` of an authorized request that is still in progress when one of
-them starts throws `NetCacheCancelledException`, and
-what it wrote is deleted before the call returns; it does not download
-the body again with the headers it was given. A file that cannot be
-deleted (one that a player holds open on Windows, for example) goes to
-`onError` as a `NetCacheStoreException` with `incompleteClear`, and
-deleting it is tried again at the next `flush`, `clearAuthorized`,
-`clear` and `close`. The files that an earlier run left without a
-`DiskStore` are not known to a sign-out: they go as other files left
-over do. Without a `DiskStore`,
-temporary files go to
+`clearAuthorized` (which does nothing in a shared cache) deletes the files
+that `getFile` returned for authorized requests: a temporary file at once,
+and a stored file with its entry, also while it is protected. `clear`
+deletes every file that `getFile` returned. To free space and keep the
+files that the app still uses, call `removeWhere` (or `remove`) instead: a
+file that `getFile` returned stays until it is released, also when its
+entry is removed. (While the store is within its limits, `trim` removes
+only the entries not used for `maxUnusedAge`.) A `getFile` of an
+authorized request that is still in progress when one of them starts
+throws `NetCacheCancelledException`, and what it wrote is deleted before
+the call returns; it does not download the body again with the headers it
+was given. A file that cannot be deleted (one that a player holds open on
+Windows, for example) goes to `onError` as a `NetCacheStoreException` with
+`incompleteClear`, and deleting it is tried again at the next `flush`,
+`clearAuthorized`, `clear` and `close`. The files that an earlier run left
+without a `DiskStore` are not known to a sign-out: they go as other files
+left over do. Without a `DiskStore`, temporary files go to
 `net_cache_files` in the user's cache directory on Linux
 (`$XDG_CACHE_HOME`, or `~/.cache`), where the system's temporary directory
 is shared by every user, and in the system's temporary directory elsewhere
@@ -1149,7 +1166,11 @@ rules of RFC 9111 for shared caches:
     at once, and removes when it runs again. Where the browser gives no
     `BroadcastChannel`, the other tabs learn of nothing: one that stays
     open can still answer with what it holds in memory until it signs out
-    itself or is loaded again.
+    itself or is loaded again. What such a tab stores of authorized
+    requests after the call stays in the database, as does a write of an
+    authorized request that another tab ends after the call read the
+    index again, when that tab closes before the message reaches it: the
+    next `clearAuthorized` or `clear` removes it.
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
@@ -1199,8 +1220,8 @@ rules of RFC 9111 for shared caches:
     failed writes the index anew before it returns; when that fails too,
     its own failure goes the same way. A flush that the store had started
     by itself and that was waiting returns without trying: the store's
-    own flush writes the index anew after `flushDelay`; when that fails,
-    the `onError` of the store gets it.
+    own flush writes the index anew at its next attempt (see the first
+    point above); when that fails, the `onError` of the store gets it.
   - The store flushes again in the same way after a flush that could not
     tell whose the directory is (its owner file could not be read), while
     something waits to be written.
@@ -1790,6 +1811,13 @@ keeps it when the app ends returns it again at the next start. Treat an
 error that `onError` gets during a sign-out as a sign-out that is not
 done: call `clearAuthorized` again, or `clear`, which throws when the
 store fails.
+
+A store that wraps another one passes on `beforeClear`, `clearsDone` and
+`clearedElsewhere`. Without `beforeClear`, a `DiskStore` behind it marks
+no sign-out (the next start does not remove it again) and tries no part
+file again that an earlier removal left, and an `IndexedDbStore` neither
+reads its index again nor tells the other tabs; see
+[A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 `CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`
 as the body arrives), as 16 lower-case hex digits, the same in every store

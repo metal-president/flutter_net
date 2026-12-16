@@ -204,6 +204,16 @@ abstract final class NetImageRegistry {
     binding.ensureVisualUpdate();
   }
 
+  /// How many clears of each cache [watchClears] saw end.
+  static final _clearsOf = Expando<int>();
+
+  /// How many clears of [cache] (its `cleared` changes) [watchClears] saw
+  /// end: a load of an authorized request through [cache] that started
+  /// before one of them ends as at a sign-out (see `SignOutWatch`). Those
+  /// of `NetImage.clearAuthorized` and `NetImage.clearAll` count too: their
+  /// loads end at the call already.
+  static int clearsOf(NetCache cache) => _clearsOf[cache] ?? 0;
+
   /// The caches whose clears [watchClears] watches.
   static final _watchedClears = Expando<bool>();
 
@@ -216,13 +226,15 @@ abstract final class NetImageRegistry {
   /// `ImageCache` is emptied, and the widgets that show an image of the
   /// cache stored for an authorized request (after a clear: every image
   /// of the cache) show it no more, and load again after the next frame.
-  /// A load of an authorized request that goes on keeps its image: its
-  /// request was sent before.
+  /// A load of an authorized request through the cache that started
+  /// before ends as at a sign-out: its image goes to nobody, and is not
+  /// kept (see `SignOutWatch`).
   static void watchClears(NetCache cache) {
     if (_watchedClears[cache] ?? false) return;
     _watchedClears[cache] = true;
     cache.updates.listen((change) {
       if (change.type == CacheChangeType.cleared) {
+        _clearsOf[cache] = clearsOf(cache) + 1;
         _clearedOutside(cache, change.scope);
       }
     }, onError: (Object _) {});

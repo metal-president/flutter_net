@@ -60,7 +60,9 @@
   credentials also once that image is no longer shown or in memory, and
   also when a call with `cache` came before: such a call removes it from
   that cache only, and no longer makes the next call without `cache`
-  forget that URL, so the two calls can come in either order. A
+  forget that URL (pass the caches of your own first: the call without
+  `cache` forgets the URL once done, and a cache of your own made anew,
+  which it does not know, would keep the image). A
   `NetImage.prefetch` with the headers of an authorized request now
   counts as such a load too. Before, such an image could stay in the
   default caches and be shown to the next user. That removal is part of
@@ -68,7 +70,10 @@
   it is written before the call returns, and when a `close` of the cache
   does not wait longer for it, or the cache cannot remove the image, the
   `onError` of the cache gets an `incompleteClear`, and the next start
-  empties a disk cache.
+  empties a disk cache; while the app runs, the cache does not return
+  the images that this removal was for (on the web: in this tab), unless
+  it stores one in its place (such as one of the next user), and removes
+  them again at its next flush, sign-out and close.
 - `NetImage.put` stores an image as one of an authorized request (see
   `put` of `NetCache` 0.2.1) when its URL was requested with credentials
   since the last `NetImage.clearAuthorized` or `NetImage.clearAll`
@@ -98,10 +103,15 @@
   authorized request (after a `NetImage.clearAll`: every image of that
   cache) show it no more and load again after the next frame. The same
   happens when the app calls `clearAuthorized` or `clear` of a cache
-  that images load through itself, instead of those of `NetImage`.
+  that images load through itself, instead of those of `NetImage`. A
+  load of an image of an authorized request through that cache that is
+  in progress then ends as at a sign-out: its image is shown to nobody,
+  and is not kept among the parsed images (of `net_svg`, for example).
   Before, the other tab went on showing those images, and its
   `ImageCache` kept them, until it signed out itself or was loaded
-  again.
+  again; and such a load that ended after a `clearAuthorized` or `clear`
+  of its cache kept its parsed image, which the next user got without a
+  request.
 - `NetImage.evict` that is not waited for, right before the cache that
   it removes from closes (the setter of `NetImage.defaultCache` closes
   the cache that it replaces, or the app closes a cache itself), removes

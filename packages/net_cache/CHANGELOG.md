@@ -58,7 +58,10 @@
   (with a `BroadcastChannel`): each signs out as well, so that it no
   longer returns what it holds in memory of the user who signed out, and
   its `updates` get a `cleared` change. At a `clear`, the other tabs
-  forget their copies of the index and what they hold in memory. Before,
+  forget their copies of the index and what they hold in memory; what a
+  tab then cannot remove of what it still lists is not returned in that
+  tab, and its removal is tried again at its next `flush`, sign-out and
+  `close`. Before,
   `clearAuthorized` removed only what this tab's copy of the index knew,
   and another tab that stayed open answered from what it held in memory
   until it signed out itself or was loaded again.
@@ -85,8 +88,6 @@
   (also one that it removes to make room) keeps the entry, and throws.
   Before, it no longer listed the entry while the database still had it,
   so that later removals left it there for the next page load.
-- A `NetCacheProxy.start` that fails (when it cannot listen on a port)
-  leaves nothing that listens to the cache's `updates`.
 - The deletion, in the background, of the files that no entry of a
   `DiskStore` names (left by a crash or a failed delete), which starts
   when the store opens, stops at a `clear` of the cache or of the store.
@@ -261,17 +262,19 @@
 ### New
 
 - `CacheStore.beforeClear`, which the cache calls at the start of
-  `clearAuthorized` and `clear`, before it removes entries. It does
-  nothing by default. A store of your own that wraps another store has
-  to pass it on (see "A sign-out while the store works in memory" in the
-  README). A store written with `implements CacheStore` (instead of
-  `extends`, as the class asks) has to add it.
+  `clearAuthorized`, `clear` and a `removeWhere` with `forSignOut` (with
+  `CacheClearScope.all`), before it removes entries. It does nothing by
+  default. A store of your own that wraps another store has to pass it
+  on (see "A sign-out while the store works in memory" in the README).
+  A store written with `implements CacheStore` (instead of `extends`, as
+  the class asks) has to add it.
 - `CacheStore.clearsDone`, which the cache calls once the removals of
-  its `clearAuthorized` and `clear` calls are written and none of them
-  left anything: a `DiskStore` deletes its file `pending-clear` then. It
-  does nothing by default. A store of your own that wraps another store
-  has to pass it on, as it does `beforeClear`: else that file stays until
-  the next start, which removes that scope again. A store written with
+  its `clearAuthorized` and `clear` calls, and of its `removeWhere` calls
+  with `forSignOut`, are written and none of them left anything: a
+  `DiskStore` deletes its file `pending-clear` then. It does nothing by
+  default. A store of your own that wraps another store has to pass it
+  on, as it does `beforeClear`: else that file stays until the next
+  start, which removes that scope again. A store written with
   `implements CacheStore` has to add it.
 - `CacheStore.clearedElsewhere`: the sign-outs and clears that another
   store of the same storage tells (an `IndexedDbStore` in another tab of
@@ -280,8 +283,9 @@
   does `beforeClear`. A store written with `implements CacheStore` has to
   add it.
 - `NetCacheStoreException.incompleteClear` (and the constructor of the
-  same name): set on the error of a `clearAuthorized` or a `clear` that
-  could not remove everything it removes.
+  same name): set on the error of a `clearAuthorized`, a `clear` or a
+  `removeWhere` with `forSignOut` that could not remove everything it
+  removes.
 - `put` and `putStream` take `authorized`: with `true`, the entry is
   stored as the response of an authorized request, so that
   `clearAuthorized` removes it, and `storeAuthorizedResponses` applies
@@ -300,9 +304,16 @@
   returns. When it cannot end (a `close` that does not wait longer for
   it), or the store cannot list, read or remove the entries, `onError`
   gets one `incompleteClear` with `CacheClearScope.all`, and the mark
-  stays until a `clear` works: the next start empties the store. An
-  `IndexedDbStore` that works in memory tells the other tabs of the site
-  a clear of all at such a removal, as at a `clear`.
+  stays until a `clear` works: the next start empties the store. What
+  the test matches is not returned while the call runs, nor after it
+  when it left something (on the web: in this tab), unless the cache
+  stored in its place a response whose request or `put` began after the
+  call started (such as that of the next user): the cache keeps the
+  test, and the removal is tried again at the next
+  `flush`, sign-out (`clearAuthorized`, `removeWhere` with `forSignOut`)
+  and `close`, until nothing that the test matches is left or a `clear`
+  works. An `IndexedDbStore` that works in memory tells the other tabs
+  of the site a clear of all at such a removal, as at a `clear`.
 
 ### Behaviour changes
 
@@ -365,7 +376,10 @@
   tries again at each flush (and at `clearAuthorized` and `clear`, which
   delete the file when it still cannot be written: the next start then
   begins empty), and an `IndexedDbStore` works in memory until the next
-  page load. A store of your own keeps the values that an
+  page load. The records with the values that a tab of an earlier version,
+  still open, writes into a database of 0.2.1 are written anew with the
+  hashes when a store opens the database, and when it reads its index
+  again before a sign-out. A store of your own keeps the values that an
   earlier version gave it until each entry is replaced or removed; such
   an entry no longer matches a request. A `DiskStore` or an
   `IndexedDbStore` that an earlier version opens after 0.2.1 starts
@@ -380,9 +394,11 @@
   `removeWhere` and `remove` leave them out.
 - `DiskStore.findIds` and `DiskStore.partialBodies` return none, instead
   of throwing what opening threw, for a store without `fallbackToMemory`
-  that could not open its directory: it keeps nothing. So a sign-out with
-  such a store reports only what `beforeClear` could not delete, and the
-  cache's `removeWhere` removes nothing from it without an error.
+  that could not open its directory: it keeps nothing. So the
+  `incompleteClear` of a sign-out with such a store tells only what
+  `beforeClear` could not delete (`onError` also gets what the store's
+  other operations throw), and the cache's `removeWhere` removes nothing
+  from it without an error.
 - `DiskStore.isDiskAvailable()` returns false, and no longer throws what
   opening threw, for a store without `fallbackToMemory` that could not
   open its directory. It still throws a `StateError` once the store is
@@ -408,14 +424,21 @@
   no `index` file) when one of the folders that the store empties there
   (`data`, `files`, `headers`, `partial`, `tmp`) is not a folder, or holds
   a folder or a file whose name is not of the forms of the store's files:
-  its operations throw a `NetCacheStoreException` that names it (with
-  `fallbackToMemory`, it works in memory), and nothing there is deleted.
-  A sign-out or a clear then deletes only the files of the store's names
-  there. Before, the store deleted what those folders held, folders too,
-  when it opened: an app that passed one of its own directories lost its
-  folders of these names. A directory that a store has used opens as
-  before, also one whose index file went and that holds only files of
-  the store (with the ids that `NetCache` gives, or with a cipher).
+  its operations throw a `NetCacheStoreException` that names the folder
+  (with, when it holds what is not the store's, how many such items there
+  are and the name of one) and says to give the store a directory of its
+  own, or to empty that folder (or move away what is not a folder), and
+  nothing there is deleted (with `fallbackToMemory`, the store works in
+  memory). The files that a system writes in the folders that it shows
+  (`.DS_Store`, those whose names start with `._`, `Thumbs.db` and
+  `desktop.ini`) do not count: the store deletes them as it deletes the
+  other files there. A sign-out or a clear then deletes only the files of
+  the store's names there. Before, the store deleted what those folders
+  held, folders too, when it opened: an app that passed one of its own
+  directories lost its folders of these names. A directory that a store
+  has used opens as before, also one whose index file went and that holds
+  only files of the store (with the ids that `NetCache` gives, or with a
+  cipher).
 - `getFile` of a cache whose `DiskStore` could not open its directory
   (its operations throw) writes its files where it does for a store that
   works in memory, and no longer in the `files` folder of that directory,

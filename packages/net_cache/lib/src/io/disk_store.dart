@@ -866,11 +866,11 @@ final class DiskStore extends CacheStore {
       // A directory that no store used: not one whose folders hold what
       // is not a store's, which an open would delete (see _foreignFolder).
       if (!await _hasIndexFile()) {
-        if (await _foreignFolder() case final what?) {
+        if (await _foreignFolder() case (final what, final fix)?) {
           throw NetCacheStoreException(
             'The directory ${directory.path} has no index of a disk cache, '
             'and $what: the store does not use the directory. Nothing there '
-            'was deleted. Give the store a directory of its own',
+            'was deleted. Give the store a directory of its own, or $fix',
           );
         }
       }
@@ -1098,28 +1098,56 @@ final class DiskStore extends CacheStore {
 
   /// What is wrong with the first of the folders that the store empties
   /// when it opens ([_ownNames]) that is not a folder, or that holds a
-  /// folder or a file whose name is not of the forms of the store's files;
-  /// null when there is none. A directory that no store used (it has no index file) and
-  /// has one is not opened, and a sign-out deletes only the store's files
-  /// there (see [_deleteStoredFiles]): it may be a directory of the app,
-  /// whose own folders have these names. In one that a store used, the
-  /// folders are the store's.
-  Future<String?> _foreignFolder() async {
+  /// folder or a file whose name is not of the forms of the store's files
+  /// (nor of those that a system writes in the folders that it shows, see
+  /// [_isSystemFile]), with how many of them it holds and the name of one,
+  /// and what the app can do about it; null when there is none. A
+  /// directory that no store used (it has no index file) and has one is
+  /// not opened, and a sign-out deletes only the store's files there (see
+  /// [_deleteStoredFiles]): it may be a directory of the app, whose own
+  /// folders have these names. In one that a store used, the folders are
+  /// the store's.
+  Future<(String what, String fix)?> _foreignFolder() async {
     for (final MapEntry(key: name, value: form) in _ownNames.entries) {
       final path = _path(name);
       final type = await FileSystemEntity.type(path, followLinks: false);
       if (type == FileSystemEntityType.notFound) continue;
       if (type != FileSystemEntityType.directory) {
-        return '"$name" is not a folder';
+        return ('"$name" in it is not a folder', 'move "$name" away');
       }
+      String? first;
+      var count = 0;
       await for (final item in Directory(path).list(followLinks: false)) {
-        if (item is! File || !form.hasMatch(item.uri.pathSegments.last)) {
-          return 'its folder "$name" holds what is not the cache\'s';
+        final itemName = item.path.substring(path.length + 1);
+        if (item is File &&
+            (form.hasMatch(itemName) || _isSystemFile(itemName))) {
+          continue;
         }
+        first ??= itemName;
+        count++;
+      }
+      if (first != null) {
+        final items = count == 1 ? '1 item that is' : '$count items that are';
+        return (
+          'its folder "$name" holds $items not the cache\'s (such as '
+              '"$first")',
+          'empty the folder "$name"',
+        );
       }
     }
     return null;
   }
+
+  /// Whether [name] is that of a file that a system writes in the folders
+  /// that it shows (macOS: `.DS_Store`, and those whose names start with
+  /// `._`; Windows: `Thumbs.db`, `desktop.ini`): such a file does not make
+  /// a folder of the store another's (see [_foreignFolder]), and goes as
+  /// the other files there do.
+  static bool _isSystemFile(String name) =>
+      name == '.DS_Store' ||
+      name == 'Thumbs.db' ||
+      name == 'desktop.ini' ||
+      name.startsWith('._');
 
   /// Whether [path] is of a file whose name another store uses as well:
   /// the metadata file of a partial body (a body file may end in `.json`

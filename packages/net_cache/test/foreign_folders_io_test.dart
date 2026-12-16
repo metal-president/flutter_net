@@ -114,7 +114,22 @@ void main() {
           "the store's, and the file stays", () async {
         await place('$folder/notes.txt');
         final s = store();
-        await expectLater(s.entries(), throwsA(refusal(folder)));
+        await expectLater(
+          s.entries(),
+          throwsA(
+            allOf(
+              refusal(folder),
+              isA<NetCacheStoreException>().having(
+                (e) => e.message,
+                'message',
+                contains(
+                  'holds 1 item that is not the cache\'s (such as '
+                  '"notes.txt")',
+                ),
+              ),
+            ),
+          ),
+        );
         await s.close();
         expect(await filesIn(folder), ['$folder/notes.txt']);
         expect(File(at('index')).existsSync(), isFalse);
@@ -133,7 +148,22 @@ void main() {
     test('is not opened when one of the names is a file', () async {
       await place('files');
       final s = store();
-      await expectLater(s.entries(), throwsA(refusal('files')));
+      await expectLater(
+        s.entries(),
+        throwsA(
+          allOf(
+            refusal('files'),
+            isA<NetCacheStoreException>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                contains('"files" in it is not a folder'),
+                endsWith('or move "files" away'),
+              ),
+            ),
+          ),
+        ),
+      );
       await s.close();
       expect(File(at('files')).readAsStringSync(), 'kept');
     });
@@ -223,6 +253,84 @@ void main() {
       expect(await s.entries(), isEmpty);
       expect(s.isUsingMemoryFallback, isFalse);
       await s.close();
+    });
+
+    test('is opened when its folders hold only files that a system writes '
+        'there, which go as the files of the store do', () async {
+      final names = [
+        'data/.DS_Store',
+        'files/Thumbs.db',
+        'headers/._${'a' * 64}-1',
+        'tmp/desktop.ini',
+        'partial/.DS_Store',
+      ];
+      for (final name in names) {
+        await place(name);
+      }
+      final s = store();
+      expect(await s.entries(), isEmpty);
+      expect(s.isUsingMemoryFallback, isFalse);
+      await write(s, 'a');
+      expect(await s.entryCount(), 1);
+      await s.flush();
+      bool anyLeft() => names.any((name) => File(at(name)).existsSync());
+      for (var i = 0; i < 100 && anyLeft(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await s.close();
+      expect([
+        for (final name in names)
+          if (File(at(name)).existsSync()) name,
+      ], isEmpty);
+    });
+
+    test('is not opened when a folder holds a folder with the name of such '
+        'a file, or a file whose name only starts with a dot', () async {
+      await Directory(at('data/.DS_Store')).create(recursive: true);
+      await place('headers/.hidden');
+      final s = store();
+      await expectLater(s.entries(), throwsA(refusal('data')));
+      await s.close();
+      await Directory(at('data/.DS_Store')).delete();
+      final t = store();
+      await expectLater(t.entries(), throwsA(refusal('headers')));
+      await t.close();
+      expect(Directory(at('data')).listSync(), isEmpty);
+      expect(await filesIn('headers'), ['headers/.hidden']);
+    });
+
+    test('names the folder, how many items there are not the store\'s and '
+        'one of them, and what to do', () async {
+      await place('data/one.txt');
+      await place('data/two.txt');
+      await place('data/.DS_Store');
+      final s = store();
+      await expectLater(
+        s.entries(),
+        throwsA(
+          isA<NetCacheStoreException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains(
+                'its folder "data" holds 2 items that are not the cache\'s '
+                '(such as "',
+              ),
+              anyOf(contains('"one.txt"'), contains('"two.txt"')),
+              contains(
+                'Give the store a directory of its own, or empty the folder '
+                '"data"',
+              ),
+            ),
+          ),
+        ),
+      );
+      await s.close();
+      expect(await filesIn('data'), [
+        'data/.DS_Store',
+        'data/one.txt',
+        'data/two.txt',
+      ]);
     });
 
     test('is not opened when it has a folder named index', () async {

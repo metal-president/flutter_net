@@ -144,8 +144,9 @@ final class NetCacheStoreCorruptedException implements NetCacheException {
 /// Reading or writing the store failed. The request still got its response
 /// from the network; the response was not stored.
 ///
-/// With [incompleteClear], a `NetCache.clearAuthorized` or a
-/// `NetCache.clear` could not remove everything that it removes.
+/// With [incompleteClear], a `NetCache.clearAuthorized`, a
+/// `NetCache.clear` or a `NetCache.removeWhere` with `forSignOut` could
+/// not remove everything that it removes.
 final class NetCacheStoreException implements NetCacheException {
   /// Creates a store error.
   NetCacheStoreException(this.message, [this.cause]) : incompleteClear = null;
@@ -173,8 +174,15 @@ final class NetCacheStoreException implements NetCacheException {
   /// Also set, with [CacheClearScope.authorized], on the error that
   /// `NetCache.flush` and `NetCache.close` report while responses that a
   /// sign-out could not remove are still there (see
-  /// `NetCache.clearAuthorized`). Null for the other failures of the
-  /// store.
+  /// `NetCache.clearAuthorized`). Set, with [CacheClearScope.all], on the
+  /// errors of a `NetCache.removeWhere` with `forSignOut` (a removal for a
+  /// sign-out, which removes only what its test matches): when the store
+  /// could not mark the removal, or could not list, read or remove what
+  /// the test was to be given, and when `NetCache.close` did not wait
+  /// longer for it; and on the error that `NetCache.flush`,
+  /// `NetCache.clearAuthorized` and `NetCache.close` report while what
+  /// such a removal could not remove is still there (see
+  /// `NetCache.removeWhere`). Null for the other failures of the store.
   final CacheClearScope? incompleteClear;
 
   @override

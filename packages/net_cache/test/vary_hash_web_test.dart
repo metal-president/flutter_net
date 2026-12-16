@@ -49,6 +49,7 @@ void main() {
   tearDown(() async {
     IndexedDbStore.debugFailUpgrade = false;
     IndexedDbStore.debugBeforeUpgrade = null;
+    IndexedDbStore.debugBeforeReconcile = null;
     await _deleteDatabase(name);
   });
 
@@ -291,6 +292,185 @@ void main() {
       expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
       expect(requests, hasLength(1));
       expect(errors, isEmpty);
+    });
+  });
+
+  group('a record that a tab of a version before 0.2.1, not loaded again '
+      'since, writes into a database of this version, with the value '
+      'itself:', () {
+    /// Writes, as such a tab does, the response of [key] with the Vary
+    /// values [vary] themselves into the database (whose header is of this
+    /// version).
+    Future<void> writeAsAnOldTab(
+      String key,
+      Map<String, String?> vary, {
+      bool authorized = false,
+    }) async {
+      final old = store();
+      final t0 = DateTime.now().toUtc();
+      final body = utf8.encode(_bodyFor(vary['authorization']));
+      final entry = CacheEntry(
+        id: entryId(key, vary),
+        key: key,
+        url: Uri.parse(key),
+        statusCode: 200,
+        headers: {
+          'cache-control': 'max-age=600',
+          'vary': vary.keys.single,
+          'etag': '"v1"',
+        },
+        varyValues: vary,
+        requestTime: t0,
+        responseTime: t0,
+        storedAt: t0,
+        lastAccessedAt: t0,
+        size: body.length,
+        authorized: authorized,
+      );
+      final writer = await old.openWrite(entry);
+      writer.add(body);
+      await writer.commit(entry);
+      await old.close();
+      expect(_versionOf(await _header(name)), 3);
+    }
+
+    test('it is written anew with the hash when a store opens, and a '
+        'request with the same value gets it', () async {
+      await writeAsAnOldTab('$_url', {
+        'authorization': _secretOfA,
+      }, authorized: true);
+      expect(await holding('secret-of-A'), ['index']);
+      final cache = open(store());
+      final entry = (await cache.entries()).single;
+      expect(entry.varyValues, {'authorization': varyValueHash(_secretOfA)});
+      expect(entry.id, entryId('$_url', {'authorization': _secretOfA}));
+      expect(await holding('secret-of-A'), isEmpty);
+      expect(await holding(varyValueHash(_secretOfA)), ['index']);
+      expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
+      expect(requests, isEmpty);
+      expect(errors, isEmpty);
+      // Not hashed again at the next start.
+      await cache.close();
+      final next = open(store());
+      expect((await next.entries()).single.varyValues, {
+        'authorization': varyValueHash(_secretOfA),
+      });
+      expect(await get(next, _secretOfA), _bodyFor(_secretOfA));
+      expect(requests, isEmpty);
+    });
+
+    test('one that it writes while a store is open is written anew when '
+        'that store reads the index again before a sign-out', () async {
+      final cache = open(store());
+      expect(await cache.entries(), isEmpty);
+      await writeAsAnOldTab('https://example.com/lang', {
+        'accept-language': 'x-plain-language',
+      });
+      expect(await holding('x-plain-language'), ['index']);
+      await cache.clearAuthorized();
+      expect(await holding('x-plain-language'), isEmpty);
+      expect((await cache.entries()).single.varyValues, {
+        'accept-language': varyValueHash('x-plain-language'),
+      });
+      expect(errors, isEmpty);
+    });
+
+    test('one that another tab removes between that read and the write is '
+        'not written back', () async {
+      final cache = open(store());
+      expect(await cache.entries(), isEmpty);
+      const key = 'https://example.com/lang';
+      const vary = {'accept-language': 'x-plain-language'};
+      await writeAsAnOldTab(key, vary);
+      IndexedDbStore.debugBeforeReconcile = () async {
+        IndexedDbStore.debugBeforeReconcile = null;
+        final other = store();
+        await other.remove(entryId(key, vary));
+        await other.close();
+      };
+      await cache.clearAuthorized();
+      expect(await holding('x-plain-language'), isEmpty);
+      expect(await holding(varyValueHash('x-plain-language')), isEmpty);
+      expect(await _values(name, 'index'), hasLength(1));
+      expect(errors, isEmpty);
+    });
+
+    test('one that another tab stores again with the hash between that read '
+        'and the write is not hashed twice', () async {
+      final cache = open(store());
+      expect(await cache.entries(), isEmpty);
+      const key = 'https://example.com/lang';
+      const vary = {'accept-language': 'x-plain-language'};
+      await writeAsAnOldTab(key, vary);
+      IndexedDbStore.debugBeforeReconcile = () async {
+        IndexedDbStore.debugBeforeReconcile = null;
+        // A tab of this version stores the response again.
+        final other = store();
+        final t0 = DateTime.now().toUtc();
+        final body = utf8.encode('again');
+        final entry = CacheEntry(
+          id: entryId(key, vary),
+          key: key,
+          url: Uri.parse(key),
+          statusCode: 200,
+          headers: {'cache-control': 'max-age=600', 'vary': 'accept-language'},
+          varyValues: {'accept-language': varyValueHash('x-plain-language')},
+          requestTime: t0,
+          responseTime: t0,
+          storedAt: t0,
+          lastAccessedAt: t0,
+          size: body.length,
+        );
+        final writer = await other.openWrite(entry);
+        writer.add(body);
+        await writer.commit(entry);
+        await other.close();
+      };
+      await cache.clearAuthorized();
+      expect(await holding('x-plain-language'), isEmpty);
+      expect(await holding(varyValueHash('x-plain-language')), ['index']);
+      expect(
+        await holding(varyValueHash(varyValueHash('x-plain-language'))),
+        isEmpty,
+      );
+      expect(errors, isEmpty);
+    });
+
+    test('when the write fails, onError is told without the value, the '
+        'store keeps the hash in memory, and the next start writes it '
+        'anew', () async {
+      await writeAsAnOldTab('$_url', {
+        'authorization': _secretOfA,
+      }, authorized: true);
+      IndexedDbStore.debugFailUpgrade = true;
+      final failing = store();
+      final cache = open(failing);
+      expect((await cache.entries()).single.varyValues, {
+        'authorization': varyValueHash(_secretOfA),
+      });
+      expect(failing.isUsingMemoryFallback, isFalse);
+      expect(errors, [
+        isA<NetCacheStoreException>().having(
+          (e) => e.message,
+          'message',
+          allOf(
+            startsWith('1 record of the index'),
+            contains('could not be written anew with their hashes'),
+          ),
+        ),
+      ]);
+      expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
+      expect(requests, isEmpty);
+      expect(await holding('secret-of-A'), ['index']);
+      await cache.close();
+      IndexedDbStore.debugFailUpgrade = false;
+      errors.clear();
+      final next = open(store());
+      expect(await get(next, _secretOfA), _bodyFor(_secretOfA));
+      expect(requests, isEmpty);
+      expect(await holding('secret-of-A'), isEmpty);
+      expect(errors, isEmpty);
+      expect(told().where((text) => text.contains('secret-of-A')), isEmpty);
     });
   });
 }

@@ -5,6 +5,7 @@
 // credentials.
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:net_cache/net_cache.dart';
 import 'package:net_image/net_image.dart';
 import 'package:net_image/src/global.dart';
 import 'package:net_image/src/registry.dart';
@@ -450,6 +451,67 @@ void main() {
     });
   });
 
+  for (final how in ['remove', 'read', 'list']) {
+    testWidgets('what put stored, which the cache could not $how at a '
+        'sign-out, is not shown while the app runs, also to the next user, '
+        'and goes at the next flush', (tester) async {
+      final store = _RefusingStore();
+      final errors = <Object>[];
+      NetImageGlobals.diskCache = NetCache(
+        store: store,
+        client: images.network,
+        clock: images.clock.now,
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+        onError: (error, _) => errors.add(error),
+      );
+      // Stored before any request with credentials (without the mark of
+      // one), then found by a widget with credentials.
+      await put(tester);
+      await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
+      await shown(tester);
+      expect(widths(tester), [12]);
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      token = 'Bearer b';
+      void refuse(bool on) => switch (how) {
+        'remove' => store.refuse = on,
+        'read' => store.refuseGet = on,
+        _ => store.refuseFindIds = on,
+      };
+      refuse(true);
+      final removed = await completed(tester, NetImage.clearAuthorized());
+      refuse(false);
+      expect(removed, 0);
+      expect(
+        errors.whereType<NetCacheStoreException>().where(
+          (error) => error.incompleteClear != null,
+        ),
+        isNotEmpty,
+      );
+      // net_image forgot the URL: the cache keeps the image from being
+      // returned.
+      expect(NetImageRegistry.requestedWithCredentials, isEmpty);
+      expect(await status(tester), 504);
+      // The next flush removes it.
+      await completed(tester, NetImageGlobals.diskCache.flush());
+      final flushed = await completed(tester, store.inner.entries());
+      expect([
+        for (final entry in flushed)
+          if (!entry.authorized) entry.key,
+      ], isEmpty);
+      // The next user.
+      await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
+      await shown(tester);
+      expect(widths(tester), [16]);
+      expect(sent, ['Bearer b']);
+      await completed(tester, NetImageGlobals.diskCache.flush());
+      // Only the response of the next user's request is left.
+      final left = await completed(tester, store.inner.entries());
+      expect([for (final entry in left) entry.authorized], [true]);
+    });
+  }
+
   testWidgets('a call without cache forgets the URLs that it read at its '
       'start, and keeps one requested with credentials after that', (
     tester,
@@ -466,4 +528,71 @@ void main() {
       NetCache.keyOf(other),
     });
   });
+}
+
+/// A [MemoryStore] whose removals fail while [refuse] is set, and whose
+/// reads and listings fail while [refuseGet] and [refuseFindIds] are.
+final class _RefusingStore extends CacheStore {
+  final inner = MemoryStore();
+
+  var refuse = false;
+  var refuseGet = false;
+  var refuseFindIds = false;
+
+  @override
+  int get maxBytes => inner.maxBytes;
+
+  @override
+  int? get maxEntries => inner.maxEntries;
+
+  @override
+  Duration? get maxUnusedAge => inner.maxUnusedAge;
+
+  @override
+  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+
+  @override
+  Future<CacheEntry?> get(String id) async {
+    if (refuseGet) throw StateError('The test refuses the read');
+    return inner.get(id);
+  }
+
+  @override
+  Future<List<CacheEntry>> entries() => inner.entries();
+
+  @override
+  Future<List<String>> findIds(bool Function(EntrySummary entry) test) async {
+    if (refuseFindIds) throw StateError('The test refuses the listing');
+    return inner.findIds(test);
+  }
+
+  @override
+  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+
+  @override
+  Future<CacheWriter> openWrite(CacheEntry entry) => inner.openWrite(entry);
+
+  @override
+  Future<void> update(CacheEntry entry) => inner.update(entry);
+
+  @override
+  Future<void> touch(String id, DateTime time) => inner.touch(id, time);
+
+  @override
+  Future<void> remove(String id) async {
+    if (refuse) throw StateError('The test refuses the removal');
+    await inner.remove(id);
+  }
+
+  @override
+  Future<void> clear() => inner.clear();
+
+  @override
+  Future<int> totalBytes() => inner.totalBytes();
+
+  @override
+  Future<void> flush() => inner.flush();
+
+  @override
+  Future<void> close() => inner.close();
 }

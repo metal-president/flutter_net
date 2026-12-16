@@ -1,7 +1,7 @@
 // What the README says of freeing space while the app still uses files
 // that getFile returned: removeWhere frees it and keeps those files until
-// they are released; trim frees nothing while the store is within its
-// limits.
+// they are released; while the store is within its limits, trim frees
+// nothing of what was used within maxUnusedAge.
 @TestOn('vm')
 library;
 
@@ -71,7 +71,8 @@ void main() {
     expect(returned.file.existsSync(), isFalse);
   });
 
-  test('trim frees nothing while the store is within its limits', () async {
+  test('trim frees nothing while the store is within its limits and its '
+      'entries were used within maxUnusedAge', () async {
     final c = cache();
     final returned = await c.getFile(Uri.parse('https://example.com/a'));
     for (var i = 0; i < 3; i++) {

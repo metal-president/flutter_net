@@ -429,6 +429,7 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
         throw NetImageInvalidUrlException(url);
       }
       final cache = NetImageGlobals.cacheFor(this.cache, mode);
+      signOut.watch(cache);
       final headers = this.headers;
       if (headers != null && _isAuthorized(cache, headers)) {
         signOut.authorized();
@@ -937,6 +938,14 @@ ui.TargetImageSize targetSize(int width, int height, NetImageKey key) {
 /// `ImageCache` or among the parsed images, at whatever moment the
 /// sign-out comes.
 ///
+/// A clear of the cache of the load that `NetImage` does not make (a
+/// sign-out or a clear of another tab, which the cache follows, or a
+/// `clearAuthorized` or `clear` that the app calls on the cache itself:
+/// see `NetImageRegistry.watchClears`) counts as such a sign-out once the
+/// cache has removed (its `cleared` change), for the steps of the load
+/// that come after that: there is no sign-out in progress for a load to
+/// wait for.
+///
 /// | The load when the user signs out      | What happens                    |
 /// | ------------------------------------- | ------------------------------- |
 /// | 1. the headers are not built yet      | found authorized once they are  |
@@ -1017,7 +1026,24 @@ final class SignOutWatch {
   /// Whether the request is authorized and the user signed out since the
   /// load started: the one test that every step of a load asks.
   bool get signedOut =>
-      _authorizedAt != null && NetImageRegistry.signOuts != _startedAt;
+      _authorizedAt != null &&
+      (NetImageRegistry.signOuts != _startedAt ||
+          (_cache != null &&
+              NetImageRegistry.clearsOf(_cache!) != _clearsAtWatch));
+
+  /// The cache of the load, once [watch] noted it.
+  NetCache? _cache;
+
+  /// How many clears of [_cache] that `NetImage` did not make had ended
+  /// when [watch] noted it (see `NetImageRegistry.clearsOf`).
+  var _clearsAtWatch = 0;
+
+  /// Notes the cache of the load: a clear of it that `NetImage` does not
+  /// make, and that ends from now on, ends the load as a sign-out does.
+  void watch(NetCache cache) {
+    _cache = cache;
+    _clearsAtWatch = NetImageRegistry.clearsOf(cache);
+  }
 }
 
 /// Ends a load whose image is for nobody (see [SignOutWatch]).

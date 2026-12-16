@@ -11,6 +11,7 @@ import 'dart:io';
 
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
+import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
 final _ofUser = Uri.parse('https://example.com/of-user');
@@ -320,6 +321,612 @@ void main() {
     expect(incompleteClears(), hasLength(1));
   });
 
+  test('a response that it could not remove is not returned while the app '
+      'runs, also after another sign-out that could not remove it, and its '
+      'removal is tried again at the next flush', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    expect(
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      ),
+      0,
+    );
+    Future<int> status(Uri url) async =>
+        (await cache.get(url, policy: CachePolicy.cacheOnly)).statusCode;
+    expect(await status(_ofUser), 504);
+    expect(await status(_other), 200);
+    // Not counted again, and still not returned.
+    expect(
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      ),
+      0,
+    );
+    await cache.clearAuthorized();
+    expect(await status(_ofUser), 504);
+    expect(incompleteClears(), isNotEmpty);
+    Future<List<String>> stored() =>
+        store.inner.findIds((entry) => entry.url == '$_ofUser');
+    expect(await stored(), hasLength(1));
+    store.refuseRemove = false;
+    final told = errors.length;
+    await cache.flush();
+    expect(errors, hasLength(told));
+    expect(await stored(), isEmpty);
+    expect(await status(_other), 200);
+  });
+
+  Future<int> statusOf(NetCache cache, Uri url) async =>
+      (await cache.get(url, policy: CachePolicy.cacheOnly)).statusCode;
+
+  Future<List<String>> storedOf(_GateStore store, Uri url) =>
+      store.inner.findIds((entry) => entry.url == '$url');
+
+  for (final (how, refuse) in [
+    ('read', (_GateStore store, bool on) => store.refuseGet = on),
+    ('list', (_GateStore store, bool on) => store.refuseFindIds = on),
+  ]) {
+    test('when the store cannot $how the entries at the removal, what the '
+        'test matches is not returned while the app runs, and the next '
+        'flush removes it', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      refuse(store, true);
+      expect(
+        await cache.removeWhere(
+          (entry) => entry.url == _ofUser,
+          forSignOut: true,
+        ),
+        0,
+      );
+      refuse(store, false);
+      expect(incompleteClears(), hasLength(1));
+      expect(incompleteClears().single.incompleteClear, CacheClearScope.all);
+      expect(await statusOf(cache, _ofUser), 504);
+      expect(await statusOf(cache, _other), 200);
+      expect(await storedOf(store, _ofUser), hasLength(1));
+      await cache.flush();
+      expect(incompleteClears(), hasLength(1));
+      expect(await storedOf(store, _ofUser), isEmpty);
+      expect(await storedOf(store, _other), hasLength(1));
+      expect(await statusOf(cache, _other), 200);
+    });
+  }
+
+  test('a removal that fails while a flush tries again what a sign-out '
+      'could not remove is not forgotten by that flush', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    await cache.put(
+      _authorized,
+      [1, 2, 3],
+      freshFor: const Duration(hours: 1),
+      authorized: true,
+    );
+    await cache.flush();
+    final entries = await store.entries();
+    final ofUser = entries.firstWhere((entry) => entry.url == _ofUser).id;
+    final authorized = entries.firstWhere((entry) => entry.authorized).id;
+    ({Completer<void> gate, Completer<void> reached, bool fail}) failing() =>
+        (gate: Completer<void>(), reached: Completer<void>(), fail: true);
+    // The sign-out leaves the authorized response.
+    final first = failing()..gate.complete();
+    store.holds[authorized] = first;
+    await cache.clearAuthorized();
+    expect(await statusOf(cache, _authorized), 504);
+    final user = failing();
+    final again = failing();
+    store.holds[ofUser] = user;
+    store.holds[authorized] = again;
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    await user.reached.future;
+    // The flush tries the authorized response again, and the removal of
+    // the user's response fails meanwhile.
+    final flushing = cache.flush();
+    await again.reached.future;
+    user.gate.complete();
+    expect(await removing, 0);
+    again.gate.complete();
+    await flushing;
+    expect(await statusOf(cache, _ofUser), 504);
+    expect(await statusOf(cache, _authorized), 504);
+    expect(await statusOf(cache, _other), 200);
+    store.holds.clear();
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+    expect(await statusOf(cache, _other), 200);
+  });
+
+  test('a response that the cache stores in place of one that the removal '
+      'could not remove is returned, and is not removed again', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    expect(await statusOf(cache, _ofUser), 504);
+    // The next user's.
+    await cache.put(_ofUser, [4, 5, 6], freshFor: const Duration(hours: 1));
+    final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
+    expect(response.statusCode, 200);
+    expect(response.bodyBytes, [4, 5, 6]);
+    store.refuseRemove = false;
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), hasLength(1));
+    expect(await statusOf(cache, _ofUser), 200);
+    expect(incompleteClears(), hasLength(1));
+  });
+
+  test('a clearAuthorized tries again what the removal could not '
+      'remove', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    await cache.clearAuthorized();
+    expect(await storedOf(store, _ofUser), isEmpty);
+    expect(await statusOf(cache, _other), 200);
+    expect(incompleteClears(), hasLength(1));
+  });
+
+  test('a clearAuthorized that cannot remove it either tells so in an error '
+      'of its own, and it is still not returned', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    await cache.clearAuthorized();
+    expect(incompleteClears(), hasLength(2));
+    expect(incompleteClears().last.incompleteClear, CacheClearScope.all);
+    expect(await statusOf(cache, _ofUser), 504);
+    store.refuseRemove = false;
+  });
+
+  for (final (how, refuse) in [
+    ('read', (_GateStore store, bool on) => store.refuseGet = on),
+    ('list', (_GateStore store, bool on) => store.refuseFindIds = on),
+  ]) {
+    test('a flush that cannot $how the entries keeps it from being '
+        'returned, and tells so', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.refuseRemove = true;
+      await cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      store.refuseRemove = false;
+      refuse(store, true);
+      await cache.flush();
+      refuse(store, false);
+      expect(incompleteClears(), hasLength(2));
+      expect(incompleteClears().last.incompleteClear, CacheClearScope.all);
+      expect(await statusOf(cache, _ofUser), 504);
+      await cache.flush();
+      expect(await storedOf(store, _ofUser), isEmpty);
+      expect(incompleteClears(), hasLength(2));
+    });
+  }
+
+  test('a later removal for a sign-out tries it again first', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    expect(await cache.removeWhere((_) => false, forSignOut: true), 0);
+    expect(await storedOf(store, _ofUser), isEmpty);
+    expect(await statusOf(cache, _other), 200);
+    expect(incompleteClears(), hasLength(1));
+  });
+
+  test('a removal that fails on what an earlier one left counts it '
+      'once', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    bool ofUser(CacheEntry entry) => entry.url == _ofUser;
+    await cache.removeWhere(ofUser, forSignOut: true);
+    await cache.removeWhere(ofUser, forSignOut: true);
+    expect(incompleteClears(), hasLength(2));
+    expect(incompleteClears().last.message, contains('1 stored response'));
+    // Also when the later one is for something else.
+    await cache.removeWhere((_) => false, forSignOut: true);
+    expect(incompleteClears(), hasLength(3));
+    expect(incompleteClears().last.message, contains('1 stored response'));
+    store.refuseRemove = false;
+  });
+
+  test('what the removal is for is not returned while it runs', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final entries = await store.entries();
+    final other = entries.firstWhere((entry) => entry.url == _other).id;
+    final hold = (
+      gate: Completer<void>(),
+      reached: Completer<void>(),
+      fail: false,
+    );
+    store.holds[other] = hold;
+    store.refuseRemove = true;
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser || entry.url == _other,
+      forSignOut: true,
+    );
+    await hold.reached.future;
+    expect(await statusOf(cache, _ofUser), 504);
+    expect(await statusOf(cache, _other), 504);
+    hold.gate.complete();
+    await removing;
+    store.refuseRemove = false;
+    expect(await statusOf(cache, _ofUser), 504);
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test('what the removal is for is not returned while it waits for the '
+      'lock either', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    // An earlier removal for a sign-out holds the lock: the store has not
+    // written its mark yet.
+    store.holdBeforeClear = Completer<void>();
+    final first = cache.removeWhere((_) => false, forSignOut: true);
+    await pumpEventQueue();
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    await pumpEventQueue();
+    expect(await statusOf(cache, _ofUser), 504);
+    expect(await statusOf(cache, _other), 200);
+    store.holdBeforeClear!.complete();
+    await first;
+    await removing;
+    expect(await storedOf(store, _ofUser), isEmpty);
+    expect(incompleteClears(), isEmpty);
+  });
+
+  test(
+    'when a clear works while the removal runs, the response that the '
+    'next user stores after it is returned, also when the removal fails',
+    () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      final entries = await store.entries();
+      final ofUser = entries.firstWhere((entry) => entry.url == _ofUser).id;
+      final hold = (
+        gate: Completer<void>(),
+        reached: Completer<void>(),
+        fail: true,
+      );
+      store.holds[ofUser] = hold;
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      await hold.reached.future;
+      await cache.clear();
+      // The next user's response, stored after the clear.
+      await cache.put(_ofUser, [4, 5, 6], freshFor: const Duration(hours: 1));
+      hold.gate.complete();
+      await removing;
+      store.holds.clear();
+      final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
+      expect(response.statusCode, 200);
+      expect(response.bodyBytes, [4, 5, 6]);
+      await cache.flush();
+      expect(await storedOf(store, _ofUser), hasLength(1));
+    },
+  );
+
+  test('a write of the user who signs out that waits for the lock when '
+      'the removal starts, and ends during it, is not returned when the '
+      'removal cannot remove it, and goes at the next flush', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    // An earlier removal for a sign-out holds the lock.
+    store.holdBeforeClear = Completer<void>();
+    final first = cache.removeWhere((_) => false, forSignOut: true);
+    await pumpEventQueue();
+    final putting = cache.put(_ofUser, [
+      7,
+      8,
+      9,
+    ], freshFor: const Duration(hours: 1));
+    await pumpEventQueue();
+    store.refuseRemove = true;
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    await pumpEventQueue();
+    store.holdBeforeClear!.complete();
+    await first;
+    await putting;
+    await removing;
+    expect(await statusOf(cache, _ofUser), 504);
+    store.refuseRemove = false;
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test('a write of the user who signs out that began before the removal '
+      'and ends during it is not returned when the removal cannot remove '
+      'it', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    final putting = cache.put(_ofUser, [
+      7,
+      8,
+      9,
+    ], freshFor: const Duration(hours: 1));
+    final removing = cache.removeWhere(
+      (entry) => entry.url == _ofUser,
+      forSignOut: true,
+    );
+    await putting;
+    await removing;
+    expect(await statusOf(cache, _ofUser), 504);
+    store.refuseRemove = false;
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test('a removal that ends without a failure leaves nothing kept: the '
+      'next flush lists nothing', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.listings = 0;
+    await cache.flush();
+    expect(store.listings, 0);
+    expect(await statusOf(cache, _other), 200);
+  });
+
+  test('a clear that works forgets what was kept: the next flush lists '
+      'nothing', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    await cache.clear();
+    store.listings = 0;
+    await cache.flush();
+    expect(store.listings, 0);
+  });
+
+  test('when a later removal for a sign-out cannot list what an earlier one '
+      'left, its own test still removes it', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    bool ofUser(CacheEntry entry) => entry.url == _ofUser;
+    await cache.removeWhere(ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    // The first listing (of what the earlier one left) fails.
+    store.refuseFindIdsTimes = 1;
+    await cache.removeWhere(ofUser, forSignOut: true);
+    expect(await storedOf(store, _ofUser), isEmpty);
+  });
+
+  test('a test that throws after a failure: the caller gets it, and what '
+      'it matched, or throws for, is not returned and goes at the next '
+      'flush', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    // It matches the first entry, whose removal fails, and throws for
+    // every one after.
+    var calls = 0;
+    bool test(CacheEntry entry) {
+      if (++calls == 1) return true;
+      throw StateError('The test throws');
+    }
+
+    await expectLater(
+      cache.removeWhere(test, forSignOut: true),
+      throwsStateError,
+    );
+    store.refuseRemove = false;
+    expect(await statusOf(cache, _ofUser), 504);
+    expect(await statusOf(cache, _other), 504);
+    await cache.flush();
+    expect(await storedOf(store, _ofUser), isEmpty);
+    expect(await storedOf(store, _other), isEmpty);
+  });
+
+  test('a response from the network in place of one that the removal could '
+      'not remove is returned, and is not removed again', () async {
+    final store = openStore();
+    final network = FakeNetwork(
+      fallback: (_) => FakeResponse(
+        200,
+        body: [7, 8, 9],
+        headers: {'cache-control': 'max-age=3600'},
+      ),
+    );
+    final cache = NetCache(
+      store: store,
+      client: network,
+      memoryMaxBytes: 0,
+      retry: RetryOptions.none,
+      logLevel: LogLevel.none,
+      onError: (error, _) => errors.add(error),
+    );
+    addTearDown(cache.close);
+    await cache.put(_ofUser, [1, 2, 3], freshFor: const Duration(hours: 1));
+    await cache.flush();
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    expect(await statusOf(cache, _ofUser), 504);
+    expect((await cache.get(_ofUser)).bodyBytes, [7, 8, 9]);
+    store.refuseRemove = false;
+    await cache.flush();
+    final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
+    expect(response.statusCode, 200);
+    expect(response.bodyBytes, [7, 8, 9]);
+  });
+
+  test('a flush whose removal of what was left ends once close began tells '
+      'nothing: close tries once more, and tells', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final entries = await store.entries();
+    final ofUser = entries.firstWhere((entry) => entry.url == _ofUser).id;
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    final hold = (
+      gate: Completer<void>(),
+      reached: Completer<void>(),
+      fail: true,
+    );
+    store.holds[ofUser] = hold;
+    final flushing = cache.flush();
+    await hold.reached.future;
+    final closing = cache.close();
+    hold.gate.complete();
+    await flushing;
+    await closing;
+    expect(incompleteClears(), hasLength(2));
+    expect(
+      incompleteClears().last.message,
+      contains('before the cache closed'),
+    );
+  });
+
+  test('when close did not wait longer for the removal of what was left, '
+      'that removal tells nothing more', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final entries = await store.entries();
+    final ofUser = entries.firstWhere((entry) => entry.url == _ofUser).id;
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    expect(incompleteClears(), hasLength(1));
+    // A sign-out holds the lock past the 5 seconds of close, and the
+    // removal at close fails once let go.
+    store.holdBeforeClear = Completer<void>();
+    final signingOut = cache.clearAuthorized();
+    final atClose = (
+      gate: Completer<void>(),
+      reached: Completer<void>(),
+      fail: true,
+    );
+    store.holds[ofUser] = atClose;
+    final closing = cache.close();
+    await atClose.reached.future;
+    await Future<void>.delayed(const Duration(milliseconds: 5300));
+    expect(incompleteClears(), hasLength(2));
+    expect(incompleteClears().last.message, contains('did not wait longer'));
+    atClose.gate.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    store.holdBeforeClear!.complete();
+    await signingOut;
+    await closing;
+    expect(incompleteClears(), hasLength(2));
+  });
+
+  test('when close does not come to the removal of what was left within '
+      'its limit, it tells so', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    final entries = await store.entries();
+    final other = entries.firstWhere((entry) => entry.url == _other).id;
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    // A removal that does not end within the 5 seconds of close.
+    final hold = (
+      gate: Completer<void>(),
+      reached: Completer<void>(),
+      fail: false,
+    );
+    store.holds[other] = hold;
+    final removing = cache.remove(_other);
+    await hold.reached.future;
+    final closing = cache.close();
+    await Future<void>.delayed(const Duration(milliseconds: 5300));
+    expect(incompleteClears(), hasLength(2));
+    final told = incompleteClears().last;
+    expect(told.incompleteClear, CacheClearScope.all);
+    expect(told.message, contains('did not wait longer'));
+    hold.gate.complete();
+    await removing;
+    await closing;
+    expect(incompleteClears(), hasLength(2));
+    expect(markFile().existsSync(), isTrue);
+  });
+
+  test('a close tries it again, and tells when it is still there; the next '
+      'start empties the store', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    await cache.close();
+    expect(incompleteClears(), hasLength(2));
+    final atClose = incompleteClears().last;
+    expect(atClose.incompleteClear, CacheClearScope.all);
+    expect(
+      atClose.message,
+      allOf(
+        contains(
+          'Removing again what a removal for a sign-out (removeWhere with '
+          'forSignOut) could not remove',
+        ),
+        contains(
+          'before the cache closed: a store that marks removals empties '
+          'itself when it is opened next',
+        ),
+      ),
+    );
+    expect(markFile().existsSync(), isTrue);
+    expect(await foundAfterStart(_ofUser), isFalse);
+    expect(await foundAfterStart(_other), isFalse);
+  });
+
+  test('when the mark could not be written, the close says so', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store
+      ..refuseBeforeClear = true
+      ..refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseBeforeClear = false;
+    await cache.close();
+    expect(
+      incompleteClears().last.message,
+      contains(
+        'before the cache closed, and the mark of the removal could not be '
+        'written: the store may return them when it is opened next',
+      ),
+    );
+  });
+
+  test('a close removes it when the store removes it then', () async {
+    final store = openStore();
+    final cache = await storeBoth(store);
+    store.refuseRemove = true;
+    await cache.removeWhere((entry) => entry.url == _ofUser, forSignOut: true);
+    store.refuseRemove = false;
+    events.clear();
+    await cache.close();
+    expect(events, ['remove']);
+    expect(incompleteClears(), hasLength(1));
+  });
+
   test('a removal that another sign-out runs at the same time does not let '
       'the mark of a forSignOut removal go before it is written', () async {
     final store = openStore();
@@ -420,6 +1027,21 @@ final class _GateStore extends CacheStore {
   /// Whether [findIds] fails.
   var refuseFindIds = false;
 
+  /// How many of the next [findIds] calls fail.
+  var refuseFindIdsTimes = 0;
+
+  /// How many times [findIds] was called.
+  var listings = 0;
+
+  /// When set, [beforeClear] waits for it.
+  Completer<void>? holdBeforeClear;
+
+  /// Whether [beforeClear] fails (the mark is not written).
+  var refuseBeforeClear = false;
+
+  /// Whether [get] fails.
+  var refuseGet = false;
+
   @override
   int get maxBytes => inner.maxBytes;
 
@@ -433,14 +1055,22 @@ final class _GateStore extends CacheStore {
   Future<List<CacheEntry>> variants(String key) => inner.variants(key);
 
   @override
-  Future<CacheEntry?> get(String id) => inner.get(id);
+  Future<CacheEntry?> get(String id) async {
+    if (refuseGet) throw const FileSystemException('Refused by the test');
+    return inner.get(id);
+  }
 
   @override
   Future<List<CacheEntry>> entries() => inner.entries();
 
   @override
   Future<List<String>> findIds(bool Function(EntrySummary entry) test) {
+    listings++;
     if (refuseFindIds) throw const FileSystemException('Refused by the test');
+    if (refuseFindIdsTimes > 0) {
+      refuseFindIdsTimes--;
+      throw const FileSystemException('Refused by the test');
+    }
     return inner.findIds(test);
   }
 
@@ -476,7 +1106,13 @@ final class _GateStore extends CacheStore {
   Future<void> clear() => inner.clear();
 
   @override
-  Future<void> beforeClear(CacheClearScope scope) => inner.beforeClear(scope);
+  Future<void> beforeClear(CacheClearScope scope) async {
+    await holdBeforeClear?.future;
+    if (refuseBeforeClear) {
+      throw const FileSystemException('Refused by the test');
+    }
+    await inner.beforeClear(scope);
+  }
 
   @override
   Future<void> clearsDone() => inner.clearsDone();
