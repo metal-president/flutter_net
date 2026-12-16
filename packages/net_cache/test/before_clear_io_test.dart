@@ -10,6 +10,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
@@ -1111,6 +1112,78 @@ void main() {
     await s.close();
     await expectLater(s.isDiskAvailable(), throwsStateError);
   });
+
+  test('a mark that a change waiting to be written kept after a sign-out '
+      'stays at a flush between the marking of the next sign-out and its '
+      'removal: a run killed before that removal is written does not find '
+      'what it removed', () async {
+    final s = DiskStore(
+      dir(),
+      maxBytes: 1 << 20,
+      flushDelay: const Duration(hours: 1),
+      logLevel: LogLevel.none,
+    );
+    Future<CacheEntry> put(String name, {bool authorized = true}) async {
+      final entry = _entry(name, authorized: authorized);
+      final writer = await s.openWrite(entry);
+      writer.add([1, 2, 3, 4]);
+      return writer.commit(entry);
+    }
+
+    final one = await put('one');
+    final two = await put('two');
+    final open = await put('open', authorized: false);
+    await s.flush();
+    // The first sign-out is written; a removal of the response without
+    // credentials waits to be written at its clearsDone, so that the mark
+    // stays.
+    await s.beforeClear(CacheClearScope.authorized);
+    await s.remove(one.id);
+    await s.flush();
+    await s.remove(open.id);
+    await s.clearsDone();
+    expect(File(inDir('pending-clear')).existsSync(), isTrue);
+    // The next sign-out marks the same scope; a flush of the app comes
+    // before its removal.
+    await s.beforeClear(CacheClearScope.authorized);
+    await s.flush();
+    expect(File(inDir('pending-clear')).existsSync(), isTrue);
+    await s.remove(two.id);
+    // Killed now: a copy of the directory as it is.
+    final killed = Directory('${root.path}${Platform.pathSeparator}killed');
+    await for (final item in dir().list(recursive: true)) {
+      if (item is! File || item.uri.pathSegments.last == 'lock') continue;
+      final copy = File(
+        '${killed.path}${item.path.substring(dir().path.length)}',
+      );
+      await copy.parent.create(recursive: true);
+      await item.copy(copy.path);
+    }
+    await s.close();
+    final next = DiskStore(killed, maxBytes: 1 << 20, logLevel: LogLevel.none);
+    addTearDown(next.close);
+    expect([for (final entry in await next.entries()) entry.key], isEmpty);
+  });
+}
+
+/// An entry named [name], stored at a fixed time.
+CacheEntry _entry(String name, {required bool authorized}) {
+  final key = 'https://example.com/$name';
+  final time = DateTime.utc(2026);
+  return CacheEntry(
+    id: sha256.convert(utf8.encode(key)).toString(),
+    key: key,
+    url: Uri.parse(key),
+    statusCode: 200,
+    headers: _cacheable,
+    requestTime: time,
+    responseTime: time,
+    storedAt: time,
+    lastAccessedAt: time,
+    size: 4,
+    digest: '0000000000000001',
+    authorized: authorized,
+  );
 }
 
 /// A file whose [open] is refused, as on a disk that became read-only.

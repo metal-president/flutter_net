@@ -6323,8 +6323,9 @@ class NetCache {
         _log(
           LogLevel.warning,
           'close did not wait longer than 5 s for the removals in progress '
-          '(remove, removeWhere): what they did not remove may still be '
-          'stored',
+          '(remove, removeWhere; or the store letting the mark of a removal '
+          'for a sign-out go, once that removal ended): what they did not '
+          'remove may still be stored',
         );
       }
     }

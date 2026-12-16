@@ -554,9 +554,15 @@ from it for the next one. Have the server send `Vary: Authorization` or
 
 With `webPersistentCache`, the tabs of the site share the stored images,
 and a sign-out reaches every tab: `NetImage.clearAuthorized()` in one tab
-also removes what the other tabs stored, and tells the other open tabs
-of the site (see On the web in the
+also removes the images of authorized requests that the other tabs
+stored, and tells the other open tabs of the site (see On the web in the
 [`net_cache` README](https://pub.dev/packages/net_cache#on-the-web)).
+An image that `NetImage.put` stored without the mark of an authorized
+request is removed only when the tab that calls counts it (see above):
+not when only another tab loaded it with credentials (each tab keeps
+that record in its memory), and another tab that holds it in its memory
+can still show it after the call. Remove such images with
+`NetImage.evict` in each tab when the user signs out.
 Once the cache of another tab has removed, that tab empties Flutter's
 `ImageCache`, and its widgets that show an image of an authorized request
 show it no more and load again after the next frame;
@@ -787,7 +793,8 @@ stays stored, since another download would give the same result.
   browser grants less, and `NetImageMode.disk` becomes the default mode.
   Tabs of the same site share it, without following each other's changes
   while open, except a sign-out or a clear, which reaches every open tab
-  (see [Signing out](#signing-out)). In a private window or when storage
+  (see [Signing out](#signing-out): not every image that `NetImage.put`
+  stored). In a private window or when storage
   is blocked, it works in memory, with a warning. Call it before the
   first image loads.
 

@@ -432,23 +432,23 @@
 - A `DiskStore` does not open a directory that no store has used (it has
   no `index` file) when it holds an `index` that is not a file, or when
   one of the folders that the store empties there (`data`, `files`,
-  `headers`, `partial`, `tmp`) is not a folder, or holds
-  a folder or a file whose name is not of the forms of the store's files:
-  its operations throw a `NetCacheStoreException` that names the folder
-  (with, when it holds what is not the store's, how many such items there
-  are and the name of one) and says to give the store a directory of its
-  own, or to empty that folder (or move away what is not a folder), and
-  nothing there is deleted (with `fallbackToMemory`, the store works in
-  memory). The files that a system writes in the folders that it shows
-  (`.DS_Store`, those whose names start with `._`, `Thumbs.db` and
-  `desktop.ini`) do not count: the store deletes them as it deletes the
-  other files there. A sign-out or a clear then deletes only the files of
-  the store's names there. Before, the store deleted what those folders
-  held, folders too, when it opened: an app that passed one of its own
-  directories lost its folders of these names. A directory that a store
-  has used opens as before, also one whose index file went and that holds
-  only files of the store (with the ids that `NetCache` gives, or with a
-  cipher).
+  `headers`, `partial`, `tmp`) is not a folder, or holds a folder or a
+  file whose name is not of the forms of the store's files: its operations
+  throw a `NetCacheStoreException` that names the folder or the `index`
+  (with, when a folder holds what is not the store's, how many such items
+  there are and the name of one) and says to give the store a directory of
+  its own, or to empty that folder (or move away what is not a folder, or
+  the `index`), and nothing there is deleted (with `fallbackToMemory`, the
+  store works in memory). The files that a system writes in the folders
+  that it shows (`.DS_Store`, those whose names start with `._`,
+  `Thumbs.db` and `desktop.ini`) do not count: the store deletes them as
+  it deletes the other files there. A sign-out or a clear then deletes
+  only the files of the store's names there. Before, the store deleted
+  what those folders held, folders too, when it opened: an app that passed
+  one of its own directories lost its folders of these names. A directory
+  that a store has used opens as before, also one whose index file went
+  and that holds only files of the store (with the ids that `NetCache`
+  gives, or with a cipher).
 - `getFile` of a cache whose `DiskStore` could not open its directory
   (its operations throw) writes its files where it does for a store that
   works in memory, and no longer in the `files` folder of that directory,

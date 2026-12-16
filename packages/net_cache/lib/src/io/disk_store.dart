@@ -105,12 +105,13 @@ const _maxReadChunk = 1024 * 1024;
 final class DiskStore extends CacheStore {
   /// Creates a store in [directory], which is created if needed and should be
   /// used by nothing else. A directory that no store has used (it has no
-  /// `index` file) cannot be used when one of the folders that the store
-  /// empties when it opens (`data`, `files`, `headers`, `partial`, `tmp`)
-  /// is not a folder, or holds a folder or a file whose name is not of the
-  /// forms of the store's files (with the ids that `NetCache` gives, or
-  /// with a [cipher]): the store deletes nothing there, and the open fails
-  /// with a [NetCacheStoreException] (see [fallbackToMemory]). At a
+  /// `index` file) cannot be used when it holds an `index` that is not a
+  /// file, or when one of the folders that the store empties when it opens
+  /// (`data`, `files`, `headers`, `partial`, `tmp`) is not a folder, or
+  /// holds a folder or a file whose name is not of the forms of the
+  /// store's files (with the ids that `NetCache` gives, or with a
+  /// [cipher]): the store deletes nothing there, and the open fails with a
+  /// [NetCacheStoreException] (see [fallbackToMemory]). At a
   /// sign-out or a clear of the cache, it deletes only the files of the
   /// store's names there (see [beforeClear]).
   ///
