@@ -809,6 +809,10 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
       info,
       cache,
       options: options,
+      // Not kept after a sign-out that came while it was read, even for a
+      // request without credentials: it can be what `NetImage.put` stored
+      // for the user who signed out, which the sign-out removed.
+      keep: !signOut.signOutSinceStart,
     );
   }
 
@@ -993,6 +997,14 @@ ui.TargetImageSize targetSize(int width, int height, NetImageKey key) {
 /// completes. A `NetImage` does not show it: it loads again, as the
 /// widgets that `clearAuthorized` told do (see
 /// `NetImageRegistry.reloadAfterSignOut`).
+///
+/// A load of any request, with credentials or not, during which a
+/// sign-out starts or ends, or a clear of its cache ends, does not keep
+/// what it parsed among the parsed images, and an `ImageCache` that is
+/// switched off does not keep it to be joined ([signOutSinceStart]): it
+/// can be what `NetImage.put` stored for the user who signed out, which
+/// the sign-out removed, and the next loads would get it without a
+/// request.
 final class SignOutWatch {
   /// Starts to watch a load of the image with [cacheKey].
   SignOutWatch(this.cacheKey) : _startedAt = NetImageRegistry.signOuts;
@@ -1030,6 +1042,16 @@ final class SignOutWatch {
       (NetImageRegistry.signOuts != _startedAt ||
           (_cache != null &&
               NetImageRegistry.clearsOf(_cache!) != _clearsAtWatch));
+
+  /// Whether the user signed out since the load started (a call of
+  /// `NetImage.clearAuthorized` counts at its start and at its end), or a
+  /// clear of the cache of the load ended since [watch] (see
+  /// `NetImageRegistry.clearsOf`), whatever the request: what the load
+  /// parsed is not kept for the next loads then, and no later load joins
+  /// it.
+  bool get signOutSinceStart =>
+      NetImageRegistry.signOuts != _startedAt ||
+      (_cache != null && NetImageRegistry.clearsOf(_cache!) != _clearsAtWatch);
 
   /// The cache of the load, once [watch] noted it.
   NetCache? _cache;
@@ -1163,6 +1185,7 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
       _giveEmptyImage(ImageInfo(image: _emptyImage(), scale: scale));
       return;
     }
+    final first = !_hasImage;
     _hasImage = true;
     final scale = rasterScale;
     if (scale != null && image.scale != scale) {
@@ -1175,6 +1198,15 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
       );
     } else {
       super.setImage(image);
+    }
+    // A load that a sign-out came during, which gives its image to its
+    // listeners (one without credentials: it can be what `NetImage.put`
+    // stored for the user who signed out), is not joined later: an
+    // `ImageCache` that is switched off tracks it as shown again here,
+    // though the sign-out emptied it (see [_giveEmptyImage]).
+    if (first && (_signOut?.signOutSinceStart ?? false)) {
+      final key = _key;
+      if (key != null) NetImageProvider._evictLoad(key, this);
     }
     // The widgets that show the parsed image hold their own uses now.
     _releaseParsed();

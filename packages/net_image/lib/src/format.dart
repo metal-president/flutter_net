@@ -350,7 +350,8 @@ abstract final class ParsedImageCache {
   /// Keeps [image], parsed by [format] with [options] from the response of
   /// [info] for [cacheKey] in [cache], replacing an older version, and
   /// returns its entry with one use started for the caller. A response
-  /// without a version is not kept, but still gets an entry.
+  /// without a version is not kept, nor is [image] when [keep] is false,
+  /// but it still gets an entry.
   static ParsedEntry add(
     String cacheKey,
     NetImageFormat format,
@@ -358,11 +359,12 @@ abstract final class ParsedImageCache {
     CacheInfo info,
     NetCache cache, {
     List<NetImageFormatOptions> options = const [],
+    bool keep = true,
   }) {
     final entry = ParsedEntry._(cacheKey, options, format, image, info, cache)
       .._users = 1;
     final limit = math.max(0, format.maxCachedImages);
-    if (versionOf(info) == null || limit == 0) {
+    if (!keep || versionOf(info) == null || limit == 0) {
       entry._cached = false;
       return entry;
     }

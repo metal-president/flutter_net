@@ -4,11 +4,15 @@
 // after a call with `cache`, and after a `NetImage.prefetch` with
 // credentials.
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_image/net_image.dart';
+import 'package:net_image/src/format.dart';
 import 'package:net_image/src/global.dart';
 import 'package:net_image/src/registry.dart';
 import 'package:net_image/testing.dart';
@@ -673,6 +677,366 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  group('with a registered format', () {
+    late _GatedFormat format;
+    setUp(() {
+      format = _GatedFormat();
+      NetImage.configure(formats: [format]);
+    });
+
+    /// What [tester] shows: the widths of the decoded images and the
+    /// sides of the parsed ones (as `v<side>`).
+    List<Object?> seen(WidgetTester tester) => [
+      ...widths(tester),
+      for (final element in find.byType(_GatedShown).evaluate())
+        'v${(element.widget as _GatedShown).side.toInt()}',
+    ];
+
+    /// Pumps until something is shown, for about 2 s of real time at most.
+    Future<void> shownParsed(WidgetTester tester) async {
+      bool done() => seen(tester).any((item) => item != null);
+      for (var i = 0; i < 200 && !done(); i++) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      if (!done()) fail('Nothing was shown.');
+      await tester.pumpAndSettle();
+    }
+
+    /// What [tester] shows under the widget with [key].
+    List<Object?> seenIn(WidgetTester tester, Key key) => [
+      for (final element
+          in find
+              .descendant(of: find.byKey(key), matching: find.byType(RawImage))
+              .evaluate())
+        (element.widget as RawImage).image?.width,
+      for (final element
+          in find
+              .descendant(
+                of: find.byKey(key),
+                matching: find.byType(_GatedShown),
+              )
+              .evaluate())
+        'v${(element.widget as _GatedShown).side.toInt()}',
+    ];
+
+    /// Stores, as put does without the mark of an authorized request, a
+    /// parsed image of side 12, and makes its URL count: a widget with
+    /// credentials shows it, and goes.
+    Future<void> putAndCount(WidgetTester tester) async {
+      await completed(
+        tester,
+        NetImage.put(
+          url,
+          Uint8List.fromList(utf8.encode('TEST 12')),
+          freshFor: const Duration(hours: 1),
+          contentType: 'image/x-test',
+        ),
+      );
+      await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
+      await shownParsed(tester);
+      expect(seen(tester), ['v12']);
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+    }
+
+    /// Starts a parse of what put stored for a widget without headers,
+    /// which waits for the returned completer.
+    Future<Completer<void>> parseHeld(WidgetTester tester, Key key) async {
+      final held = format.gate = Completer<void>();
+      addTearDown(() {
+        if (!held.isCompleted) held.complete();
+      });
+      final before = format.parses;
+      await tester.pumpWidget(app(NetImage(url, key: key)));
+      for (var i = 0; i < 200 && format.parses == before; i++) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      expect(format.parses, before + 1);
+      return held;
+    }
+
+    /// A widget of the next user (Bearer b) loads the URL: it gets what
+    /// the server sends, not what put stored. It asks the server when
+    /// [asks] (otherwise, what a widget without headers got from it is
+    /// still decoded).
+    Future<void> nextUser(WidgetTester tester, {required bool asks}) async {
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      final asked = sent.length;
+      await tester.pumpWidget(
+        app(NetImage(url, headersBuilder: tokenHeaders, key: const Key('b'))),
+      );
+      await shownParsed(tester);
+      expect(seen(tester), [16]);
+      expect(sent.skip(asked), asks ? ['Bearer b'] : isEmpty);
+    }
+
+    testWidgets('what put stored under a URL that counts, whose parse for '
+        'a widget without headers starts before the call and ends after '
+        'it, is not kept for the next loads', (tester) async {
+      await putAndCount(tester);
+      ParsedImageCache.clear();
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      final held = await parseHeld(tester, const Key('a'));
+      // The screen changes as the user signs out.
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      token = 'Bearer b';
+      expect(await completed(tester, NetImage.clearAuthorized()), 1);
+      held.complete();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      expect(ParsedImageCache.contains(NetCache.keyOf(url)), isFalse);
+      await nextUser(tester, asks: true);
+    });
+
+    testWidgets('what put stored under a URL that counts, whose parse for '
+        'a widget without headers ends after the app cleared the cache '
+        'itself, is not kept for the next loads', (tester) async {
+      await putAndCount(tester);
+      ParsedImageCache.clear();
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      final held = await parseHeld(tester, const Key('a'));
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      token = 'Bearer b';
+      await completed(tester, NetImageGlobals.diskCache.clear());
+      await tester.pump();
+      held.complete();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      expect(ParsedImageCache.contains(NetCache.keyOf(url)), isFalse);
+      await nextUser(tester, asks: true);
+    });
+
+    testWidgets('what put stored under a URL that counts, whose parse for '
+        'a widget without headers made while the call runs ends while the '
+        'call still runs, goes at the end of the call, also when only the '
+        'parsed image is left of that URL', (tester) async {
+      final store = _RefusingStore();
+      NetImageGlobals.diskCache = NetCache(
+        store: store,
+        client: images.network,
+        clock: images.clock.now,
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      await putAndCount(tester);
+      final key = NetCache.keyOf(url);
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      ParsedImageCache.clear();
+      NetImageRegistry.debugPruneAt = 0;
+      await tester.pumpWidget(app(const NetImage(other)));
+      await shownParsed(tester);
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      expect(NetImageRegistry.trackedKeys, 1);
+      token = 'Bearer b';
+      // The call waits first in the flush that ends the removal of the
+      // responses of authorized requests, then in the one that ends the
+      // removal of what put stored.
+      final first = store.flushGate = Completer<void>();
+      final firstReached = store.flushReached = Completer<void>();
+      final second = Completer<void>();
+      addTearDown(() {
+        if (!first.isCompleted) first.complete();
+        if (!second.isCompleted) second.complete();
+      });
+      final call = NetImage.clearAuthorized();
+      await completed(tester, firstReached.future);
+      final held = await parseHeld(tester, const Key('a'));
+      // The widget goes, nothing decoded is kept (memory pressure, for
+      // example), and the key is pruned once more: only the parsed image
+      // will be left of the URL.
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      NetImageRegistry.debugPruneAt = 0;
+      NetImageRegistry.addVariant(const NetImageKey('test:other'));
+      await tester.pump();
+      expect(NetImageRegistry.variantsOf(key), isEmpty);
+      expect(NetImageRegistry.clientsOf(key), isEmpty);
+      final secondReached = Completer<void>();
+      store
+        ..flushReached = secondReached
+        ..flushGate = second;
+      first.complete();
+      await completed(tester, secondReached.future);
+      held.complete();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      // Kept while the call runs (no sign-out came since the load
+      // started)...
+      expect(ParsedImageCache.contains(key), isTrue);
+      store.flushGate = null;
+      second.complete();
+      expect(await completed(tester, call), 1);
+      // ...and gone at its end.
+      expect(ParsedImageCache.contains(key), isFalse);
+      await nextUser(tester, asks: true);
+    });
+
+    for (final withHeaders in const [true, false]) {
+      testWidgets('with an ImageCache that is switched off, a provider '
+          'without headers used directly, whose parse of what put stored '
+          'under a URL that counts starts before the call and ends after '
+          'it, is not joined by a provider that comes later, '
+          '${withHeaders ? 'one of the next user' : 'one without headers'}', (
+        tester,
+      ) async {
+        final imageCache = PaintingBinding.instance.imageCache;
+        final size = imageCache.maximumSize;
+        imageCache.maximumSize = 0;
+        addTearDown(() => imageCache.maximumSize = size);
+        await putAndCount(tester);
+        ParsedImageCache.clear();
+        imageCache
+          ..clear()
+          ..clearLiveImages();
+        final held = format.gate = Completer<void>();
+        addTearDown(() {
+          if (!held.isCompleted) held.complete();
+        });
+        final before = format.parses;
+        Widget tree(Widget second) => app(
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Image(
+                key: Key('direct'),
+                image: NetImageProvider(url),
+                width: 50,
+                height: 50,
+              ),
+              second,
+            ],
+          ),
+        );
+        await tester.pumpWidget(tree(const SizedBox(key: Key('later'))));
+        for (var i = 0; i < 200 && format.parses == before; i++) {
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+        }
+        expect(format.parses, before + 1);
+        token = 'Bearer b';
+        expect(await completed(tester, NetImage.clearAuthorized()), 1);
+        held.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        await tester.pump();
+        final asked = sent.length;
+        await tester.pumpWidget(
+          tree(
+            Image(
+              key: const Key('later'),
+              image: withHeaders
+                  ? NetImageProvider(url, headersBuilder: tokenHeaders)
+                  : const NetImageProvider(url),
+              width: 50,
+              height: 50,
+            ),
+          ),
+        );
+        bool done() =>
+            seenIn(tester, const Key('later')).isNotEmpty &&
+            seenIn(tester, const Key('later')).every((item) => item != null);
+        for (var i = 0; i < 200 && !done(); i++) {
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(seenIn(tester, const Key('later')), [16]);
+        expect(sent.skip(asked), [if (withHeaders) 'Bearer b' else null]);
+      });
+    }
+
+    for (final (pruned, together) in const [
+      (false, false),
+      (true, false),
+      (false, true),
+      (true, true),
+    ]) {
+      final how = [
+        if (pruned) 'when the key of that URL was pruned before the call',
+        if (!pruned) 'while the key of that URL is kept',
+        if (together) 'and the parse ends in the turn the call returns',
+      ].join(' ');
+      testWidgets('what put stored under a URL that counts, whose parse for '
+          'a widget without headers made while the call runs ends after '
+          'the call, is not kept for the next loads, and that widget '
+          'shows it no more, $how', (tester) async {
+        final store = _RefusingStore();
+        NetImageGlobals.diskCache = NetCache(
+          store: store,
+          client: images.network,
+          clock: images.clock.now,
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+        );
+        await putAndCount(tester);
+        if (pruned) {
+          PaintingBinding.instance.imageCache
+            ..clear()
+            ..clearLiveImages();
+          ParsedImageCache.clear();
+          NetImageRegistry.debugPruneAt = 0;
+          await tester.pumpWidget(app(const NetImage(other)));
+          await shownParsed(tester);
+          await tester.pumpWidget(app(const SizedBox()));
+          await tester.pump();
+          expect(NetImageRegistry.trackedKeys, 1);
+        }
+        token = 'Bearer b';
+        final gate = store.flushGate = Completer<void>();
+        final reached = store.flushReached = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        final call = NetImage.clearAuthorized();
+        await completed(tester, reached.future);
+        final held = await parseHeld(tester, const Key('a'));
+        store.flushGate = null;
+        if (together) call.whenComplete(held.complete).ignore();
+        gate.complete();
+        expect(await completed(tester, call), 1);
+        if (!held.isCompleted) held.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        expect(ParsedImageCache.contains(NetCache.keyOf(url)), isFalse);
+        // The widget loads again, from the server (without credentials).
+        await shownParsed(tester);
+        expect(seen(tester), [16]);
+        expect(sent.last, null);
+        await nextUser(tester, asks: false);
+      });
+    }
+  });
+
   testWidgets('a call without cache forgets the URLs that it read at its '
       'start, and keeps one requested with credentials after that', (
     tester,
@@ -767,4 +1131,61 @@ final class _RefusingStore extends CacheStore {
 
   @override
   Future<void> close() => inner.close();
+}
+
+/// A format of test images (`TEST <side>`) whose parse waits for [gate].
+class _GatedFormat extends NetImageFormat {
+  Completer<void>? gate;
+  var parses = 0;
+
+  @override
+  String get name => 'gated';
+
+  @override
+  bool canDecode(String? contentType, Uint8List head, {Uri? url}) =>
+      head.length >= 4 && latin1.decode(head.sublist(0, 4)) == 'TEST';
+
+  @override
+  Future<ParsedNetImage> parse(
+    Uint8List bytes, {
+    List<NetImageFormatOptions> options = const [],
+  }) async {
+    parses++;
+    await gate?.future;
+    final side = double.parse(ascii.decode(bytes).split(' ')[1]);
+    return _GatedImage(Size(side, side));
+  }
+}
+
+class _GatedImage extends ParsedNetImage {
+  _GatedImage(this.size);
+
+  @override
+  final Size size;
+
+  @override
+  Widget build(BuildContext context) => _GatedShown(size.width);
+
+  @override
+  ui.Image toImage(int width, int height) {
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder).drawRect(
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      Paint()..color = const Color(0xff00ff00),
+    );
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(width, height);
+    picture.dispose();
+    return image;
+  }
+
+  @override
+  void dispose() {}
+}
+
+class _GatedShown extends StatelessWidget {
+  const _GatedShown(this.side);
+  final double side;
+  @override
+  Widget build(BuildContext context) => SizedBox.square(dimension: side);
 }

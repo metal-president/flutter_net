@@ -116,6 +116,16 @@
   out itself or was loaded again; and such a load that ended after a
   `clearAuthorized` or `clear` of its cache kept its parsed image, which
   the next user got without a request.
+- A load of a parsed image that was in progress when a
+  `NetImage.clearAuthorized` or `NetImage.clearAll` started or ended, or
+  when a `clearAuthorized` or `clear` of its cache that the app calls
+  itself ended, no longer keeps its image among the parsed images, also
+  without credentials, and an `ImageCache` that is switched off
+  (`maximumSize` 0) no longer keeps the load for a provider that comes
+  later: only the listeners of that load get the image. Before, such a
+  load of what `NetImage.put` stored for the user who signed out kept
+  it, and a later load of that URL got it without a request, also one of
+  the next user.
 - `NetImage.evict` that is not waited for, right before the cache that
   it removes from closes (the setter of `NetImage.defaultCache` closes
   the cache that it replaces, or the app closes a cache itself), removes
