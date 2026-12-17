@@ -103,8 +103,13 @@ weekly workflow runs many seeds on Linux, macOS and Windows.
 What a sign-out promises is written as tables of tests:
 `packages/net_cache/test/sign_out_rules.dart` (each way in which the cache
 would use a response of the user before, with each store),
-`sign_out_file_failures_test.dart` (each kind of file operation of a
-`DiskStore` that its hooks for tests report, failing or waiting) and
+`sign_out_file_failures_test.dart` (each kind of file operation that a
+`clearAuthorized` and a `clear` of one `DiskStore` do and that its hooks
+`debugBeforeFileOperation` and `debugBeforeIndexAppend` report, failing
+or waiting; the store holds responses of the user, the part of an
+interrupted download of that user and a response without credentials.
+Other states and calls, such as a write in progress, a compaction of the
+index or a close, do kinds that it has no rows for) and
 `packages/net_image/test/sign_out_rules_test.dart` (the images). A row
 that does not hold yet is skipped with the work that it waits for;
 `--run-skipped` runs those too.

@@ -100,7 +100,12 @@ void main() {
     final taking = s.debugTakenByAnotherStore();
     var closed = false;
     final closing = s.close().then((_) => closed = true);
-    await pumpEventQueue();
+    // A real-time wait: a close that did not wait for the giving up would
+    // end after file operations of its own, which take real time (more
+    // than the turns of `pumpEventQueue` on a loaded machine). The held
+    // append keeps the giving up from ending, so a close that waits does
+    // not end however long this waits.
+    await Future<void>.delayed(const Duration(milliseconds: 500));
     expect(closed, isFalse, reason: 'the store still gives up its directory');
     hold.release();
     await closing;
