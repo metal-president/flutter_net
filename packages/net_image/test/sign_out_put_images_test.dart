@@ -3,6 +3,8 @@
 // credentials: also once that image is no longer decoded or shown, also
 // after a call with `cache`, and after a `NetImage.prefetch` with
 // credentials.
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:net_cache/net_cache.dart';
@@ -512,6 +514,165 @@ void main() {
     });
   }
 
+  for (final (pruned, ownCache) in const [
+    (true, false),
+    (false, false),
+    (true, true),
+  ]) {
+    final how = [
+      if (pruned) 'when the key of that URL was pruned before the call',
+      if (!pruned) 'while the key of that URL is kept',
+      if (ownCache) 'with a cache of the app\'s own, passed as cache',
+    ].join(', ');
+    testWidgets('what put stored under a URL that counts, which a widget '
+        'without headers made while the call runs gets, is shown no more '
+        'once the call returns, $how', (tester) async {
+      final store = _RefusingStore();
+      final storing = NetCache(
+        store: store,
+        client: images.network,
+        clock: images.clock.now,
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      final NetCache? own;
+      if (ownCache) {
+        own = storing;
+        addTearDown(storing.close);
+      } else {
+        own = null;
+        NetImageGlobals.diskCache = storing;
+      }
+      // Stored before any request with credentials (without the mark of
+      // one), then found by a widget with credentials: the URL counts.
+      await put(tester, cache: own);
+      await tester.pumpWidget(
+        app(NetImage(url, headersBuilder: tokenHeaders, cache: own)),
+      );
+      await shown(tester);
+      expect(widths(tester), [12]);
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pump();
+      if (pruned) {
+        // Nothing of it is decoded or shown any more, and its key is
+        // pruned once the key of another image is recorded.
+        PaintingBinding.instance.imageCache
+          ..clear()
+          ..clearLiveImages();
+        NetImageRegistry.debugPruneAt = 0;
+        await tester.pumpWidget(app(const NetImage(other)));
+        await shown(tester);
+        await tester.pumpWidget(app(const SizedBox()));
+        await tester.pump();
+        // Only that of the other image is left.
+        expect(NetImageRegistry.trackedKeys, 1);
+      } else {
+        expect(NetImageRegistry.variantsOf(NetCache.keyOf(url)), isNotEmpty);
+      }
+      token = 'Bearer b';
+      // The call waits in the flush that ends the removal of the
+      // responses of authorized requests, before it removes what put
+      // stored.
+      final gate = store.flushGate = Completer<void>();
+      final reached = store.flushReached = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      final call = NetImage.clearAuthorized(cache: own);
+      await completed(tester, reached.future);
+      // A widget without headers, made meanwhile, gets what put stored.
+      await tester.pumpWidget(app(NetImage(url, cache: own)));
+      await shown(tester);
+      expect(widths(tester), [12]);
+      store.flushGate = null;
+      gate.complete();
+      expect(await completed(tester, call), 1);
+      // It loads again, from the server: the cache no longer holds what
+      // put stored.
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(widths(tester), [16]);
+      expect(sent, [null]);
+    });
+  }
+
+  testWidgets('what put stored under a URL that counts, which a widget '
+      'without headers made while the call runs keeps showing after its URL '
+      'changed (keepOldImageOnUrlChange), is shown no more once the call '
+      'returns, also when the key of that URL is left only as the image '
+      'before', (tester) async {
+    final store = _RefusingStore();
+    NetImageGlobals.diskCache = NetCache(
+      store: store,
+      client: images.network,
+      clock: images.clock.now,
+      memoryMaxBytes: 0,
+      logLevel: LogLevel.none,
+    );
+    const slow = 'https://example.com/slow.png';
+    final never = Completer<FakeResponse>();
+    addTearDown(() {
+      if (!never.isCompleted) never.complete(FakeResponse(404));
+    });
+    images.network.on(slow, (request) => never.future);
+    await put(tester);
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
+    await shown(tester);
+    expect(widths(tester), [12]);
+    await tester.pumpWidget(app(const SizedBox()));
+    await tester.pump();
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    NetImageRegistry.debugPruneAt = 0;
+    await tester.pumpWidget(app(const NetImage(other)));
+    await shown(tester);
+    await tester.pumpWidget(app(const SizedBox()));
+    await tester.pump();
+    expect(NetImageRegistry.trackedKeys, 1);
+    token = 'Bearer b';
+    final gate = store.flushGate = Completer<void>();
+    final reached = store.flushReached = Completer<void>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete();
+    });
+    final call = NetImage.clearAuthorized();
+    await completed(tester, reached.future);
+    await tester.pumpWidget(
+      app(const NetImage(url, keepOldImageOnUrlChange: true)),
+    );
+    await shown(tester);
+    expect(widths(tester), [12]);
+    // Nothing decoded is kept, so that the pruning below removes every
+    // record of the URL but the image before of the widget.
+    final imageCache = PaintingBinding.instance.imageCache;
+    final size = imageCache.maximumSize;
+    imageCache.maximumSize = 0;
+    addTearDown(() => imageCache.maximumSize = size);
+    NetImageRegistry.debugPruneAt = 0;
+    await tester.pumpWidget(
+      app(const NetImage(slow, keepOldImageOnUrlChange: true)),
+    );
+    for (var i = 0; i < 3; i++) {
+      await tester.pump();
+    }
+    final key = NetCache.keyOf(url);
+    expect(NetImageRegistry.variantsOf(key), isEmpty);
+    expect(NetImageRegistry.clientsOf(key), isEmpty);
+    expect([
+      for (final client in NetImageRegistry.allClients) ...client.otherKeys,
+    ], contains(key));
+    expect(widths(tester), [12]);
+    store.flushGate = null;
+    gate.complete();
+    expect(await completed(tester, call), 1);
+    await tester.pump();
+    expect(widths(tester), isNot(contains(12)));
+    never.complete(FakeResponse(404));
+    await load(tester);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('a call without cache forgets the URLs that it read at its '
       'start, and keeps one requested with credentials after that', (
     tester,
@@ -538,6 +699,11 @@ final class _RefusingStore extends CacheStore {
   var refuse = false;
   var refuseGet = false;
   var refuseFindIds = false;
+
+  /// When set, [flush] waits for it; [flushReached] completes when a
+  /// flush comes to that wait.
+  Completer<void>? flushGate;
+  Completer<void>? flushReached;
 
   @override
   int get maxBytes => inner.maxBytes;
@@ -591,7 +757,13 @@ final class _RefusingStore extends CacheStore {
   Future<int> totalBytes() => inner.totalBytes();
 
   @override
-  Future<void> flush() => inner.flush();
+  Future<void> flush() async {
+    if (flushReached case final reached? when !reached.isCompleted) {
+      reached.complete();
+    }
+    await flushGate?.future;
+    await inner.flush();
+  }
 
   @override
   Future<void> close() => inner.close();

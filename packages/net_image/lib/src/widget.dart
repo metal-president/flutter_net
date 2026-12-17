@@ -855,26 +855,28 @@ class NetImage extends StatefulWidget {
   ///
   /// The sign-out lasts from the call to its end. An image that may be
   /// requested with credentials (one with a `headersBuilder`, whatever it
-  /// returns, or with `headers` of an authorized request) and starts to
-  /// load in between sends nothing, to the network or to its cache, and
-  /// its `headersBuilder` is not called: it counts as one from before the
-  /// sign-out. So no load that starts during the call sends the
-  /// credentials of the user who signs out (one that started just before
-  /// the call may still send its request: its response is not stored,
-  /// and is given to nobody), and a [NetImage] of such an image that is
-  /// made meanwhile stays on its placeholder until the call has ended
-  /// (however long the caches take; with calls that overlap, until all
-  /// of them have ended). Images without headers load as usual
-  /// meanwhile, once their cache has removed the responses (a request
-  /// that starts during `NetCache.clearAuthorized` waits for that before
-  /// it reads the cache's store), except one with the same URL and size
-  /// as an image that waits: it shares that load, and waits with it. Flutter's
-  /// `ImageCache` is emptied, at the call and at its
-  /// end: every decoded image that it keeps, of other providers too, is
-  /// decoded again when it is needed next (a decoded image of the user
-  /// who signed out can be there under a key that this package does not
-  /// know, that of a `ResizeImage` around the provider for example). The
-  /// images that widgets show stay with them.
+  /// returns, or with `headers` of an authorized request) and starts to load in
+  /// between sends nothing, to the network or to its cache, and its
+  /// `headersBuilder` is not called: it counts as one from before the sign-out.
+  /// So no load that starts during the call sends the credentials of the user
+  /// who signs out (one that started just before the call may still send its
+  /// request: its response is not stored, and is given to nobody), and a
+  /// [NetImage] of such an image that is made meanwhile stays on its
+  /// placeholder until the call has ended (however long the caches take; with
+  /// calls that overlap, until all of them have ended). Images without headers
+  /// load as usual meanwhile, once their cache has removed the responses (a
+  /// request that starts during `NetCache.clearAuthorized` waits for that
+  /// before it reads the cache's store), except one with the same URL and size
+  /// as an image that waits: it shares that load, and waits with it. What [put]
+  /// stored without the mark of an authorized request, and the call removes
+  /// (see [put]), goes from the caches at the end of the call: a [NetImage]
+  /// without headers that shows it meanwhile loads again then (a listener of a
+  /// [NetImageProvider] used directly keeps what it got). Flutter's
+  /// `ImageCache` is emptied, at the call and at its end: every decoded image
+  /// that it keeps, of other providers too, is decoded again when it is needed
+  /// next (a decoded image of the user who signed out can be there under a key
+  /// that this package does not know, that of a `ResizeImage` around the
+  /// provider for example). The images that widgets show stay with them.
   ///
   /// The [NetImage] widgets that show or load such an image, or have one
   /// as their thumbnail, show their placeholder from the call on. They
@@ -1121,8 +1123,16 @@ class NetImage extends StatefulWidget {
         // tell them (one that failed or was closed meanwhile, or was not
         // among those cleared): the others return them. (When this pass
         // throws after the call failed, the caller gets its error, and
-        // not the first one.)
-        keys.addAll(NetImageRegistry.takeAuthorized());
+        // not the first one.) Also those of the images that [put] stored
+        // under a key of [requested], which went from the caches at the
+        // end of the call: a widget without credentials may have loaded
+        // one before (its key may no longer be among the others). The
+        // same keys as those of that removal, so that one record decides
+        // both; only those that something is kept or shown under, as the
+        // others have nothing to forget.
+        keys
+          ..addAll(NetImageRegistry.takeAuthorized())
+          ..addAll(NetImageRegistry.trackedAmong(requested));
         forget();
       } finally {
         // The widgets load again after the next frame (see

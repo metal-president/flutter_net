@@ -379,6 +379,23 @@ abstract final class NetImageRegistry {
     }
   }
 
+  /// The keys among [keys] that something is recorded, parsed or shown
+  /// under, or that a widget shows beside its image: those that a sign-out
+  /// has something to forget of (see `NetImage.clearAuthorized`). Not the
+  /// others, which may be many (the keys of every image requested with
+  /// credentials since the last sign-out).
+  static Set<String> trackedAmong(Set<String> keys) => {
+    for (final key in _variants.keys)
+      if (keys.contains(key)) key,
+    for (final key in _clients.keys)
+      if (keys.contains(key)) key,
+    for (final key in ParsedImageCache.cacheKeys)
+      if (keys.contains(key)) key,
+    for (final client in allClients)
+      for (final key in client.otherKeys)
+        if (keys.contains(key)) key,
+  };
+
   /// The displayed images of [cacheKey].
   static List<NetImageClient> clientsOf(String cacheKey) =>
       (_clients[cacheKey] ?? const <NetImageClient>{}).toList();

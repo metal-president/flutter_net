@@ -341,7 +341,11 @@ Future<void> signOut() async {
   responses, except one with the same URL and size as an image that
   waits, which shares that load and waits with it), and
   `NetImage.prefetch` with such `headers` sends nothing and returns
-  false.
+  false. What `NetImage.put` stored without the mark of an authorized
+  request, and the call removes (see below), goes from the caches at the
+  end of the call: a `NetImage` without headers that shows it meanwhile
+  loads again once the call has ended (a listener of a `NetImageProvider`
+  used directly keeps what it got).
 - The `NetImage` widgets that show or load an image of the user who signs
   out show their placeholder from the call on. All of these load again
   after the first frame that follows the end of `clearAuthorized()`, with
@@ -511,14 +515,17 @@ to act only where that file does not reach:
   no such file.
 
 There, note it in storage of your own that outlasts a restart, with the
-scope of the error, and at the next start where
-`NetImage.isDiskAvailable()` is true, before an image loads, call
-`NetImage.clearAuthorized()`, or `NetImage.clearAll()` when the scope was
-`CacheClearScope.all`. That scope comes, for example, when the images that
-`NetImage.put` stored without the mark of an authorized request could not
-be removed: the record of the loads that made them count is in memory
-only (see above), so a `NetImage.clearAuthorized()` of the next start
-would not find them. Clear the note once such a call gets no such error:
+scope of the error. At the next start where `NetImage.isDiskAvailable()`
+is true, before an image loads, while a note is left, call once, chosen
+by the scope noted: `NetImage.clearAll()` when it was
+`CacheClearScope.all`, `NetImage.clearAuthorized()` otherwise. That scope
+comes, for example, when the images that `NetImage.put` stored without the
+mark of an authorized request could not be removed: the record of the
+loads that made them count is in memory only (see above), so a
+`NetImage.clearAuthorized()` of the next start would not find them.
+`NetImage.clearAll()` removes the public images of the default caches as
+well: they are downloaded again where they are shown next. Clear the note
+once such a call gets no such error:
 
 ```dart
 import 'package:flutter/foundation.dart';
@@ -550,11 +557,12 @@ Future<void> signOut() async {
 }
 
 /// At the next start where NetImage.isDiskAvailable() is true, before an
-/// image loads, with the scope noted.
+/// image loads, while a scope is noted: one call, chosen by that scope.
 Future<void> removeWhatWasLeft(CacheClearScope noted) async {
   notRemoved = null;
   try {
     if (noted == CacheClearScope.all) {
+      // Removes the public images too: they are downloaded again.
       await NetImage.clearAll();
     } else {
       await NetImage.clearAuthorized();

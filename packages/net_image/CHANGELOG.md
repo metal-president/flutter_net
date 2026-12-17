@@ -41,6 +41,9 @@
   `NetImage.prefetch` of one, still loads meanwhile, but its cache now
   reads nothing of its store before it has removed the responses (see
   `net_cache` 0.2.1): until then, the image stays on its placeholder.
+  What `NetImage.put` stored without the mark of an authorized request,
+  and the call removes, goes from the caches at the end of the call: a
+  `NetImage` without headers that shows it meanwhile loads again then.
 - `NetImage.clearAuthorized` and `NetImage.clearAll` ask every cache
   that they clear in the turn of the call: the default caches, and the
   caches of the app's own that images were loaded through (`clearAll`
