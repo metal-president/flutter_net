@@ -30,6 +30,8 @@ void main() {
   var renameRefused = false;
   var ignoresRange = false;
   var bodyRefused = false;
+  var refusedAfter = Duration.zero;
+  Completer<void>? refusing;
   var copies = 0;
 
   NetCache open(Directory directory, {int maxBytes = 16 << 20}) {
@@ -106,6 +108,10 @@ void main() {
     return copy;
   }
 
+  bool marked() =>
+      File('${directory.path}${Platform.pathSeparator}pending-clear')
+          .existsSync();
+
   bool told() => errors.any(
     (e) => e is NetCacheStoreException && e.incompleteClear != null,
   );
@@ -121,12 +127,20 @@ void main() {
     renameRefused = false;
     ignoresRange = false;
     bodyRefused = false;
+    refusedAfter = Duration.zero;
+    refusing = null;
     DiskStore.debugRetryOnNoPlatform = true;
     DiskStore.debugBeforeFileOperation = (operation, path) async {
       final partial =
           '${directory.path}${Platform.pathSeparator}partial'
           '${Platform.pathSeparator}';
       if (refused && operation == 'delete' && path.startsWith(partial)) {
+        if (refusing case final reached? when !reached.isCompleted) {
+          reached.complete();
+        }
+        if (refusedAfter > Duration.zero) {
+          await Future<void>.delayed(refusedAfter);
+        }
         throw FileSystemException('Refused by the test', path);
       }
       if (bodyRefused &&
@@ -188,6 +202,75 @@ void main() {
       isTrue,
       reason: 'sign-out told nothing, next start: $found',
     );
+  });
+
+  // A delete that fails takes a time of its own: on Windows, the store
+  // tries a delete again for 0.4 s before it gives up. The sign-out must
+  // not depend on that time (the wait here only makes the delete end
+  // after the call has gone on: it passes as well with no wait).
+  for (final after in const [0, 5, 50]) {
+    test('a remove that the app does not wait for, whose files of the part '
+        'fail to be deleted after $after ms, then a clearAuthorized in the '
+        'same turn: told, the mark stays, and the next start does not '
+        'continue', () async {
+      refused = true;
+      refusedAfter = Duration(milliseconds: after);
+      final removing = cache.remove(_part);
+      await cache.clearAuthorized();
+      final markStays = marked();
+      final toldAtSignOut = told();
+      final found = await nextStartContinues();
+      await removing;
+      expect(toldAtSignOut, isTrue, reason: 'next start: $found');
+      expect(markStays, isTrue);
+      expect(found, isEmpty);
+    });
+  }
+
+  test('a delete of the part that runs when the cache tells the store that '
+      'its removals ended, and fails then: the mark stays', () async {
+    final store = cache.store as DiskStore;
+    await store.beforeClear(CacheClearScope.authorized);
+    expect(marked(), isTrue);
+    refused = true;
+    refusedAfter = const Duration(milliseconds: 50);
+    final reached = refusing = Completer<void>();
+    final removing = expectLater(
+      store.removePartial(NetCache.keyOf(_part)),
+      throwsA(isA<NetCacheStoreException>()),
+    );
+    await reached.future;
+    await store.clearsDone();
+    await removing;
+    expect(marked(), isTrue);
+  });
+
+  test('a delete of the part that runs in the background (once a read let '
+      'go of its file) when a sign-out comes, and fails: told, and the mark '
+      'stays', () async {
+    final store = cache.store as DiskStore;
+    final key = NetCache.keyOf(_part);
+    final partial = (await store.partialBody(key))!;
+    // A read of the part keeps its body file: the remove deletes it once
+    // the read lets go, in the queue of deletes.
+    final reading = (await store.openReadPartial(partial))!.listen(null)
+      ..pause();
+    await store.removePartial(key);
+    refused = true;
+    refusedAfter = const Duration(milliseconds: 50);
+    await reading.cancel();
+    await expectLater(
+      store.beforeClear(CacheClearScope.authorized),
+      throwsA(
+        isA<NetCacheStoreException>().having(
+          (e) => e.incompleteClear,
+          'incompleteClear',
+          CacheClearScope.authorized,
+        ),
+      ),
+    );
+    await store.clearsDone();
+    expect(marked(), isTrue);
   });
 
   test('a clear whose files of the part cannot be deleted, then the '

@@ -82,10 +82,14 @@ void main() {
 
   /// A cache over [store] that waits [limit] in all (`responseTimeout` +
   /// `idleTimeout`) for what a sign-out waits for.
-  NetCache open({Duration limit = const Duration(seconds: 20)}) {
+  NetCache open({
+    Duration limit = const Duration(seconds: 20),
+    bool? conditionalRequests,
+  }) {
     final half = limit ~/ 2;
     final opened = NetCache(
       store: store,
+      conditionalRequests: conditionalRequests,
       client: network,
       memoryMaxBytes: 0,
       retry: RetryOptions.none,
@@ -103,15 +107,28 @@ void main() {
     return opened;
   }
 
+  /// Whether the responses have a validator, which a request that
+  /// revalidates sends: then the answer is 304.
+  var validated = false;
+
   setUp(() {
     store = _Gated();
     errors = [];
+    validated = false;
     network = FakeNetwork(
-      fallback: (request) => FakeResponse(
-        200,
-        body: 'of ${request.headers['authorization'] ?? 'nobody'}'.codeUnits,
-        headers: {'cache-control': 'max-age=600'},
-      ),
+      fallback: (request) {
+        if (validated && request.headers['if-none-match'] == '"v1"') {
+          return FakeResponse(304, headers: {'etag': '"v1"'});
+        }
+        return FakeResponse(
+          200,
+          body: 'of ${request.headers['authorization'] ?? 'nobody'}'.codeUnits,
+          headers: {
+            'cache-control': 'max-age=600',
+            if (validated) 'etag': '"v1"',
+          },
+        );
+      },
     );
   });
 
@@ -359,6 +376,77 @@ void main() {
       expect(errors, isNotEmpty);
       expect(await cache.peek(_url), isNull);
       expect(await cache.storedHeaders(entry), isNull);
+    });
+
+    test('a response of the user who signed out stored under the id of an '
+        'entry listed before, which a removal for a sign-out could not '
+        'remove', () async {
+      cache = open();
+      store.partialHeaders = true;
+      expect(await body(cache), 'of nobody');
+      await cache.flush();
+      final before = (await cache.entries()).single;
+      expect(before.authorized, isFalse);
+      // Stored in its place, under the same id.
+      expect(
+        await body(cache, headers: _a, policy: CachePolicy.reload),
+        'of Bearer A',
+      );
+      await cache.flush();
+      expect((await cache.entries()).single.id, before.id);
+      store.refuseRemoves = true;
+      await cache.removeWhere((entry) => entry.authorized, forSignOut: true);
+      expect(errors, isNotEmpty);
+      expect(await cache.peek(_url), isNull);
+      expect(await cache.storedHeaders(before), isNull);
+    });
+
+    test('the same version, which the request of the user who signed out '
+        'revalidated, and which a removal for a sign-out could not '
+        'remove', () async {
+      // Revalidations are off by default on the web.
+      cache = open(conditionalRequests: true);
+      store.partialHeaders = true;
+      validated = true;
+      expect(await body(cache), 'of nobody');
+      await cache.flush();
+      final before = (await cache.entries()).single;
+      expect(before.authorized, isFalse);
+      // A 304 for the user who signs out: the same version, now of an
+      // authorized request.
+      expect(
+        await body(cache, headers: _a, policy: CachePolicy.revalidate),
+        'of nobody',
+      );
+      await cache.flush();
+      final now = (await cache.entries()).single;
+      expect(now.authorized, isTrue);
+      expect(now.storedAt, before.storedAt);
+      store.refuseRemoves = true;
+      await cache.removeWhere((entry) => entry.authorized, forSignOut: true);
+      expect(errors, isNotEmpty);
+      expect(await cache.storedHeaders(before), isNull);
+    });
+
+    test('another version stored in its place, without a sign-out', () async {
+      cache = open();
+      store.partialHeaders = true;
+      expect(await body(cache), 'of nobody');
+      await cache.flush();
+      final before = (await cache.entries()).single;
+      // A version stored in another millisecond than the first (the cache
+      // tells versions apart by the time they were stored).
+      while (DateTime.now().millisecondsSinceEpoch ==
+          before.storedAt.millisecondsSinceEpoch) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      expect(await body(cache, policy: CachePolicy.reload), 'of nobody');
+      await cache.flush();
+      final now = (await cache.entries()).single;
+      expect(now.id, before.id);
+      expect(now.storedAt, isNot(before.storedAt));
+      expect(await cache.storedHeaders(now), isNotNull);
+      expect(await cache.storedHeaders(before), isNull);
     });
 
     test('a response that a removal for a sign-out removes, while it '

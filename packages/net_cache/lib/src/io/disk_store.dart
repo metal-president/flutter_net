@@ -3823,10 +3823,36 @@ final class DiskStore extends CacheStore {
 
   /// Forgets the partial body of [key] and deletes its files (the body
   /// only without [keepBody]).
-  Future<void> _dropPartial(String key, {bool keepBody = false}) async {
+  Future<void> _dropPartial(String key, {bool keepBody = false}) {
     final removed = _partials.remove(key);
     if (removed != null) _partialBytes -= removed.size;
     final body = _partialFiles.remove(key);
+    final deleting = _deletePartFiles(key, body, keepBody: keepBody);
+    _droppingParts.add(deleting);
+    return deleting.whenComplete(() => _droppingParts.remove(deleting));
+  }
+
+  /// The deletes of [_dropPartial] in progress. They do not go through the
+  /// queue of deletes, and may run outside the write lock (a `remove` of
+  /// the cache): a removal for a sign-out waits for them before it looks
+  /// for files of partial bodies left (see [_deletePartsLeft]), and the
+  /// mark of a removal does not go before they end (see [_unmarkIfDone]).
+  final _droppingParts = <Future<void>>{};
+
+  /// Waits for [_droppingParts], including those that start meanwhile.
+  Future<void> _partsDropped() async {
+    while (_droppingParts.isNotEmpty) {
+      await Future.wait([..._droppingParts]);
+    }
+  }
+
+  /// Deletes the files of a partial body that [_dropPartial] took from the
+  /// lists of the store: its metadata file, and its body file [body].
+  Future<void> _deletePartFiles(
+    String key,
+    String? body, {
+    required bool keepBody,
+  }) async {
     await _delete(_partialMetaFile(key));
     if (body == null) return;
     if (_fallback != null) {
@@ -4435,6 +4461,8 @@ final class DiskStore extends CacheStore {
         // _indexUnsynced).
         if (_clearPending || _indexStale || _indexUnsynced) return;
         if (_pendingRecords.isNotEmpty) return;
+        // A delete of a part that runs now can fail (see _droppingParts).
+        await _partsDropped();
         final partial = '${_path('partial')}${Platform.pathSeparator}';
         if (_pendingDeletes.any((path) => path.startsWith(partial))) return;
         final file = _markFile;
@@ -4633,7 +4661,10 @@ final class DiskStore extends CacheStore {
   Future<void> _deletePartsLeft(CacheClearScope? scope) async {
     final partial = '${_path('partial')}${Platform.pathSeparator}';
     bool isPart(String path) => path.startsWith(partial);
-    // A delete that is queued or runs can fail, and add its file below.
+    // A delete that is queued or runs can fail, and add its file below:
+    // also one of a removal that does not take the write lock (a remove
+    // of the cache, which the app may not wait for).
+    await _partsDropped();
     if (_deleteQueue.any(isPart) || _deletingNow.keys.any(isPart)) {
       await _deleting;
     }

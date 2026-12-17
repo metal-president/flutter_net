@@ -372,6 +372,10 @@
   store (see Fixes), for `responseTimeout` + `idleTimeout` at most: with a
   store that takes long to remove (many entries, for example), they take
   longer than before.
+- `storedHeaders` of an entry that holds only some of its headers returns
+  null when another version is stored in its place (it gave the headers
+  of that version), or when the cache does not return what is stored (a
+  response that a sign-out could not remove).
 - A `clear` that the store cannot empty still throws what the store
   threw, and now gives `onError` that failure as well, once: as a
   `NetCacheStoreException` whose `incompleteClear` is

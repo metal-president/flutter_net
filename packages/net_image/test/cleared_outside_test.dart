@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_image/net_image.dart';
+import 'package:net_image/src/global.dart';
 import 'package:net_image/src/registry.dart';
 import 'package:net_image/testing.dart';
 
@@ -213,6 +214,33 @@ void main() {
       expect(sent, unorderedEquals(['Bearer b', null]));
     });
   }
+
+  testWidgets('the default cache, when another tab signs out: the image of '
+      'an authorized request is shown no more and loads again', (tester) async {
+    // The images take no cache of their own: the default one is this cache.
+    NetImageGlobals.diskCache = cache;
+    NetImageGlobals.memoryCache = cache;
+    addTearDown(NetImageGlobals.reset);
+    await tester.pumpWidget(
+      _app([
+        NetImage(_url, headersBuilder: () async => {'authorization': token}),
+        NetImage(_open),
+      ]),
+    );
+    await _load(tester);
+    await tester.pumpAndSettle();
+    expect(_widths(tester), [8, 4]);
+    sent.clear();
+    token = 'Bearer b';
+    store.elsewhere.add(CacheClearScope.authorized);
+    await afterRemoval(tester);
+    expect(PaintingBinding.instance.imageCache.currentSize, 0);
+    expect(_widths(tester), [4]);
+    await _load(tester);
+    await tester.pumpAndSettle();
+    expect(_widths(tester), [16, 4]);
+    expect(sent, ['Bearer b']);
+  });
 
   testWidgets('NetImage.clearAuthorized loads the image again once', (
     tester,

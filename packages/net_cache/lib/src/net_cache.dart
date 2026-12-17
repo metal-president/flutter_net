@@ -3373,12 +3373,13 @@ class NetCache {
 
   /// All stored response headers of [entry] (the entries of [entries] may
   /// hold only some, see [CacheEntry.hasAllHeaders]), or null when it is
-  /// gone, or when the cache does not return it (a response that a
-  /// sign-out could not remove, or one that a [removeWhere] with
-  /// `forSignOut` is for, see [entries]). During a [clearAuthorized] or a
-  /// [clear], waits for its removal first, as [peek] does, for
-  /// [responseTimeout] + [idleTimeout] at most, and returns null after that
-  /// time. An [entry] that holds all of them gives them at once.
+  /// gone (also when another version is stored in its place), or when the
+  /// cache does not return it (a response that a sign-out could not remove,
+  /// or one that a [removeWhere] with `forSignOut` is for, see [entries]).
+  /// During a [clearAuthorized] or a [clear], waits for its removal first,
+  /// as [peek] does, for [responseTimeout] + [idleTimeout] at most, and
+  /// returns null after that time. An [entry] that holds all of them gives
+  /// them at once.
   Future<Map<String, String>?> storedHeaders(CacheEntry entry) async {
     _checkOpen();
     if (entry.hasAllHeaders) return entry.headers;
@@ -3387,8 +3388,27 @@ class NetCache {
     final ended = _removals.isEmpty || await _removalsEnded();
     // The cache may have closed meanwhile.
     _checkOpen();
-    if (!ended || _isLeftover(entry)) return null;
-    return _guardStore(() => _store.readHeaders(entry), null, 'read the cache');
+    if (!ended) return null;
+    // The store reads by id: what is stored under it now, which may be
+    // another version than [entry] (that of another user).
+    final current = await _guardStore(
+      () => _store.get(entry.id),
+      null,
+      'read the cache',
+    );
+    _checkOpen();
+    if (current == null ||
+        _isLeftover(current) ||
+        _isLeftover(entry) ||
+        current.storedAt.millisecondsSinceEpoch !=
+            entry.storedAt.millisecondsSinceEpoch) {
+      return null;
+    }
+    return _guardStore(
+      () => _store.readHeaders(current),
+      null,
+      'read the cache',
+    );
   }
 
   /// The stored entries.

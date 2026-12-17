@@ -1291,7 +1291,12 @@ void main() {
         '${killed.path}${item.path.substring(dir().path.length)}',
       );
       await copy.parent.create(recursive: true);
-      await item.copy(copy.path);
+      try {
+        await item.copy(copy.path);
+      } on PathNotFoundException {
+        // Deleted meanwhile by the store, in the background (the files of
+        // what it removed): not there when the app is killed either.
+      }
     }
     await s.close();
     final next = DiskStore(killed, maxBytes: 1 << 20, logLevel: LogLevel.none);

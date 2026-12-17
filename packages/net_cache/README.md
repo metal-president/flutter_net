@@ -1180,7 +1180,12 @@ rules of RFC 9111 for shared caches:
     requests after the call stays in the database, as does a write of an
     authorized request that another tab ends after the call read the
     index again, when that tab closes before the message reaches it: the
-    next `clearAuthorized` or `clear` removes it.
+    next `clearAuthorized` or `clear` removes it. After a `clear`, a write
+    that another tab ends after the database was emptied and before the
+    message reaches that tab stays there too, also while the tab stays
+    open (it forgets its copy of the index then): the next `clear`
+    removes it (and the next `clearAuthorized`, when it is of an
+    authorized request).
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
