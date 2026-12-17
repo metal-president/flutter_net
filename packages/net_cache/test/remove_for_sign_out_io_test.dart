@@ -1185,11 +1185,16 @@ void main() {
       forSignOut: true,
     );
     await hold.reached.future;
+    final key = (await store.entries())
+        .firstWhere((entry) => entry.id == id)
+        .key;
+    final queued = store.variantsReturned[key] = Completer<void>();
     body.add([9, 9, 9]);
     unawaited(body.close());
     await requesting;
     // Its store waits for the removal of the id.
-    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await queued.future;
+    await pumpEventQueue();
     hold.gate.complete();
     await removing;
     expect(await statusOf(cache, _ofUser), 504);
@@ -1221,11 +1226,16 @@ void main() {
       store.holds[id] = hold;
       final flushing = cache.flush();
       await hold.reached.future;
+      final key = (await store.entries())
+          .firstWhere((entry) => entry.id == id)
+          .key;
+      final queued = store.variantsReturned[key] = Completer<void>();
       body.add([9, 9, 9]);
       unawaited(body.close());
       await requesting;
       // Its store waits for the removal of the id.
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await queued.future;
+      await pumpEventQueue();
       hold.gate.complete();
       await flushing;
       expect(await statusOf(cache, _ofUser), 504);
@@ -2084,8 +2094,18 @@ final class _GateStore extends CacheStore {
   @override
   Duration? get maxUnusedAge => inner.maxUnusedAge;
 
+  /// Completed once a [variants] of a key here has returned. The commit of
+  /// a response reads the variants of its key right before it waits for
+  /// the lock of its id (behind a removal of that id that holds it): it
+  /// waits there once the events that follow have run.
+  final variantsReturned = <String, Completer<void>>{};
+
   @override
-  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+  Future<List<CacheEntry>> variants(String key) async {
+    final variants = await inner.variants(key);
+    variantsReturned.remove(key)?.complete();
+    return variants;
+  }
 
   /// The ids whose [get] fails.
   final refuseGetOf = <String>{};
