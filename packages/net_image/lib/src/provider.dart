@@ -1036,19 +1036,17 @@ final class SignOutWatch {
   void noteWithoutCredentials() => _withoutCredentials = true;
 
   /// Whether the request is authorized and the user signed out since the
-  /// load started: the one test that every step of a load asks.
-  bool get signedOut =>
-      _authorizedAt != null &&
-      (NetImageRegistry.signOuts != _startedAt ||
-          (_cache != null &&
-              NetImageRegistry.clearsOf(_cache!) != _clearsAtWatch));
+  /// load started ([signOutSinceStart]): the one test that every step of a
+  /// load asks.
+  bool get signedOut => _authorizedAt != null && signOutSinceStart;
 
   /// Whether the user signed out since the load started (a call of
   /// `NetImage.clearAuthorized` counts at its start and at its end), or a
   /// clear of the cache of the load ended since [watch] (see
   /// `NetImageRegistry.clearsOf`), whatever the request: what the load
   /// parsed is not kept for the next loads then, and no later load joins
-  /// it.
+  /// it. The one place that tells it, for every load: [signedOut] asks it
+  /// for a load of an authorized request.
   bool get signOutSinceStart =>
       NetImageRegistry.signOuts != _startedAt ||
       (_cache != null && NetImageRegistry.clearsOf(_cache!) != _clearsAtWatch);
