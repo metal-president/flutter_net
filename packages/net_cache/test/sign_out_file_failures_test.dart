@@ -223,7 +223,6 @@ void main() {
     waiting = null;
     gate = Completer<void>();
     reached = Completer<void>();
-    DiskStore.debugRetryOnNoPlatform = true;
     DiskStore.debugBeforeFileOperation = before;
     DiskStore.debugBeforeIndexAppend = (path) => before('append', path);
     cache = open(directory);
@@ -239,6 +238,10 @@ void main() {
     );
     await cache.flush();
     seen.clear();
+    // On Windows, the store retries a file operation that the system
+    // refuses for a moment (see DiskStore.debugRetryOnNoPlatform): not in
+    // the rows, so that a refusal of the test counts at once.
+    DiskStore.debugRetryOnNoPlatform = true;
   });
 
   tearDown(() {
@@ -478,15 +481,31 @@ void main() {
 
       Future<Future<bool>> held() async {
         waiting = kind;
+        // These rows refuse nothing, and turn the retries on again: on
+        // Windows the store then retries a delete or a rename that the
+        // system refuses for a moment, as in an app (antivirus software
+        // that holds a file just written), so that this does not keep the
+        // call from coming to the operation that waits.
+        DiskStore.debugRetryOnNoPlatform = false;
         // Also when the test fails before it lets the operation go on:
         // before the cache closes, which would wait for it.
         addTearDown(() {
           if (!gate.isCompleted) gate.complete();
         });
         final signingOut = signOut.run(cache);
+        var state = 'still runs';
+        unawaited(
+          signingOut.then(
+            (threw) => state = threw ? 'threw' : 'returned',
+            onError: (Object error) => state = 'threw $error',
+          ),
+        );
         await reached.future.timeout(
           const Duration(seconds: 10),
-          onTimeout: () => fail('The call did not come to $name'),
+          onTimeout: () => fail(
+            'The call did not come to $name; the call $state; '
+            'onError: $errors',
+          ),
         );
         return signingOut;
       }
