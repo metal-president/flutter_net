@@ -510,23 +510,31 @@ to act only where that file does not reach:
 - On the web with `webPersistentCache`: the database of the browser keeps
   no such file.
 
-There, note it in storage of your own that outlasts a restart, and call
-`NetImage.clearAuthorized()` at the next start where
-`NetImage.isDiskAvailable()` is true, before an image loads. Clear the
-note once such a call gets no such error:
+There, note it in storage of your own that outlasts a restart, with the
+scope of the error, and at the next start where
+`NetImage.isDiskAvailable()` is true, before an image loads, call
+`NetImage.clearAuthorized()`, or `NetImage.clearAll()` when the scope was
+`CacheClearScope.all`. That scope comes, for example, when the images that
+`NetImage.put` stored without the mark of an authorized request could not
+be removed: the record of the loads that made them count is in memory
+only (see above), so a `NetImage.clearAuthorized()` of the next start
+would not find them. Clear the note once such a call gets no such error:
 
 ```dart
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:net_image/net_image.dart';
 
-var notRemoved = false;
+/// The widest scope of what the last sign-out could not remove.
+CacheClearScope? notRemoved;
 
 void main() {
   NetImage.configure(
     onCacheError: (error, stackTrace) {
-      if (error is NetCacheStoreException && error.incompleteClear != null) {
-        notRemoved = true;
+      if (error is NetCacheStoreException) {
+        if (error.incompleteClear case final scope?) {
+          if (notRemoved != CacheClearScope.all) notRemoved = scope;
+        }
       }
     },
   );
@@ -534,10 +542,29 @@ void main() {
 }
 
 Future<void> signOut() async {
-  notRemoved = false;
+  notRemoved = null;
   await NetImage.clearAuthorized();
-  if (notRemoved && (kIsWeb || !await NetImage.isDiskAvailable())) {
-    // Note it in storage that outlasts a restart.
+  if (notRemoved != null && (kIsWeb || !await NetImage.isDiskAvailable())) {
+    // Note notRemoved in storage that outlasts a restart.
+  }
+}
+
+/// At the next start where NetImage.isDiskAvailable() is true, before an
+/// image loads, with the scope noted.
+Future<void> removeWhatWasLeft(CacheClearScope noted) async {
+  notRemoved = null;
+  try {
+    if (noted == CacheClearScope.all) {
+      await NetImage.clearAll();
+    } else {
+      await NetImage.clearAuthorized();
+    }
+  } on Object {
+    // A cache that could not be cleared: keep the note.
+    return;
+  }
+  if (notRemoved == null) {
+    // Clear the note.
   }
 }
 ```
@@ -851,10 +878,12 @@ stays stored, since another download would give the same result.
   `NetImage.isDiskAvailable()` tells whether the disk is in use. When it
   is false after a sign-out that `onCacheError` got an `incompleteClear`
   for, the app has to note that in storage of its own that outlasts a
-  restart, and to call `NetImage.clearAuthorized()` at the next start
-  where it is true, before it shows an image (see
-  [Signing out](#signing-out)). On the web without `webPersistentCache`,
-  nothing is stored on a disk, and `NetImage.isDiskAvailable()` is false.
+  restart, and to call `NetImage.clearAuthorized()` (or
+  `NetImage.clearAll()`, when the scope of the error was
+  `CacheClearScope.all`) at the next start where it is true, before it
+  shows an image (see [Signing out](#signing-out)). On the web without
+  `webPersistentCache`, nothing is stored on a disk, and
+  `NetImage.isDiskAvailable()` is false.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock of the disk cache, so the default cache works in memory
   until the app is restarted.

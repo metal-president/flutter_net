@@ -3642,7 +3642,7 @@ class NetCache {
     _signOutTests.add(kept);
     final int removed;
     try {
-      final (NetCacheStoreException, StackTrace)? before;
+      (NetCacheStoreException, StackTrace)? before;
       // What the earlier ones could not remove, first: told with this
       // one.
       final again = _SignOutRemoval();
@@ -3674,6 +3674,14 @@ class NetCache {
         // _SignOutTest.matches).
         threw = true;
         _signOutRemovalLeft = true;
+        // A failure to mark is told as when [test] matched (one that
+        // throws counts as matching).
+        if (before case (final error, final stack)?
+            when !failures.cut &&
+                !_storeClosing &&
+                !_signOutRemovalToldAtClose) {
+          _reportError(error, stack);
+        }
         rethrow;
       } finally {
         _endSignOutTest(kept, left: failures.any || threw);

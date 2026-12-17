@@ -20,6 +20,7 @@ const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
 const _length = 2000;
 final _part = Uri.parse('https://example.com/part');
+final _part2 = Uri.parse('https://example.com/part-2');
 
 void main() {
   late Directory root;
@@ -34,8 +35,11 @@ void main() {
   Completer<void>? refusing;
   var copies = 0;
 
+  /// What a delete of a file does before it runs, by path.
+  var beforeDelete = <String, Future<void> Function()>{};
+
   NetCache open(Directory directory, {int maxBytes = 16 << 20}) {
-    var breaks = true;
+    final broken = <Uri>{};
     final cache = NetCache(
       store: DiskStore(
         directory,
@@ -67,8 +71,9 @@ void main() {
           headers['content-range'] = 'bytes $from-${_length - 1}/$_length';
           body = body.sublist(from);
           status = 206;
-        } else if (request.url == _part && credentials == _a && breaks) {
-          breaks = false;
+        } else if ((request.url == _part || request.url == _part2) &&
+            credentials == _a &&
+            broken.add(request.url)) {
           return http.StreamedResponse(
             () async* {
               yield body.sublist(0, _length ~/ 2);
@@ -112,6 +117,46 @@ void main() {
       File('${directory.path}${Platform.pathSeparator}pending-clear')
           .existsSync();
 
+  String partial() =>
+      '${directory.path}${Platform.pathSeparator}partial'
+      '${Platform.pathSeparator}';
+
+  /// The files of the parts in the directory now.
+  Set<String> partFiles() => {
+    for (final file in Directory(partial()).listSync()) file.path,
+  };
+
+  /// Lets the delete of the mark of a removal fail once.
+  void refuseMarkDeleteOnce() {
+    final mark = '${directory.path}${Platform.pathSeparator}pending-clear';
+    beforeDelete[mark] = () async {
+      beforeDelete.remove(mark);
+      throw FileSystemException('Refused by the test', mark);
+    };
+  }
+
+  /// Lets the deletes of [paths] wait for [until] (at the latest until the
+  /// test ends), and then go on, or fail with [fail]; [reached] completes
+  /// once one of them waits.
+  void holdDeletes(
+    Iterable<String> paths,
+    Completer<void> until,
+    Completer<void> reached, {
+    bool fail = false,
+  }) {
+    // Before the cache closes (tear-downs run last added first).
+    addTearDown(() {
+      if (!until.isCompleted) until.complete();
+    });
+    for (final path in paths) {
+      beforeDelete[path] = () async {
+        if (!reached.isCompleted) reached.complete();
+        await until.future;
+        if (fail) throw FileSystemException('Refused by the test', path);
+      };
+    }
+  }
+
   bool told() => errors.any(
     (e) => e is NetCacheStoreException && e.incompleteClear != null,
   );
@@ -129,12 +174,12 @@ void main() {
     bodyRefused = false;
     refusedAfter = Duration.zero;
     refusing = null;
+    beforeDelete = {};
     DiskStore.debugRetryOnNoPlatform = true;
     DiskStore.debugBeforeFileOperation = (operation, path) async {
-      final partial =
-          '${directory.path}${Platform.pathSeparator}partial'
-          '${Platform.pathSeparator}';
-      if (refused && operation == 'delete' && path.startsWith(partial)) {
+      if (operation == 'delete') await beforeDelete[path]?.call();
+      final parts = partial();
+      if (refused && operation == 'delete' && path.startsWith(parts)) {
         if (refusing case final reached? when !reached.isCompleted) {
           reached.complete();
         }
@@ -145,7 +190,7 @@ void main() {
       }
       if (bodyRefused &&
           operation == 'delete' &&
-          path.startsWith(partial) &&
+          path.startsWith(parts) &&
           path.endsWith('.body')) {
         throw FileSystemException('Refused by the test', path);
       }
@@ -406,4 +451,112 @@ void main() {
           'left: ${left.length} files, next start: $found',
     );
   });
+
+  // A delete that never ends (a file system that stopped answering): the
+  // store waits 2 s at most for such a delete of a part, at each call that
+  // waits for it (and the close of the cache waits 5 s for the remove), so
+  // that these tests take some seconds; no hook can end that wait sooner.
+  test('a mark that waits to go, and a remove whose deletes of the part '
+      'never end: the flush and the close of the app return, and the mark '
+      'stays', () async {
+    final files = partFiles();
+    refuseMarkDeleteOnce();
+    await cache.clearAuthorized();
+    expect(marked(), isTrue, reason: 'the delete of the mark was refused');
+    final never = Completer<void>();
+    final reached = Completer<void>();
+    holdDeletes(files, never, reached);
+    final removing = cache.remove(_part);
+    await reached.future;
+    await cache.flush().timeout(const Duration(seconds: 30));
+    expect(marked(), isTrue);
+    await cache.close().timeout(const Duration(seconds: 30));
+    expect(marked(), isTrue);
+    never.complete();
+    await removing;
+  });
+
+  test('a remove whose deletes of the part never end, then a '
+      'clearAuthorized: it returns and tells, the mark stays, a put after '
+      'it does not wait, the next start does not continue, and the close '
+      'tells again', () async {
+    final never = Completer<void>();
+    final reached = Completer<void>();
+    holdDeletes(partFiles(), never, reached);
+    final removing = cache.remove(_part);
+    await reached.future;
+    await cache.clearAuthorized().timeout(const Duration(seconds: 30));
+    expect(told(), isTrue);
+    expect(marked(), isTrue);
+    await cache
+        .put(Uri.parse('https://example.com/next'), [
+          1,
+          2,
+          3,
+        ], freshFor: const Duration(minutes: 1))
+        .timeout(const Duration(seconds: 30));
+    expect(await nextStartContinues(), isEmpty);
+    // Still owed: the close tries again, and tells.
+    errors.clear();
+    await cache.close().timeout(const Duration(seconds: 30));
+    expect(told(), isTrue);
+    never.complete();
+    await removing;
+  });
+
+  for (final fails in const [true, false]) {
+    test(
+      'a delete of a part that a remove starts while a sign-out waits for '
+      'the delete of another part, and that '
+      '${fails ? 'fails: told, and the mark stays' : 'works: nothing told, and the mark goes'}',
+      () async {
+        final store = cache.store as DiskStore;
+        final first = partFiles();
+        await expectLater(
+          cache.get(_part2, headers: {'authorization': _a}),
+          throwsA(isA<NetCacheNetworkException>()),
+        );
+        await cache.flush();
+        final second = partFiles().difference(first);
+        expect(second, hasLength(2));
+        // A mark of the scope is there already: the sign-out below writes
+        // none, and comes to its wait for the deletes of parts in this turn.
+        await store.beforeClear(CacheClearScope.authorized);
+        final firstGate = Completer<void>();
+        final firstReached = Completer<void>();
+        holdDeletes(first, firstGate, firstReached);
+        final secondGate = Completer<void>();
+        final secondReached = Completer<void>();
+        holdDeletes(second, secondGate, secondReached, fail: fails);
+        final removingFirst = store.removePartial(NetCache.keyOf(_part));
+        await firstReached.future;
+        final signingOut = expectLater(
+          store.beforeClear(CacheClearScope.authorized),
+          fails
+              ? throwsA(
+                  isA<NetCacheStoreException>().having(
+                    (e) => e.incompleteClear,
+                    'incompleteClear',
+                    CacheClearScope.authorized,
+                  ),
+                )
+              : completes,
+        );
+        await pumpEventQueue();
+        final removingSecond = expectLater(
+          store.removePartial(NetCache.keyOf(_part2)),
+          fails ? throwsA(isA<NetCacheStoreException>()) : completes,
+        );
+        await secondReached.future;
+        firstGate.complete();
+        await removingFirst;
+        await pumpEventQueue();
+        secondGate.complete();
+        await removingSecond;
+        await signingOut;
+        await store.clearsDone();
+        expect(marked(), fails);
+      },
+    );
+  }
 }

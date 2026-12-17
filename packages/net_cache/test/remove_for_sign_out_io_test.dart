@@ -325,6 +325,23 @@ void main() {
     expect(await foundAfterStart(_other), isFalse);
   });
 
+  test('when the test throws and the mark cannot be written: the caller '
+      'gets the error of the test, and onError is told once that the mark '
+      'may not be written', () async {
+    final cache = await storeBoth(openStore());
+    failing = {_writeMark};
+    await expectLater(
+      cache.removeWhere(
+        (entry) => throw StateError('Thrown by the test'),
+        forSignOut: true,
+      ),
+      throwsStateError,
+    );
+    expect(incompleteClears(), hasLength(1));
+    expect(errors, hasLength(1));
+    expect(incompleteClears().single.incompleteClear, CacheClearScope.all);
+  });
+
   test('when the test matches nothing, a mark that cannot be written is not '
       'told: it was for nothing', () async {
     final cache = await storeBoth(openStore());
@@ -1535,6 +1552,30 @@ void main() {
       final response = await cache.get(_ofUser, policy: CachePolicy.cacheOnly);
       expect(response.statusCode, 200);
       expect(response.bodyBytes, [4, 5, 6]);
+    });
+
+    test('a response of the next user that the store drops after it (as a '
+        'trim does), whose body file cannot be deleted, is not told as left '
+        'by the removal', () async {
+      final store = openStore();
+      final cache = await storeBoth(store);
+      store.holdListing = Completer<void>();
+      final removing = cache.removeWhere(
+        (entry) => entry.url == _ofUser,
+        forSignOut: true,
+      );
+      await store.listingReached.future;
+      await cache.clear();
+      await cache.put(_other2, [4, 5, 6], freshFor: const Duration(hours: 1));
+      // Removed in the store, as a trim would: a remove of the cache
+      // waits for the removal for the sign-out.
+      final id = (await store.variants(NetCache.keyOf(_other2))).single.id;
+      failing = {(operation: 'delete', where: 'data')};
+      await store.inner.remove(id);
+      store.holdListing!.complete();
+      expect(await removing, 0);
+      failing = {};
+      expect(incompleteClears(), isEmpty);
     });
 
     test('a close that does not wait longer for the removal says that the '

@@ -3839,11 +3839,29 @@ final class DiskStore extends CacheStore {
   /// mark of a removal does not go before they end (see [_unmarkIfDone]).
   final _droppingParts = <Future<void>>{};
 
-  /// Waits for [_droppingParts], including those that start meanwhile.
-  Future<void> _partsDropped() async {
-    while (_droppingParts.isNotEmpty) {
-      await Future.wait([..._droppingParts]);
+  /// How long [_partsDropped] waits: longer than the retries of the two
+  /// deletes of a part on Windows (0.4 s each, see [_retry]).
+  static const _partsDroppedLimit = Duration(seconds: 2);
+
+  /// Waits for [_droppingParts], including those that start meanwhile,
+  /// within [_partsDroppedLimit]. False when some still run then (on a
+  /// file system that stopped answering, for example): what waits for
+  /// them goes on as if they had failed.
+  Future<bool> _partsDropped() async {
+    if (_droppingParts.isEmpty) return true;
+    final limit = Completer<void>();
+    final timer = Timer(_partsDroppedLimit, limit.complete);
+    try {
+      while (_droppingParts.isNotEmpty && !limit.isCompleted) {
+        await Future.any([
+          Future.wait([..._droppingParts]),
+          limit.future,
+        ]);
+      }
+    } finally {
+      timer.cancel();
     }
+    return _droppingParts.isEmpty;
   }
 
   /// Deletes the files of a partial body that [_dropPartial] took from the
@@ -4279,13 +4297,14 @@ final class DiskStore extends CacheStore {
   /// When the directory cannot be taken (or is not there: one that this store
   /// could not open may be on storage that is not mounted now, and come back
   /// with what earlier runs stored there), the mark cannot be written, or the
-  /// index file, a file of a partial body or an own file cannot be deleted,
-  /// this throws a [NetCacheStoreException] with
-  /// [NetCacheStoreException.incompleteClear] set to [scope]: those responses
-  /// (or those downloads) can be found again by a later run. The store tries
-  /// again at the next call of this method, and, but for the mark, when it
-  /// closes (a store that left its directory tries its own files again at each
-  /// [flush] as well).
+  /// index file, a file of a partial body or an own file cannot be deleted
+  /// (also when a delete of a file of a partial body that a removal started
+  /// does not end within 2 seconds), this throws a [NetCacheStoreException]
+  /// with [NetCacheStoreException.incompleteClear] set to [scope]: those
+  /// responses (or those downloads) can be found again by a later run. The
+  /// store tries again at the next call of this method, and, but for the mark,
+  /// when it closes (a store that left its directory tries its own files again
+  /// at each [flush] as well).
   @override
   Future<void> beforeClear(CacheClearScope scope) async {
     _checkOpen();
@@ -4461,8 +4480,10 @@ final class DiskStore extends CacheStore {
         // _indexUnsynced).
         if (_clearPending || _indexStale || _indexUnsynced) return;
         if (_pendingRecords.isNotEmpty) return;
-        // A delete of a part that runs now can fail (see _droppingParts).
-        await _partsDropped();
+        // A delete of a part that runs now can fail (see _droppingParts):
+        // the mark stays while one does not end, and goes at a later flush
+        // or close, or the next start removes that scope again.
+        if (!await _partsDropped()) return;
         final partial = '${_path('partial')}${Platform.pathSeparator}';
         if (_pendingDeletes.any((path) => path.startsWith(partial))) return;
         final file = _markFile;
@@ -4663,8 +4684,9 @@ final class DiskStore extends CacheStore {
     bool isPart(String path) => path.startsWith(partial);
     // A delete that is queued or runs can fail, and add its file below:
     // also one of a removal that does not take the write lock (a remove
-    // of the cache, which the app may not wait for).
-    await _partsDropped();
+    // of the cache, which the app may not wait for). One that does not
+    // end in time counts as left: its files may stay.
+    final ended = await _partsDropped();
     if (_deleteQueue.any(isPart) || _deletingNow.keys.any(isPart)) {
       await _deleting;
     }
@@ -4672,15 +4694,25 @@ final class DiskStore extends CacheStore {
       await _delete(File(path));
     }
     final left = _pendingDeletes.where(isPart).length;
-    if (left == 0) {
+    // (One that failed meanwhile is among those left.)
+    final running = ended ? 0 : _droppingParts.length;
+    if (left == 0 && running == 0) {
       _clearOwed = null;
       return;
     }
     if (scope == null) return;
     _clearOwed = _wider(_clearOwed, scope);
+    final what = [
+      if (left > 0)
+        '$left files of partial bodies of interrupted downloads could not be '
+            'deleted',
+      if (running > 0)
+        'the deletes of the files of $running partial '
+            '${running == 1 ? 'body' : 'bodies'} of interrupted downloads did '
+            'not end within ${_partsDroppedLimit.inSeconds} s',
+    ].join(', and ');
     throw NetCacheStoreException.incompleteClear(
-      '$left files of partial bodies of interrupted downloads in the disk '
-      'cache in ${directory.path} could not be deleted: while the metadata '
+      'In the disk cache in ${directory.path}, $what: while the metadata '
       'file of one is left, a later start of the app may continue that '
       'download',
       scope,
