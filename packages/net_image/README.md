@@ -501,12 +501,15 @@ When a sign-out cannot remove everything (the disk refuses a delete, for
 example), `NetImage.clearAuthorized()` and `NetImage.clearAll()` still
 return, and `onCacheError` of `NetImage.configure` gets a
 `NetCacheStoreException` whose `incompleteClear` is set before they do.
-The cache handles what is left by itself: it does not show it while the
-app runs, and tries again to remove it at its next flush, sign-out and
-close. When the app ends before that, the default disk cache removes the
-images of that sign-out again when it next opens: it keeps a file
-`pending-clear` in its directory until the removal is written. The app has
-to act only where that file does not reach:
+(Files that the disk cache no longer lists, from which no image can come
+back, can reach `onCacheError` without `incompleteClear`, or not at all:
+the disk cache deletes them when it next opens.) The cache handles what is
+left by itself: it does not show it while the app runs, and tries again to
+remove it at its next flush, sign-out and close. When the app ends before
+that, the default disk cache removes the images of that sign-out again
+when it next opens: it keeps a file `pending-clear` in its directory until
+the removal is written. The app has to act only where that file does not
+reach:
 
 - The disk cache works in memory at the sign-out
   (`NetImage.isDiskAvailable()` is false after the call): the images that

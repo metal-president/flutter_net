@@ -113,6 +113,19 @@ index or a close, do kinds that it has no rows for) and
 `packages/net_image/test/sign_out_rules_test.dart` (the images). A row
 that does not hold yet is skipped with the work that it waits for;
 `--run-skipped` runs those too.
+
+One of the promises: a sign-out that could not remove everything that it
+removes tells it with an error whose `incompleteClear` is set (to the
+`onError` of the cache, or of the store where the `net_cache` README says
+so). Files that nothing names any more, from which no response can come
+back, are not always told that way, and some not at all. For example,
+when a `DiskStore` that could not open its directory sweeps what earlier
+runs stored there, and cannot delete bodies or headers once the index
+file and the files that describe partial bodies are gone, only the
+`onError` of the store and the log are told of them, without
+`incompleteClear`; the next store that opens the directory deletes them
+while it opens (see "A sign-out while the store works in memory" in the
+`net_cache` README).
 <!-- /repo-specific -->
 
 <!-- shared: versions -->

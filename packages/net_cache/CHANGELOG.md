@@ -421,7 +421,10 @@
   of throwing what opening threw, for a store without `fallbackToMemory`
   that could not open its directory: it keeps nothing. So the
   `incompleteClear` of a sign-out with such a store tells only what
-  `beforeClear` could not delete (`onError` also gets what the store's
+  `beforeClear` could not delete (the bodies and headers that it cannot
+  delete once the index file and the files that describe partial bodies
+  are gone go only to the `onError` of the store, without
+  `incompleteClear`; the cache's `onError` also gets what the store's
   other operations throw), and the cache's `removeWhere` removes nothing
   from it without an error.
 - `DiskStore.isDiskAvailable()` returns false, and no longer throws what
