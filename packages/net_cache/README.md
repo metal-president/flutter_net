@@ -1338,7 +1338,7 @@ finds those responses. The other files there (bodies, headers) are no
 longer named by anything once those two kinds are gone: those that cannot
 be deleted are told to the `onError` of the store, with their number, at
 each such deletion, and the next store that opens the directory deletes
-them in the background.
+them while it opens.
 
 An `IndexedDbStore` that could not open its database does the same with
 the database: at those calls it opens it, if it can at that moment, and

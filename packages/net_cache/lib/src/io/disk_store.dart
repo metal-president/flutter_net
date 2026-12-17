@@ -4254,8 +4254,7 @@ final class DiskStore extends CacheStore {
   /// in memory (or throws) as when another store holds it. Body files
   /// that cannot be deleted are told, with their number, to [onError] and
   /// to the log, at each such deletion: no entry names them any more, and
-  /// the next store that opens the directory deletes them in the
-  /// background.
+  /// the next store that opens the directory deletes them while it opens.
   ///
   /// A store that left its directory while it ran deleted its own files
   /// there then (see [fallbackToMemory]): here it tries once more to
