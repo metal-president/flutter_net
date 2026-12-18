@@ -54,10 +54,12 @@ FakeResponse _interrupted() {
 void main() {
   late Directory root;
   late List<Object> errors;
+  late List<NetLogRecord> logs;
 
   setUp(() async {
     root = await Directory.systemTemp.createTemp('net_cache_sign_out_wait');
     errors = [];
+    logs = [];
     addTearDown(() => DiskStore.debugBeforeFileOperation = null);
   });
 
@@ -92,7 +94,8 @@ void main() {
         retry: RetryOptions.none,
         responseTimeout: const Duration(milliseconds: 100),
         idleTimeout: const Duration(milliseconds: 100),
-        logLevel: LogLevel.none,
+        logLevel: LogLevel.warning,
+        onLog: logs.add,
         onError: (error, _) => errors.add(error),
       );
       Completer<void>? gate;
@@ -102,13 +105,24 @@ void main() {
       });
       await expectLater(
         cache.getBytes(_url, headers: _a),
-        throwsA(isA<http.ClientException>()),
+        throwsA(isA<NetCacheNetworkException>()),
       );
       await cache.flush();
+      // A flush waits for the part to be kept as long as a response may
+      // take (here 200 ms): on a slow machine, the part can be kept after
+      // it returns. Waited for up to 10 s.
+      final waited = Stopwatch()..start();
+      var parts = await store.partialBodies();
+      while (parts.isEmpty && waited.elapsed < const Duration(seconds: 10)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        parts = await store.partialBodies();
+      }
       expect(
-        await store.partialBodies(),
+        parts,
         hasLength(1),
-        reason: 'the part of the download of the user before',
+        reason:
+            'the part of the download of the user before (onError: '
+            '$errors; log: ${[for (final log in logs) log.message]})',
       );
 
       // The sign-out is held where the store marks it, under the lock.

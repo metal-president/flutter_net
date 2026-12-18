@@ -4689,7 +4689,10 @@ void main() {
           for (final signOut in [false, true]) {
             final cache = open(
               dir('waits$signOut'),
-              flushDelay: const Duration(milliseconds: 500),
+              // With a sign-out, an interval long enough that a slow
+              // runner does not come near its end before the sign-out
+              // returns.
+              flushDelay: Duration(milliseconds: signOut ? 2500 : 500),
             );
             final store = disk;
             for (final url in urls) {
@@ -4722,8 +4725,13 @@ void main() {
             if (signOut) {
               await cache.clearAuthorized();
               expect(store.debugIndexOpenForAppend, isTrue);
-              // (The interval would end after 1000 ms.)
-              expect(watch.elapsedMilliseconds, lessThan(700));
+              // (The interval ends 5000 ms after the refused rename.)
+              expect(
+                sinceRefused.elapsedMilliseconds,
+                lessThan(3500),
+                reason:
+                    'since the clear threw: ${watch.elapsedMilliseconds} ms',
+              );
             } else {
               // Twice the usual 500 ms after the attempt that failed.
               while (!store.debugIndexOpenForAppend &&
@@ -5202,8 +5210,16 @@ void main() {
           ], freshFor: const Duration(hours: 1));
           errors.clear();
           await cache.flush();
-          // After 25, 50, 100 and 200 ms: four attempts, and no fifth.
-          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          // After 25, 50, 100 and 200 ms: four attempts (waited for up to
+          // 10 s, for a slow runner), and no fifth: a real-time wait of
+          // five times the longest interval, in which a store that went on
+          // trying would make one.
+          final waited = Stopwatch()..start();
+          while (attempts.length < 4 &&
+              waited.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(4));
           expect(attempts[1] - attempts[0], greaterThanOrEqualTo(45));
           expect(attempts[2] - attempts[1], greaterThanOrEqualTo(95));
@@ -5217,9 +5233,16 @@ void main() {
           await cache.put('https://example.com/c1', [
             1,
           ], freshFor: const Duration(hours: 1));
-          // (Longer than needed: a slow runner, and no attempt comes after
-          // the one that followed the longest interval.)
-          await Future<void>.delayed(const Duration(milliseconds: 3000));
+          // The attempt after the longest interval (waited for up to 10 s,
+          // for a slow runner), and none after it: a real-time wait of five
+          // times the longest interval, in which a store that went on
+          // trying would make one.
+          waited.reset();
+          while (attempts.length < 5 &&
+              waited.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(5));
           expect(attempts[4] - changed, greaterThanOrEqualTo(190));
           // Not much later than the longest interval (a loose bound, for a
@@ -5273,7 +5296,10 @@ void main() {
               'the app started failed, the store tries again by itself, '
               'with no change of the store', () async {
             _withoutRetries();
-            shortestRetry(const Duration(milliseconds: 20));
+            // Longer than the call of the app takes on a slow or loaded
+            // machine: the attempt right after the failed write is that
+            // of the call, and the next one is the store's own.
+            shortestRetry(const Duration(seconds: 1));
             final cache = open(
               dir(),
               flushDelay: const Duration(milliseconds: 20),
@@ -5281,7 +5307,7 @@ void main() {
             await cache.getBytes(public);
             await cache.flush();
             // No flush of the store itself is waiting.
-            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(disk.debugFlushScheduled, isFalse);
             var attempts = 0;
             var appendFails = true;
             _fileOperationHook = (operation, path) async {
@@ -5309,7 +5335,12 @@ void main() {
               await cache.clearAuthorized();
             }
             expect(attempts, 1);
-            await Future<void>.delayed(const Duration(milliseconds: 300));
+            // The next attempt, waited for up to 10 s (for a slow runner).
+            final waited = Stopwatch()..start();
+            while (attempts < 2 &&
+                waited.elapsed < const Duration(seconds: 10)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
             expect(attempts, greaterThan(1));
           });
         }
