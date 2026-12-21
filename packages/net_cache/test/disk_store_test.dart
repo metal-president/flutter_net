@@ -4491,13 +4491,18 @@ void main() {
               final watch = Stopwatch()..start();
               while (!done() && watch.elapsed < const Duration(seconds: 8)) {
                 await cache.getBytes(Uri.parse('https://example.com/c${n++}'));
+                // Until its body is stored: the put in the hook waits for
+                // every body that is not stored yet, and bodies left to
+                // store one after another took it past its limit of 2 s on
+                // a Windows runner.
+                await cache.count();
                 await Future<void>.delayed(const Duration(milliseconds: 5));
               }
               expect(done(), isTrue);
             }
 
             await changesUntil(() => attempts.length >= 4);
-            // Not at each change (every 5 ms): after 200, 400 and 800 ms.
+            // Not at each change (every few ms): after 200, 400 and 800 ms.
             expect(attempts[1] - attempts[0], greaterThanOrEqualTo(190));
             expect(attempts[2] - attempts[1], greaterThanOrEqualTo(380));
             expect(attempts[3] - attempts[2], greaterThanOrEqualTo(760));
