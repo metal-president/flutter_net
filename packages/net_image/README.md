@@ -138,9 +138,9 @@ final image = NetImage(
 ## BlurHash placeholders
 
 A BlurHash is a short string (28 characters with 4 × 3 components, up to
-166 with 9 × 9) that describes a blurred
-version of an image. Sent with the image's URL, for example in the same
-API response, it shows the image's colors while the image loads:
+166 with 9 × 9) that describes a blurred version of an image. Sent with
+the image's URL, for example in the same API response, it shows the
+image's colors while the image loads:
 
 ```dart
 const photo = NetImage(
@@ -501,6 +501,14 @@ removed from every cache all the same. When the widgets could not be
 told first (for example, in debug mode, a call during a build that the
 dartdoc of `NetImage.clearAuthorized` describes), that failure is thrown
 instead, and the one of the cache is logged.
+
+The default disk cache has no `cipher`: after
+`NetImage.clearAuthorized()`, its index file still holds the URLs (with
+their query) of the images that it removed, without the images, until it
+writes that file anew (`NetImage.clearAll()` does). See
+[More about the call](https://pub.dev/packages/net_cache#more-about-the-call)
+in the `net_cache` README.
+
 `NetImage.evict`, `refresh` and `put` are for one image that changed, and
 are no sign-out by themselves: they load the widgets showing it again at
 once, with the headers they have.
@@ -866,8 +874,8 @@ stays stored, since another download would give the same result.
   while open, except a sign-out or a clear, which reaches every open tab
   (see [Signing out](#signing-out): not every image that `NetImage.put`
   stored). When the browser gives no IndexedDB (in some private windows,
-  or when storage is blocked), it works in memory, with a warning. Call it before the
-  first image loads.
+  or when storage is blocked), it works in memory, with a warning. Call
+  it before the first image loads.
 
 ## Notes
 
@@ -916,7 +924,9 @@ stays stored, since another download would give the same result.
 
 `package:net_image/testing.dart` replaces the network and every cache with
 one line. Decoding needs real time, which widget tests do not give by
-default, so let it run with `tester.runAsync`:
+default, so let it run with `tester.runAsync` (the example uses
+`material_ui`, as apps that `flutter create` makes do; an app without it
+adds it with `flutter pub add material_ui`):
 
 <!-- no-check -->
 ```dart

@@ -721,7 +721,7 @@ final class _Files {
       target.path,
       authorized: authorized,
       generation: generation,
-      until: cache.now().add(lifetime),
+      until: _endOf(cache.now(), lifetime),
     );
     returned.add(noted);
     return CachedFile._temporary(target, info, reason, () {
@@ -882,4 +882,19 @@ final class _Write {
       left.add(target.path);
     }
   }
+}
+
+/// [now] + [lifetime], or null when that is out of the range of [DateTime]
+/// (a lifetime of hundreds of thousands of years): the file then has no
+/// end of its lifetime, and goes at its release or at a sign-out of its
+/// scope.
+DateTime? _endOf(DateTime now, Duration lifetime) {
+  // The range of DateTime, in milliseconds on either side of the epoch,
+  // with a margin of 2 ms for the microseconds of both, which add counts
+  // and the milliseconds leave out.
+  const range = 8640000000000000;
+  const margin = 2;
+  final end = now.millisecondsSinceEpoch + lifetime.inMilliseconds;
+  if (end > range - margin || end < -range + margin) return null;
+  return now.add(lifetime);
 }

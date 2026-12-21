@@ -347,11 +347,17 @@ the id of the entry, which is made from its key and those values, and
 which names the files of a `DiskStore` and the records of an
 `IndexedDbStore` without a `cipher`. A `DiskStore` keeps the record of
 a removed entry (by `clearAuthorized` too) in its index file until it
-writes the file anew (when it compacts it, and at a `clear`): its key and
-URL (with the query), the headers kept in the index (such as `ETag` and
-`Last-Modified`), the hashes and the id. Its response is deleted, and is
-not returned. Give the store a `cipher` (see [Encryption](#encryption))
-when its files must not show these either.
+writes the file anew: its key and URL (with the query), its status,
+times, size and body digest, the headers kept in the index (such as
+`ETag`, `Last-Modified` and `Content-Type`), the hashes, the id and a
+few other fields (such as its file extension and whether its request
+was authorized). It
+writes the file anew at a `clear`, when it compacts it (once the file
+holds more than twice the records it needs plus 1,000) and after some
+failures: a cache that changes little can keep such a record for a long
+time. Its response is deleted, and is not returned. Give the store a
+`cipher` (see [Encryption](#encryption)) when its files must not show
+these either.
 
 Before 0.2.1 the values themselves were kept. A `DiskStore` or an
 `IndexedDbStore` of an earlier version is written anew with the hashes
@@ -854,8 +860,11 @@ the end plays again without the network.
   are refused with 403. A playlist that a redirect led to is stored under
   the URL that was asked for, and when it comes from the cache, its URLs
   are resolved against that URL, not against the one that the redirect
-  led to: when the redirect leads to another folder or host, pass the URL
-  that it leads to to `urlFor`.
+  led to. When the redirect of a playlist that you pass to `urlFor` leads
+  to another folder or host, pass the URL that the redirect leads to
+  instead, with only the headers that its host should get. A playlist
+  that another playlist names cannot be helped this way: from the cache,
+  its URLs are asked for at the wrong place (most often with a 404).
 - **Other formats.** DASH and other manifests are not rewritten: their
   relative URLs go through the proxy, but absolute URLs go to the server
   directly and are not cached. DRM license requests do not go through the
@@ -1175,8 +1184,8 @@ rules of RFC 9111 for shared caches:
     have closed since too). With 1,000 entries, this took 93 to 127 ms
     (in Chrome 158, compiled to JavaScript, on the Linux VM of
     [Performance](#performance) with nothing else running), and 787 to
-    863 ms with 10,000, in slices. `clear` empties the database, with what every tab
-    stored.
+    863 ms with 10,000, in slices. `clear` empties the database, with
+    what every tab stored.
   - When the call starts, the store tells the other open tabs of the
     site whose store uses the same database (with a
     [`BroadcastChannel`](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API)).
@@ -1189,13 +1198,13 @@ rules of RFC 9111 for shared caches:
     learnt of the call waits for its removal, as during a sign-out of its
     own. The call does not wait for the other tabs: until the message
     reaches a tab, it may still answer from what it holds in memory. A
-    tab that Chrome froze in the background runs no timers and no
-    database callbacks (see the
+    tab that Chrome froze in the background runs no timers (see the
     [Page Lifecycle API](https://developer.chrome.com/docs/web-platform/page-lifecycle-api));
-    in Chrome 158, such a tab (frozen through the DevTools protocol)
-    still got the message at once, and removed once it ran again. Where
-    the browser gives no `BroadcastChannel` (browsers released
-    before March 2022, such as Safari before 15.4), the other tabs learn of nothing: one that stays
+    in Chrome 158, such a tab (frozen through the DevTools protocol) ran
+    no database callbacks either, still got the message at once, and
+    removed once it ran again. Where the browser gives no
+    `BroadcastChannel` (some browsers released before March 2022, such as
+    Safari before 15.4), the other tabs learn of nothing: one that stays
     open can still answer with what it holds in memory until it signs out
     itself or is loaded again. What such a tab stores of authorized
     requests after the call stays in the database, as does a write of an

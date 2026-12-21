@@ -497,6 +497,10 @@ New).
   read its body (a `206` or `416` that does not continue a part, a
   response whose readers all left as it arrived) kept its connection
   open.
+- Requires `http_parser` 4.1.2 or later. With an earlier version, the
+  parse of the `Content-Type` of a response (when the cache stores it, or
+  writes its body to a file for `getFile`) could take seconds or longer
+  for a crafted value.
 - A `DiskStore` opens in less time: it reads its index and the parts of
   interrupted downloads while it writes its owner file, makes its
   directories and deletes what earlier runs left, and it no longer deletes

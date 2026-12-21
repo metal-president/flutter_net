@@ -600,6 +600,31 @@ void main() {
       });
     }
 
+    for (final lifetime in [
+      const Duration(days: 100000000),
+      const Duration(microseconds: 0x7fffffffffffffff),
+    ]) {
+      test('of an authorized request, with a lifetime past the range of '
+          'DateTime ($lifetime), is returned, noted, and deleted by '
+          'clearAuthorized', () async {
+        final h = harness();
+        h.respond(200, body: 'of A', headers: _noStore);
+        final mine = await h.cache.getFile(
+          uri,
+          headers: _credentials,
+          temporaryFileLifetime: lifetime,
+        );
+        expect(mine.isTemporary, isTrue);
+        expect(debugReturnedFiles(h.cache), 1);
+
+        await h.cache.clearAuthorized();
+
+        expect(mine.file.existsSync(), isFalse);
+        expect(debugReturnedFiles(h.cache), 0);
+        expect(h.errors, isEmpty);
+      });
+    }
+
     test('is not noted when a clock set back comes before the last look: '
         'the next getFile that writes one looks again', () async {
       final h = harness(store: MemoryStore());
