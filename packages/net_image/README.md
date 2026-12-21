@@ -32,6 +32,8 @@ template has it only in the debug and profile manifests).
 - [Memory: decoding at the displayed size](#memory-decoding-at-the-displayed-size)
 - [Caching](#caching)
 - [Signing out](#signing-out)
+  - [When a sign-out cannot remove everything](#when-a-sign-out-cannot-remove-everything)
+  - [Signing out on the web](#signing-out-on-the-web)
 - [When an image changes on the server](#when-an-image-changes-on-the-server)
 - [Errors and retries](#errors-and-retries)
 - [Network use](#network-use)
@@ -74,7 +76,7 @@ final image = NetImage(
   placeholder: const ColoredBox(color: Color(0x11000000)),
   errorBuilder: (context, error, retry) =>
       TextButton(onPressed: retry, child: const Text('Reload')),
-  headers: {'authorization': 'Bearer token'},
+  headers: {'x-api-key': 'key-of-the-app'},
   onLoad: (info) => debugPrint('from ${info.source}'),
 );
 ```
@@ -135,7 +137,8 @@ final image = NetImage(
 
 ## BlurHash placeholders
 
-A BlurHash is a short string (20 to 30 characters) that describes a blurred
+A BlurHash is a short string (28 characters with 4 × 3 components, up to
+166 with 9 × 9) that describes a blurred
 version of an image. Sent with the image's URL, for example in the same
 API response, it shows the image's colors while the image loads:
 
@@ -149,7 +152,8 @@ const photo = NetImage(
 );
 ```
 
-- The string is decoded in plain Dart in the first frame (about 0.1 ms), to
+- The string is decoded in plain Dart in the first frame (about 0.15 ms
+  for 4 × 3 components on the phones of the table below), to
   32 pixels on the longer side with the aspect ratio of `width` and
   `height` (square when they are not both given), and stretched over the
   space of the image with its `fit` (`BoxFit.fill` when there is none) and
@@ -255,7 +259,7 @@ grows past it.
 | Old image kept while a new URL loads | No (`keepOldImageOnUrlChange`) |
 | Automatic updates, animations | Yes, yes (`autoUpdate`, `animate`) |
 | Kind of cache | Private (the shared mode of `net_cache` is not used) |
-| Store encryption | None (set `NetImage.defaultCache` to a `NetCache` with `DiskStore(..., cipher: ...)` from `package:net_cache/io.dart`, or on the web `IndexedDbStore` from `package:net_cache/web.dart`; see below) |
+| Store encryption | None (set `NetImage.defaultCache` to a `NetCache` with `DiskStore(..., cipher: ...)` from `package:net_cache/io.dart`, or on the web `IndexedDbStore` from `package:net_cache/web.dart`; see [Encryption](https://pub.dev/packages/net_cache#encryption) in the `net_cache` README) |
 | Log level | `LogLevel.warning` (expected network errors are not logged) |
 
 **Freshness** (how long an image is used without asking the server) comes
@@ -324,6 +328,10 @@ Future<void> signOut() async {
   // 3. The screen of the next user.
 }
 ```
+
+When `onCacheError` gets an error whose `incompleteClear` is set, the
+sign-out could not remove everything: see
+[When a sign-out cannot remove everything](#when-a-sign-out-cannot-remove-everything).
 
 - **Pass credentials that change with the user with `headersBuilder`.**
   Use fixed `headers` for what does not change with the user (a key that
@@ -497,6 +505,8 @@ instead, and the one of the cache is logged.
 are no sign-out by themselves: they load the widgets showing it again at
 once, with the headers they have.
 
+### When a sign-out cannot remove everything
+
 When a sign-out cannot remove everything (the disk refuses a delete, for
 example), `NetImage.clearAuthorized()` and `NetImage.clearAll()` still
 return, and `onCacheError` of `NetImage.configure` gets a
@@ -552,6 +562,7 @@ void main() {
 }
 
 Future<void> signOut() async {
+  // First clear or replace the credentials of the user who signs out.
   notRemoved = null;
   await NetImage.clearAuthorized();
   if (notRemoved != null && (kIsWeb || !await NetImage.isDiskAvailable())) {
@@ -584,6 +595,8 @@ The file cannot help either when the store could not write it and the
 app ends before the removal is written, or after a power loss right after
 the call: see Signing out in the
 [`net_cache` README](https://pub.dev/packages/net_cache#signing-out).
+
+### Signing out on the web
 
 On the web, the browser keeps an HTTP cache of its own, which a sign-out
 does not empty: an image that it stored for the previous user can come
@@ -852,8 +865,8 @@ stays stored, since another download would give the same result.
   Tabs of the same site share it, without following each other's changes
   while open, except a sign-out or a clear, which reaches every open tab
   (see [Signing out](#signing-out): not every image that `NetImage.put`
-  stored). In a private window or when storage
-  is blocked, it works in memory, with a warning. Call it before the
+  stored). When the browser gives no IndexedDB (in some private windows,
+  or when storage is blocked), it works in memory, with a warning. Call it before the
   first image loads.
 
 ## Notes
@@ -909,8 +922,8 @@ default, so let it run with `tester.runAsync`:
 ```dart
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:net_image/net_image.dart';
 import 'package:net_image/testing.dart';
 

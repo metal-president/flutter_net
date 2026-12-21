@@ -213,6 +213,7 @@ extension NetCacheFiles on NetCache {
         url: url,
         info: info,
         reason: info.notStoredReason ?? NotStoredReason.storeFailed,
+        lifetime: temporaryFileLifetime,
       );
     }
 
@@ -274,14 +275,21 @@ extension NetCacheFiles on NetCache {
       }
       if (file != null) {
         // Kept until it is released or its protection ends, also if the
-        // entry is stored again; a sign-out ends it (see _Files).
-        final release = releaseBy(now().add(protectFor), store.holdFile(file));
+        // entry is stored again; a sign-out ends it (see _Files). Once the
+        // protection ended it is no longer noted: a sign-out deletes it
+        // with its entry then.
+        late final _Returned noted;
+        final unhold = store.holdFile(file);
+        final release = releaseBy(now().add(protectFor), () {
+          files.returned.remove(noted);
+          unhold();
+        });
         void releaseFile() {
           unprotect(entry.id);
           release();
         }
 
-        final noted = _Returned(
+        noted = _Returned(
           file.path,
           authorized: authorized,
           generation: generation,
@@ -354,6 +362,7 @@ extension NetCacheFiles on NetCache {
       url: url,
       info: infoFor(stored),
       reason: reason,
+      lifetime: temporaryFileLifetime,
     );
   }
 
@@ -433,6 +442,11 @@ final _lastSweep = <String, DateTime>{};
 /// call sweeps again.
 @visibleForTesting
 void resetTemporaryFileSweeps() => _lastSweep.clear();
+
+/// The number of files that [NetCacheFiles.getFile] of [cache] returned and
+/// still notes for its sign-outs (see `_Files.returned`).
+@visibleForTesting
+int debugReturnedFiles(NetCache cache) => _filesOf[cache]?.returned.length ?? 0;
 
 /// The directory of temporary files without a [DiskStore], created if
 /// needed, in a place that only this user writes to: the user's cache
@@ -660,8 +674,9 @@ final class _Files {
 
   final NetCache cache;
 
-  /// The files returned, until they are released (a temporary file:
-  /// until it is deleted).
+  /// The files returned, until they are released, the protection of a
+  /// stored file ends, or a temporary file is deleted (see
+  /// [_forgetExpired]).
   final returned = <_Returned>{};
 
   /// The writes into temporary files in progress.
@@ -684,7 +699,9 @@ final class _Files {
     required Uri url,
     required CacheInfo info,
     required NotStoredReason reason,
+    required Duration lifetime,
   }) async {
+    await _forgetExpired();
     // A sign-out since the call started (while the temporary file was
     // made ready, for example): nothing is written.
     if (authorized && cache.signOutCount != generation) {
@@ -704,6 +721,7 @@ final class _Files {
       target.path,
       authorized: authorized,
       generation: generation,
+      until: cache.now().add(lifetime),
     );
     returned.add(noted);
     return CachedFile._temporary(target, info, reason, () {
@@ -716,6 +734,41 @@ final class _Files {
         },
       );
     });
+  }
+
+  /// When [_forgetExpired] looked last.
+  DateTime? _expiredLookedAt;
+
+  /// Deletes the temporary files returned whose lifetime passed, as later
+  /// calls do (see `temporaryFileLifetime`), and no longer notes them: what
+  /// an app that does not release its files leaves noted stays within the
+  /// lifetime. One that cannot be deleted (still open on Windows) stays
+  /// noted, for a sign-out of its scope. Looks at most once a minute.
+  Future<void> _forgetExpired() async {
+    final time = cache.now();
+    final last = _expiredLookedAt;
+    // A clock set back looks at once, and from there.
+    if (last != null &&
+        !time.isBefore(last) &&
+        time.difference(last) < const Duration(minutes: 1)) {
+      return;
+    }
+    _expiredLookedAt = time;
+    final expired = [
+      for (final file in returned)
+        if (file.until case final until? when !until.isAfter(time)) file,
+    ];
+    for (final file in expired) {
+      try {
+        await File(file.path).delete();
+      } on PathNotFoundException {
+        // Gone already (swept, or emptied when a DiskStore opened).
+      } on FileSystemException {
+        // In use: left to a sign-out of its scope, or the next look.
+        continue;
+      }
+      returned.remove(file);
+    }
   }
 
   /// The step of the sign-outs (see `NetCache.addClearStep`): stops and
@@ -774,6 +827,7 @@ final class _Returned {
     required this.authorized,
     required this.generation,
     this.hold,
+    this.until,
   });
 
   final String path;
@@ -786,6 +840,10 @@ final class _Returned {
 
   /// Ends the protection of a stored file.
   final void Function()? hold;
+
+  /// When the lifetime of a temporary file ends (by the clock of the
+  /// cache), after which it is deleted.
+  final DateTime? until;
 }
 
 /// A write of [_Files.write] in progress.

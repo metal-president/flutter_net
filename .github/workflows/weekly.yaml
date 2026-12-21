@@ -113,7 +113,7 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - name: Test with every CPU busy
         run: |
           for _ in $(seq "$(nproc)"); do yes > /dev/null & done
@@ -143,7 +143,7 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - run: dart test
         working-directory: packages/net_cache
 

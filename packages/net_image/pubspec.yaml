@@ -18,7 +18,7 @@ resolution: workspace
 dependencies:
   flutter:
     sdk: flutter
-  http: ^1.6.0
+  http: ^1.7.0
   net_cache: ^0.2.1
   path_provider: ^2.1.5
 

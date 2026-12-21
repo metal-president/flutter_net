@@ -116,7 +116,7 @@ jobs:
         with:
           flutter-version-file: .fvmrc
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       # The Linux folder is not kept in the repository.
       - name: Build the app
         working-directory: packages/net_image/benchmark

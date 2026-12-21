@@ -169,8 +169,12 @@ final class NetCacheStoreException implements NetCacheException {
   /// or a `NetCache.clear` ([CacheClearScope.all]) could not remove
   /// everything that it removes: the store may still keep responses of
   /// that scope (of a user who signed out), for the next start of the app
-  /// at least. The call returns all the same, and the store tries again
-  /// at the next of these calls (and, for some stores, when it closes).
+  /// at least. A `NetCache.clearAuthorized` returns all the same; a
+  /// `NetCache.clear` whose store cannot be emptied throws as well (see
+  /// `NetCache.clear`). What is left is tried again at a later
+  /// `NetCache.flush`, `NetCache.clearAuthorized` or `NetCache.clear`, or
+  /// when the store closes (which of them depends on what was left: see
+  /// `NetCache.clearAuthorized`).
   /// Also set, with [CacheClearScope.authorized], on the error that
   /// `NetCache.flush` and `NetCache.close` report while responses that a
   /// sign-out could not remove are still there (see

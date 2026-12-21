@@ -12,7 +12,7 @@ import 'dart:io';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/io/files.dart'
-    show debugTemporaryFilesBase, resetTemporaryFileSweeps;
+    show debugReturnedFiles, debugTemporaryFilesBase, resetTemporaryFileSweeps;
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
@@ -503,6 +503,189 @@ void main() {
       expect(transientFiles(), isEmpty);
     });
   });
+
+  // An app that never calls release: what getFile notes for the sign-outs
+  // does not grow without end. A stored file is no longer noted once its
+  // protection ended (the sign-out deletes it with its entry then), and a
+  // temporary file once its lifetime passed and it is deleted.
+  group('a file that is not released', () {
+    const lasting = {
+      'cache-control': 'max-age=86400',
+      'content-type': 'video/mp4',
+    };
+    const minute = Duration(minutes: 1);
+    const hour = Duration(hours: 1);
+
+    test('is no longer noted once the protection of a stored file ended, '
+        'at the next getFile', () async {
+      final h = harness();
+      h.respond(200, body: 'body', headers: lasting);
+      for (var i = 0; i < 3; i++) {
+        final file = await h.cache.getFile(uri, protectFor: minute);
+        expect(file.isTemporary, isFalse);
+      }
+      expect(debugReturnedFiles(h.cache), 3);
+
+      h.clock.advance(const Duration(minutes: 2));
+      final last = await h.cache.getFile(uri, protectFor: minute);
+
+      expect(debugReturnedFiles(h.cache), 1);
+      expect(last.file.existsSync(), isTrue);
+      last.release();
+      expect(debugReturnedFiles(h.cache), 0);
+    });
+
+    test('is no longer noted once the protection of a stored file ended, '
+        'at the next trim', () async {
+      final h = harness();
+      h.respond(200, body: 'body', headers: lasting);
+      final file = await h.cache.getFile(uri, protectFor: minute);
+      expect(debugReturnedFiles(h.cache), 1);
+
+      h.clock.advance(const Duration(minutes: 2));
+      await h.cache.trim();
+
+      expect(debugReturnedFiles(h.cache), 0);
+      // Still stored: only the note is gone.
+      expect(await file.file.readAsString(), 'body');
+    });
+
+    test(
+      'is still deleted by clearAuthorized with its entry, when it is the '
+      'stored file of an authorized request whose protection ended',
+      () async {
+        final h = harness();
+        h.respond(200, body: 'of A', headers: lasting);
+        final mine = await h.cache.getFile(
+          uri,
+          headers: _credentials,
+          protectFor: minute,
+        );
+        h.clock.advance(const Duration(minutes: 2));
+        await h.cache.trim();
+        expect(debugReturnedFiles(h.cache), 0);
+
+        await h.cache.clearAuthorized();
+
+        expect(mine.file.existsSync(), isFalse);
+        expect(await h.cache.count(), 0);
+        expect(h.errors, isEmpty);
+      },
+    );
+
+    for (final disk in [true, false]) {
+      test('is deleted and no longer noted once the lifetime of a temporary '
+          'file passed, at the next getFile that writes one'
+          '${disk ? '' : ', without a DiskStore'}', () async {
+        final h = disk ? harness() : harness(store: MemoryStore());
+        h.respond(200, body: 'body', headers: _noStore);
+        final files = [
+          for (var i = 0; i < 3; i++)
+            await h.cache.getFile(uri, temporaryFileLifetime: hour),
+        ];
+        for (final file in files) {
+          expect(file.isTemporary, isTrue);
+        }
+        expect(debugReturnedFiles(h.cache), 3);
+
+        h.clock.advance(const Duration(hours: 2));
+        final last = await h.cache.getFile(uri, temporaryFileLifetime: hour);
+
+        expect(debugReturnedFiles(h.cache), 1);
+        for (final file in files) {
+          expect(file.file.existsSync(), isFalse);
+        }
+        expect(await last.file.readAsString(), 'body');
+        last.release();
+      });
+    }
+
+    test('is not noted when a clock set back comes before the last look: '
+        'the next getFile that writes one looks again', () async {
+      final h = harness(store: MemoryStore());
+      h.respond(200, body: 'body', headers: _noStore);
+      final start = h.clock.now();
+      h.clock.set(start.add(const Duration(days: 365)));
+      await h.cache.getFile(uri, temporaryFileLifetime: hour);
+      h.clock.set(start);
+      final files = [
+        for (var i = 0; i < 3; i++)
+          await h.cache.getFile(uri, temporaryFileLifetime: hour),
+      ];
+
+      h.clock.advance(const Duration(hours: 2));
+      await h.cache.getFile(uri, temporaryFileLifetime: hour);
+
+      // That of the year ahead, whose lifetime has not passed, and the last.
+      expect(debugReturnedFiles(h.cache), 2);
+      for (final file in files) {
+        expect(file.file.existsSync(), isFalse);
+      }
+    });
+
+    test('makes a getFile of an authorized request whose write waits for the '
+        'delete of an expired file fail at a sign-out meanwhile, with no '
+        'file', () async {
+      final h = harness();
+      h.respond(200, body: 'old', headers: _noStore, path: '$url/old');
+      final old = await h.cache.getFile(
+        Uri.parse('$url/old'),
+        temporaryFileLifetime: hour,
+      );
+      h.clock.advance(const Duration(hours: 2));
+      h.respond(200, body: 'of A', headers: _noStore);
+      final deleting = Completer<void>();
+      final go = Completer<void>();
+      final mine = IOOverrides.runZoned(
+        () => h.cache.getFile(
+          uri,
+          headers: _credentials,
+          temporaryFileLifetime: hour,
+        ),
+        createFile: (path) {
+          final file = Zone.root.run(() => File(path));
+          return path == old.file.path
+              ? _HeldDelete(file, deleting, go.future)
+              : file;
+        },
+      );
+      await deleting.future;
+
+      await h.cache.clearAuthorized();
+      go.complete();
+
+      await expectLater(mine, throwsA(isA<NetCacheCancelledException>()));
+      expect(transientFiles(), isEmpty);
+      expect(debugReturnedFiles(h.cache), 0);
+      expect(h.errors, isEmpty);
+    });
+
+    test('stays noted when it is a temporary file that cannot be deleted '
+        'once its lifetime passed, and clearAuthorized deletes it', () async {
+      final h = harness();
+      h.respond(200, body: 'of A', headers: _noStore);
+      final mine = await h.cache.getFile(
+        uri,
+        headers: _credentials,
+        temporaryFileLifetime: hour,
+      );
+      h.clock.advance(const Duration(hours: 2));
+      h.respond(200, body: 'public', headers: _noStore, path: '$url/p');
+      final public = await IOOverrides.runZoned(
+        () => h.cache.getFile(Uri.parse('$url/p'), temporaryFileLifetime: hour),
+        createFile: (path) => _file(path, mine.file.path, true),
+      );
+      expect(mine.file.existsSync(), isTrue);
+      expect(debugReturnedFiles(h.cache), 2);
+
+      await h.cache.clearAuthorized();
+
+      expect(mine.file.existsSync(), isFalse);
+      expect(await public.file.readAsString(), 'public');
+      expect(h.errors, isEmpty);
+      public.release();
+    });
+  });
 }
 
 /// Waits until [done], within about 30 seconds: for a file that release
@@ -602,6 +785,37 @@ final class _HeldLength implements File {
 File _file(String path, String refusedPath, bool refused) {
   final file = Zone.root.run(() => File(path));
   return refused && path == refusedPath ? _Undeletable(file) : file;
+}
+
+/// A file whose delete waits for [_go] (after it tells [_deleting]), and
+/// then deletes the file. Every other use of the file is not supported.
+final class _HeldDelete implements File {
+  _HeldDelete(this._real, this._deleting, this._go);
+
+  final File _real;
+  final Completer<void> _deleting;
+  final Future<void> _go;
+
+  @override
+  String get path => _real.path;
+
+  @override
+  Uri get uri => _real.uri;
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async {
+    if (!_deleting.isCompleted) _deleting.complete();
+    await _go;
+    // The file itself, in this zone, so that its errors stay in the test.
+    return _real.delete(recursive: recursive);
+  }
+
+  @override
+  bool existsSync() => _real.existsSync();
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
 }
 
 /// A file that cannot be deleted, as one that a player holds open on

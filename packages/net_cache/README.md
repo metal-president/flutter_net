@@ -40,6 +40,8 @@ template has it only in the debug and profile manifests).
 
 - [Getting started](#getting-started)
   - [Signing out](#signing-out)
+    - [When a sign-out is not done](#when-a-sign-out-is-not-done)
+    - [More about the call](#more-about-the-call)
 - [Freshness and retention](#freshness-and-retention)
 - [Defaults](#defaults)
 - [Cache metadata](#cache-metadata)
@@ -96,25 +98,15 @@ final cache = NetCache(
 );
 ```
 
-Give the store a directory of its own. Once it uses a directory, it
-deletes from the folders that it uses there (`data`, `files`, `headers`,
-`partial`, `tmp`) the files that are not its own when it opens (in `tmp`
-and `files`, folders too), and at a clear all that `data` and `headers`
-hold and the files in `partial`. It does not use a directory that no store
-has used yet (it has no `index` file) when it holds an `index` that is not
-a file, or when one of these folders is not a folder, or holds a folder or
-a file whose name is not of the forms of its files: it deletes nothing
-there (it writes only its lock file, `lock`), and its operations throw a
-`NetCacheStoreException` that names the folder (with, when it holds what
-is not the store's, how many such items there are and the name of one;
-with `fallbackToMemory`, the store works in memory). Give the store a
-directory of its own then, or empty that folder (or move away what is not
-a folder, or the `index`). The files that a system writes in the folders
-that it shows (`.DS_Store`, those whose names start with `._`, `Thumbs.db`
-and `desktop.ini`) do not count: the store deletes them as it deletes the
-other files there. In a Flutter app, use a directory below the one that
-`getApplicationCacheDirectory()` of `path_provider` returns, such as
-`<cache>/net_cache`.
+Give the store a directory of its own. In a Flutter app, use one below
+the directory that `getApplicationCacheDirectory()` of `path_provider`
+returns (add `path_provider` to the app), such as `<cache>/net_cache`.
+The store deletes from the folders that it uses there the files that are
+not its own, and refuses a directory that it has not used yet when those
+folders hold what is not its own: see [Disk store](#disk-store).
+`cache.open()`, called at the start of the app without waiting for it,
+opens the store before the first request (a `DiskStore` reads its index
+then), so that the first request waits less for it.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
@@ -124,7 +116,8 @@ stream (`send`) must not change its chunks in place (the bytes that
 `get`, `getBytes` and `post` return are the caller's own).
 
 To use the cache where an `http.Client` is expected, use `cache.client` or
-a `CachingClient`:
+a `CachingClient` (with `http` added to the app, and
+`package:http/http.dart` imported as `http`):
 
 ```dart
 final client = CachingClient(inner: http.Client(), cache: NetCache());
@@ -153,7 +146,9 @@ await cache.clearAuthorized();
 
 Otherwise a URL that answers for the current user (such as a profile API)
 can return the previous user's stored response, unless the server sends
-`Vary: Authorization`.
+`Vary: Authorization`. When `onError` gets an error whose
+`incompleteClear` is set, the sign-out is not done: see
+[When a sign-out is not done](#when-a-sign-out-is-not-done).
 
 Clear or replace the credentials before the call. From the call on, make
 no request with the old ones, and no URL of `NetCacheProxy.urlFor` with
@@ -258,8 +253,10 @@ What the call does:
   - A `DiskStore` syncs its index file to the device before the call
     returns, so that the removal stays after a power loss or a crash of
     the operating system right after it, with two exceptions.
-    On macOS and iOS, Dart syncs without `F_FULLFSYNC`: the device may
-    still hold the bytes in its cache, and a power loss can lose them.
+    On macOS and iOS, Dart syncs with `fsync`, without `F_FULLFSYNC`
+    (see [fsync(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html)):
+    the device may still hold the bytes in its cache, and a power loss
+    can lose them.
     And the directory is not synced (Dart cannot open a directory to
     sync it): when the index file was written anew shortly before the
     power loss (by a `clear`, a compaction, the call itself after a write
@@ -270,6 +267,8 @@ What the call does:
     written shortly before the power loss: the next start then does not
     remove the scope again.
 
+#### When a sign-out is not done
+
 Give a `DiskStore` an `onError` of its own as well: the failure of a
 flush that the store starts by itself goes to that one, and not to the
 `onError` of the cache. Treat an error whose `incompleteClear` is set as
@@ -278,6 +277,16 @@ call or afterwards: call `clearAuthorized` again (once the call has
 returned, not from `onError`), or `clear`, which throws when the clear of
 the store fails. For a store that could not open its directory, see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
+An `IndexedDbStore` and a store of your own keep no mark like the file
+`pending-clear` (above): when the page loads again or the app starts
+again before such a call worked, they can return what the call left. So
+with them, also note such an error where it outlasts a reload or a
+restart (the app's own settings, for example), and at the next start
+call `clearAuthorized` (`clear` when its `incompleteClear` is
+`CacheClearScope.all`) before the first request, until a call ends
+without that error.
+
+#### More about the call
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
 for a cache that it shows images from: that call also removes the images
@@ -336,11 +345,13 @@ salted, so a value that can be guessed (a short or common one) can be
 found from it by trying values. It can be found in the same way from
 the id of the entry, which is made from its key and those values, and
 which names the files of a `DiskStore` and the records of an
-`IndexedDbStore` without a `cipher`. A `DiskStore` keeps the hashes and
-the id of a removed entry (by `clearAuthorized` too) in its index file
-until it writes the file anew (when it compacts it, and at a `clear`).
-Give the store a `cipher` (see [Encryption](#encryption)) when the cache
-must not hold them either.
+`IndexedDbStore` without a `cipher`. A `DiskStore` keeps the record of
+a removed entry (by `clearAuthorized` too) in its index file until it
+writes the file anew (when it compacts it, and at a `clear`): its key and
+URL (with the query), the headers kept in the index (such as `ETag` and
+`Last-Modified`), the hashes and the id. Its response is deleted, and is
+not returned. Give the store a `cipher` (see [Encryption](#encryption))
+when its files must not show these either.
 
 Before 0.2.1 the values themselves were kept. A `DiskStore` or an
 `IndexedDbStore` of an earlier version is written anew with the hashes
@@ -840,7 +851,11 @@ the end plays again without the network.
   playlist's headers unless `headersForOtherHosts` is true, and headers of
   an https playlist are never sent to an http URL. The proxy keeps the
   1,024 origins (with their headers) used last; URLs made for older ones
-  are refused with 403.
+  are refused with 403. A playlist that a redirect led to is stored under
+  the URL that was asked for, and when it comes from the cache, its URLs
+  are resolved against that URL, not against the one that the redirect
+  led to: when the redirect leads to another folder or host, pass the URL
+  that it leads to to `urlFor`.
 - **Other formats.** DASH and other manifests are not rewritten: their
   relative URLs go through the proxy, but absolute URLs go to the server
   directly and are not cached. DRM license requests do not go through the
@@ -1157,12 +1172,14 @@ rules of RFC 9111 for shared caches:
   - A sign-out reaches every tab. Before `clearAuthorized` removes, the
     store reads the index of the database again, so that the call also
     removes what the other tabs stored since this tab read it (tabs that
-    have closed since too). With 1,000 entries, this took about 0.1 s in
-    Chrome on the Linux VM of [Performance](#performance), and 0.8 s with
-    10,000, in slices. `clear` empties the database, with what every tab
+    have closed since too). With 1,000 entries, this took 93 to 127 ms
+    (in Chrome 158, compiled to JavaScript, on the Linux VM of
+    [Performance](#performance) with nothing else running), and 787 to
+    863 ms with 10,000, in slices. `clear` empties the database, with what every tab
     stored.
   - When the call starts, the store tells the other open tabs of the
-    site whose store uses the same database (with a `BroadcastChannel`).
+    site whose store uses the same database (with a
+    [`BroadcastChannel`](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API)).
     Each of them signs out as well, and its `updates` get a `cleared`
     change: at a `clearAuthorized`, it no longer returns what it holds in
     memory of the user, and removes what its copy of the index lists of
@@ -1171,10 +1188,14 @@ rules of RFC 9111 for shared caches:
     index and what it holds in memory. A request that it starts once it
     learnt of the call waits for its removal, as during a sign-out of its
     own. The call does not wait for the other tabs: until the message
-    reaches a tab, it may still answer from what it holds in memory. In
-    Chrome, a tab that the browser froze in the background learns of it
-    at once, and removes when it runs again. Where the browser gives no
-    `BroadcastChannel`, the other tabs learn of nothing: one that stays
+    reaches a tab, it may still answer from what it holds in memory. A
+    tab that Chrome froze in the background runs no timers and no
+    database callbacks (see the
+    [Page Lifecycle API](https://developer.chrome.com/docs/web-platform/page-lifecycle-api));
+    in Chrome 158, such a tab (frozen through the DevTools protocol)
+    still got the message at once, and removed once it ran again. Where
+    the browser gives no `BroadcastChannel` (browsers released
+    before March 2022, such as Safari before 15.4), the other tabs learn of nothing: one that stays
     open can still answer with what it holds in memory until it signs out
     itself or is loaded again. What such a tab stores of authorized
     requests after the call stays in the database, as does a write of an
@@ -1196,11 +1217,30 @@ rules of RFC 9111 for shared caches:
 
 ## Disk store
 
+Give the store a directory of its own. Once it uses a directory, it
+deletes from the folders that it uses there (`data`, `files`, `headers`,
+`partial`, `tmp`) the files that are not its own when it opens (in `tmp`
+and `files`, folders too), and at a clear all that `data` and `headers`
+hold and the files in `partial`. It does not use a directory that no store
+has used yet (it has no `index` file) when it holds an `index` that is not
+a file, or when one of these folders is not a folder, or holds a folder or
+a file whose name is not of the forms of its files: it deletes nothing
+there (it writes only its lock file, `lock`), and its operations throw a
+`NetCacheStoreException` that names the folder (with, when it holds what
+is not the store's, how many such items there are and the name of one;
+with `fallbackToMemory`, the store works in memory). Give the store a
+directory of its own then, or empty that folder (or move away what is not
+a folder, or the `index`). The files that a system writes in the folders
+that it shows (`.DS_Store`, those whose names start with `._`, `Thumbs.db`
+and `desktop.ini`) do not count: the store deletes them as it deletes the
+other files there.
+
 - Bodies are files named by the SHA-256 of the key and a version, and
   the full response headers of each entry are in a small file of their
   own, read together with the body. Memory and the append-only index hold only what caching
-  decisions need (the status, the headers that freshness, validation and
-  `Vary` use, times, size), a few hundred bytes per entry.
+  decisions need (the key and URL, the status, the headers that
+  freshness, validation and `Vary` use and the `Content-Type`, times,
+  size), a few hundred bytes per entry.
 - Each index record has a length and a checksum, so a record cut off by
   a crash is dropped. The index is compacted when it has more than twice
   the records it needs plus 1,000; reads and writes continue meanwhile.
@@ -1488,7 +1528,9 @@ memory), and as profile builds on a Galaxy A53 5G (Android 14) and an
 iPhone 17 (iOS 27.2.1). Each entry has a 55-character URL and six typical
 response headers. Times are medians of repeated measurements; on the
 phones, the medians of 3 runs. The tables of this section were measured
-with version 0.1.0, and not again with 0.2.0.
+with version 0.1.0, and not again with 0.2.0 or 0.2.1 (0.2.1 syncs the
+index file to the device at `flush`, `close` and the sign-outs: see
+[Disk store](#disk-store)).
 
 | Index | 1,000 entries | 10,000 entries | 50,000 entries |
 | --- | ---: | ---: | ---: |
@@ -1522,7 +1564,7 @@ signed URL of several hundred characters, an entry takes more than 500 B.
 | Compaction of the index to 4,500 entries | 7.9 ms | 23 ms | 7.3 ms |
 | `entries()` of 10,000 entries | 30 ms | 95 ms | 25 ms |
 | `remove(url)` of a URL not stored, among 10,000 entries | 8.4 ms | 23 ms | 4.7 ms |
-| `clearAuthorized()` with nothing authorized, among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 2.1 ms | 3.8 ms | 0.48 ms |
+| `clearAuthorized()` with nothing authorized, among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0, and its sync since 0.2.1) | 2.1 ms | 3.8 ms | 0.48 ms |
 | `count()` | under 0.01 ms | under 0.01 ms | under 0.01 ms |
 
 With `InsecureTestCipher` from `testing.dart` (a cipher for tests in pure
@@ -1563,7 +1605,7 @@ isolate, starting that isolate.
 | Compaction of the index | 0.53 ms (2.0 ms) | 0.42 ms (0.90 ms) |
 | `entries()` of 10,000 entries, for reference | 7.2 ms (7.7 ms) | 2.3 ms (2.4 ms) |
 | `remove(url)` among 10,000 entries | 0.94 ms (2.1 ms) | 0.50 ms (1.3 ms) |
-| `clearAuthorized()` among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
+| `clearAuthorized()` among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0, and its sync since 0.2.1) | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
 
 The phone figures were measured before the slices of the repetitions were
 pooled: each is the median, over the repetitions, of the 99th percentile

@@ -1,6 +1,13 @@
 ## 0.2.1
 
-- Requires `net_cache` 0.2.1.
+This version fixes more cases in which an image of a user who had signed
+out (`NetImage.clearAuthorized`, `NetImage.clearAll`) was shown again,
+also at the next start of the app: see below and the CHANGELOG of
+`net_cache` 0.2.1. Most of them are in 0.2.0 and 0.1.0 too: move to this
+version.
+
+- Requires `net_cache` 0.2.1, and `http` 1.7.0 (see the CHANGELOG of
+  `net_cache` 0.2.1).
 - A cache of the app that opens the directory of a default cache that
   setting `NetImage.defaultCache` replaced can use it once the app has
   awaited the `close` of the cache it replaced: since `net_cache` 0.2.1

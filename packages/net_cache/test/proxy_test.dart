@@ -521,6 +521,35 @@ void main() {
   });
 
   group('HLS', () {
+    test('keeps keys away from the proxy in a playlist that a relative '
+        'redirect led to', () async {
+      // The URIs of the playlist are resolved against the URL the redirect
+      // led to. A relative one there (as the client of http 1.6.0 gave)
+      // left the key relative, and the player fetched it through the proxy.
+      origin.routes['/hls/start.m3u8'] = (request) async {
+        request.response
+          ..statusCode = 302
+          ..headers.set('location', 'main.m3u8?sig=1');
+      };
+      origin.text(
+        '/hls/main.m3u8',
+        [
+          '#EXTM3U',
+          '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x1',
+          '#EXTINF:4.0,',
+          'segment1.ts',
+          '',
+        ].join('\n'),
+      );
+      final url = proxy.urlFor(origin.base.resolve('/hls/start.m3u8'));
+      final (response, body) = await fetch(url);
+      expect(response.statusCode, 200);
+      final lines = utf8.decode(body).split('\n');
+      final prefix = 'http://127.0.0.1:${proxy.port}/${url.pathSegments[0]}/';
+      expect(lines[1], contains('URI="${origin.base}/hls/key.bin"'));
+      expect(lines[3], '${prefix}0/hls/segment1.ts');
+    });
+
     test('rewrites absolute URLs and keeps keys away from the proxy', () async {
       final other = Origin(host: 'localhost');
       await other.start();

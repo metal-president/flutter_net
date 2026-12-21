@@ -1,5 +1,14 @@
 ## 0.2.1
 
+This version fixes more cases in which what a user who had signed out
+(`clearAuthorized`, `clear`) left was returned again, also at the next
+start of the app: see Fixes. Most of them are in 0.2.0 and 0.1.0 too:
+move to this version. A subclass of `NetCache` that overrides `put`,
+`putStream` or `removeWhere` has to add their new parameter, and a store
+of your own that wraps another store, or implements `CacheStore`, has to
+pass on or add `beforeClear`, `clearsDone` and `clearedElsewhere` (see
+New).
+
 ### Fixes
 
 - A `DiskStore` that could not open its directory (it works in memory
@@ -299,6 +308,8 @@
   to it (with `AuthorizedStorage.memoryOnly` it is kept in memory only;
   with `AuthorizedStorage.none`, and in a shared cache, it is not stored,
   and the `CacheInfo` returned says so with `NotStoredReason.authorized`).
+  A subclass of `NetCache` that overrides `put` or `putStream` has to add
+  the parameter.
 - `NetCache.open()`, which starts opening the store before the first
   request (a `DiskStore` reads its index then), so that the first request
   waits less for it, or not at all once it is done. Without it, the store
@@ -365,8 +376,9 @@
   an authorized request for its key was stored meanwhile).
 - `clearAuthorized` with an `IndexedDbStore` reads the index of the
   database again before it removes (see Fixes): with 1,000 entries, this
-  took about 0.1 s in Chrome on the Linux VM of the README's Performance
-  section, and 0.8 s with 10,000, in slices.
+  took 93 to 127 ms (in Chrome 158, compiled to JavaScript, on the Linux
+  VM of the README's Performance section with nothing else running), and
+  787 to 863 ms with 10,000, in slices.
 - During `clearAuthorized` and `clear`, requests, `peek`, `contains`,
   `entries` and `storedHeaders` wait for the removal before they read the
   store (see Fixes), for `responseTimeout` + `idleTimeout` at most: with a
@@ -476,6 +488,15 @@
 
 ### Changes
 
+- Requires `http` 1.7.0 or later. With 1.6.0, the client of `http` on
+  the VM, mobile and desktop gave a relative URL as that of a response
+  after a relative redirect: `NetCacheProxy` then left the URIs of an
+  HLS playlist reached that way as they were, so that the player fetched
+  its keys through the proxy, which stored them (keys are not meant to
+  pass through it). And a response that the cache cancelled before it
+  read its body (a `206` or `416` that does not continue a part, a
+  response whose readers all left as it arrived) kept its connection
+  open.
 - A `DiskStore` opens in less time: it reads its index and the parts of
   interrupted downloads while it writes its owner file, makes its
   directories and deletes what earlier runs left, and it no longer deletes
