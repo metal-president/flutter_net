@@ -497,10 +497,12 @@ New).
   read its body (a `206` or `416` that does not continue a part, a
   response whose readers all left as it arrived) kept its connection
   open.
-- Requires `http_parser` 4.1.2 or later. With an earlier version, the
-  parse of the `Content-Type` of a response (when the cache stores it, or
-  writes its body to a file for `getFile`) could take seconds or longer
-  for a crafted value.
+- Requires `http_parser` 4.1.3 or later. Before 4.1.2, the parse of the
+  `Content-Type` of each response that the cache receives (stored or not,
+  also for `getFile`) could take seconds or longer for a crafted value.
+  Before 4.1.3, `post`, when it sets the charset of a `Content-Type` that
+  it was given, could send that header in a wrong form (with a quoted
+  value that holds a backslash, or an empty one).
 - A `DiskStore` opens in less time: it reads its index and the parts of
   interrupted downloads while it writes its owner file, makes its
   directories and deletes what earlier runs left, and it no longer deletes

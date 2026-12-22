@@ -16,7 +16,10 @@ resolution: workspace
 dependencies:
   crypto: ^3.0.6
   http: ^1.7.0
-  http_parser: ^4.1.2
+  # Used through http, which exports its MediaType and writes headers with
+  # it. 4.1.2 parses quoted values without backtracking; 4.1.3 writes them
+  # in the right form.
+  http_parser: ^4.1.3
   meta: ^1.16.0
   web: ^1.1.0
 

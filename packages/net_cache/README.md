@@ -862,9 +862,10 @@ the end plays again without the network.
   are resolved against that URL, not against the one that the redirect
   led to. When the redirect of a playlist that you pass to `urlFor` leads
   to another folder or host, pass the URL that the redirect leads to
-  instead, with only the headers that its host should get. A playlist
-  that another playlist names cannot be helped this way: from the cache,
-  its URLs are asked for at the wrong place (most often with a 404).
+  instead, with only the headers that its host should get. When a
+  playlist that another playlist names is redirected that way, this does
+  not help: from the cache, its URLs are asked for at the wrong place
+  (most often with a 404).
 - **Other formats.** DASH and other manifests are not rewritten: their
   relative URLs go through the proxy, but absolute URLs go to the server
   directly and are not cached. DRM license requests do not go through the

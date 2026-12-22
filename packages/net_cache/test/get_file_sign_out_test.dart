@@ -603,6 +603,7 @@ void main() {
     for (final lifetime in [
       const Duration(days: 100000000),
       const Duration(microseconds: 0x7fffffffffffffff),
+      const Duration(microseconds: -0x8000000000000000),
     ]) {
       test('of an authorized request, with a lifetime past the range of '
           'DateTime ($lifetime), is returned, noted, and deleted by '
@@ -624,6 +625,119 @@ void main() {
         expect(h.errors, isEmpty);
       });
     }
+
+    for (final lifetime in [
+      const Duration(days: 100000000),
+      const Duration(microseconds: 0x7fffffffffffffff),
+    ]) {
+      test('of an authorized request, with a lifetime past the range of '
+          'DateTime ($lifetime), stays noted when a later getFile looks for '
+          'files whose lifetime passed', () async {
+        final h = harness();
+        h.respond(200, body: 'of A', headers: _noStore);
+        final mine = await h.cache.getFile(
+          uri,
+          headers: _credentials,
+          temporaryFileLifetime: lifetime,
+        );
+        h.clock.advance(const Duration(days: 3650));
+        final other = Uri.parse('$url/other');
+        h.respond(200, body: 'public', headers: _noStore, path: '$other');
+        final public = await h.cache.getFile(
+          other,
+          temporaryFileLifetime: hour,
+        );
+        expect(mine.file.existsSync(), isTrue);
+        expect(debugReturnedFiles(h.cache), 2);
+
+        await h.cache.clearAuthorized();
+
+        expect(mine.file.existsSync(), isFalse);
+        expect(public.file.existsSync(), isTrue);
+        expect(debugReturnedFiles(h.cache), 1);
+        expect(h.errors, isEmpty);
+        public.release();
+      });
+    }
+
+    // The clock has microseconds, which DateTime.add counts: lifetimes
+    // within 2 ms of either end of the range of DateTime, where the end
+    // of the lifetime is just in or just out of it.
+    const maxMicroseconds = 8640000000000000000;
+    for (final (end, clock, now) in [
+      ('last', '', DateTime.fromMicrosecondsSinceEpoch(1767225600000999)),
+      ('first', '', DateTime.fromMicrosecondsSinceEpoch(999)),
+      (
+        'first',
+        ', with a clock before 1970',
+        DateTime.fromMicrosecondsSinceEpoch(-1001),
+      ),
+      (
+        'first',
+        ', with a clock on a whole millisecond',
+        DateTime.fromMicrosecondsSinceEpoch(-2000),
+      ),
+    ]) {
+      test('of an authorized request, with a lifetime that ends near the '
+          '$end time of DateTime$clock, is returned, noted, and deleted by '
+          'clearAuthorized', () async {
+        final h = harness(store: MemoryStore());
+        h.clock.set(now.toUtc());
+        h.respond(200, body: 'of A', headers: _noStore);
+        final edge = end == 'last' ? maxMicroseconds : -maxMicroseconds;
+        final files = <CachedFile>[];
+        for (final offset in [
+          -2001, -2000, -1999, -1001, -1000, -999, -1, 0, //
+          1, 999, 1000, 1001, 1999, 2000, 2001,
+        ]) {
+          final lifetime = Duration(
+            microseconds: edge - now.microsecondsSinceEpoch + offset,
+          );
+          files.add(
+            await h.cache.getFile(
+              uri,
+              headers: _credentials,
+              temporaryFileLifetime: lifetime,
+            ),
+          );
+          expect(debugReturnedFiles(h.cache), files.length);
+        }
+
+        await h.cache.clearAuthorized();
+
+        for (final file in files) {
+          expect(file.file.existsSync(), isFalse);
+        }
+        expect(debugReturnedFiles(h.cache), 0);
+        expect(h.errors, isEmpty);
+      });
+    }
+
+    test(
+      'of an authorized request, kept from deletion, and a copy of it '
+      'with another extension, are both deleted by clearAuthorized',
+      () async {
+        final h = harness();
+        h.respond(200, body: 'of A', headers: lasting);
+        final stored = await h.cache.getFile(uri, headers: _credentials);
+        // The copy is the first temporary file: its getFile looks for the
+        // temporary files whose lifetime passed, and leaves the note of the
+        // stored file, which has no lifetime.
+        final copy = await h.cache.getFile(
+          uri,
+          headers: _credentials,
+          extension: 'mov',
+        );
+        expect(stored.isTemporary, isFalse);
+        expect(copy.isTemporary, isTrue);
+
+        await h.cache.clearAuthorized();
+
+        expect(stored.file.existsSync(), isFalse);
+        expect(copy.file.existsSync(), isFalse);
+        expect(h.errors, isEmpty);
+      },
+    );
 
     test('is not noted when a clock set back comes before the last look: '
         'the next getFile that writes one looks again', () async {

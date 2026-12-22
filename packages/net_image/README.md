@@ -507,7 +507,9 @@ The default disk cache has no `cipher`: after
 their query) of the images that it removed, without the images, until it
 writes that file anew (`NetImage.clearAll()` does). See
 [More about the call](https://pub.dev/packages/net_cache#more-about-the-call)
-in the `net_cache` README.
+in the `net_cache` README. To keep the URLs out of that file, set
+`NetImage.defaultCache` to a cache whose store has a `cipher` (Store
+encryption in [Caching](#caching)).
 
 `NetImage.evict`, `refresh` and `put` are for one image that changed, and
 are no sign-out by themselves: they load the widgets showing it again at
@@ -925,8 +927,9 @@ stays stored, since another download would give the same result.
 `package:net_image/testing.dart` replaces the network and every cache with
 one line. Decoding needs real time, which widget tests do not give by
 default, so let it run with `tester.runAsync` (the example uses
-`material_ui`, as apps that `flutter create` makes do; an app without it
-adds it with `flutter pub add material_ui`):
+[`material_ui`](https://pub.dev/packages/material_ui), as apps that
+`flutter create` makes do; an app without it adds it with
+`flutter pub add material_ui`):
 
 <!-- no-check -->
 ```dart

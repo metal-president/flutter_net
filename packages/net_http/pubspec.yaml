@@ -31,6 +31,8 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.7.0
+  # Not imported: cupertino_http uses it. In 9.6.4, the debug checks of some
+  # objects no longer fail on the iOS simulator.
   objective_c: ^9.6.4
 
 dev_dependencies:
