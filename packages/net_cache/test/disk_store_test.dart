@@ -1594,6 +1594,10 @@ void main() {
       onLog: (record) => logs.add(record.message),
     );
     addTearDown(s.close);
+    // Stops the deletion of the files that no entry names, which the
+    // store starts when it opens, so that it deletes none of the files of
+    // another store below (a slow machine may still be listing then).
+    await s.clear();
     await _storeTestEntry(s, 'one', DateTime.utc(2026));
     await s.flush();
     // The file is there and cannot be read: a directory has its name. A
@@ -1648,6 +1652,11 @@ void main() {
       logLevel: LogLevel.none,
     );
     addTearDown(s.close);
+    // The store deletes, in the background from its opening, the files
+    // that no entry names, and a clear stops that: stopped here, so that
+    // it deletes none of the files of the other store below (a slow
+    // machine may still be listing the directories then).
+    await s.clear();
     await _storeTestEntry(s, 'one', DateTime.utc(2026));
     await s.flush();
     final versionBefore = (await dataFiles()).single;
@@ -10025,6 +10034,10 @@ void main() {
       final errors = <Object>[];
       final s = store(errors: errors);
       addTearDown(s.close);
+      // Stops the deletion of the files that no entry names, which the
+      // store starts when it opens, so that it deletes none of the files
+      // that the other process writes below.
+      await s.clear();
       CacheEntry entryOf(
         String id,
         String body, {
