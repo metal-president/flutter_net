@@ -258,6 +258,62 @@ class _NetImageViewState extends State<NetImageView>
   /// Whether the user signed out and the image waits to be loaded again.
   bool _signedOut = false;
 
+  /// The counts of sign-outs and of the clears of its cache when the
+  /// widget got its fixed headers: when it was made, and again when they
+  /// changed (see [_headersOfBefore]).
+  late _SignOutMark _headersMark;
+
+  /// Whether the image is not loaded, for the headers of [_headersOfBefore].
+  bool _heldForSignOut = false;
+  bool _heldLogged = false;
+
+  /// Whether [provider] has fixed headers with credentials (see
+  /// [_SignOutMark.cacheOfCredentials]) that the widget got before a
+  /// sign-out (`NetImage.clearAuthorized`, `NetImage.clearAll`) started or
+  /// ended, or before a clear of its cache that the app or another tab
+  /// made ended (see [_SignOutMark]): they may be the credentials of the
+  /// user who signed out, and no load starts with them. Headers that the
+  /// widget gets afterwards load as usual.
+  bool _headersOfBefore(NetImageProvider provider) =>
+      _SignOutMark.cacheOfCredentials(provider) != null && _headersMark.passed;
+
+  /// Shows that the image is not loaded (see [_headersOfBefore]): the
+  /// `errorBuilder`, or the placeholder when there is none. Nothing of the
+  /// user who signed out is shown, and `onError` is not called: nothing
+  /// was loaded.
+  void _holdForSignOut() {
+    _key = null;
+    if (!_heldLogged) {
+      _heldLogged = true;
+      NetImageGlobals.log(
+        LogLevel.info,
+        'NetImage: ${widget.provider.cacheKey ?? widget.provider.url} is '
+        'not loaded: its fixed headers with credentials were given before '
+        'a sign-out. Give it the headers of the next user after the '
+        'sign-out, make it anew, or pass credentials with headersBuilder.',
+      );
+    }
+    _stopListening(_thumbStream, _thumbListener, _thumbKey);
+    _thumbStream = null;
+    _thumbKey = null;
+    _update(() {
+      _disposeInfo(_previous);
+      _previous = null;
+      _previousKey = null;
+      _disposeInfo(_thumb);
+      _thumb = null;
+      _heldForSignOut = true;
+      _error = NetImageCancelledException(
+        widget.provider.uri,
+        cause: heldForSignOut,
+      );
+      _progress = null;
+      _placeholderTimer?.cancel();
+      _placeholderTimer = null;
+      _fade.value = 1;
+    });
+  }
+
   @override
   void signedOut() {
     if (!mounted || _signedOut) return;
@@ -333,6 +389,12 @@ class _NetImageViewState extends State<NetImageView>
   // Lifecycle
 
   @override
+  void initState() {
+    super.initState();
+    _headersMark = _SignOutMark.of(widget.provider);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_stream == null && _error == null && !_signedOut) {
@@ -343,10 +405,21 @@ class _NetImageViewState extends State<NetImageView>
   @override
   void didUpdateWidget(NetImageView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // Other fixed headers are of after the sign-outs so far (see
+    // _headersOfBefore); a rebuild with the same ones is not.
+    // Compared with a copy: a map that the app changed in place counts.
+    final headersChanged = !mapEquals(
+      widget.provider.headers,
+      _headersMark.headers,
+    );
+    if (headersChanged) {
+      _headersMark = _SignOutMark.of(widget.provider);
+    }
     // After a sign-out the image is loaded by reloadAfterSignOut, with
     // the widget of that moment.
     if (_signedOut) return;
-    if (widget.provider != oldWidget.provider) {
+    if (widget.provider != oldWidget.provider ||
+        (headersChanged && _heldForSignOut)) {
       _keepOnError = false;
       _resolve(keepShown: widget.keepOldImageOnUrlChange);
     }
@@ -438,6 +511,7 @@ class _NetImageViewState extends State<NetImageView>
     _error = null;
     _progress = null;
     _htmlFallback = false;
+    _heldForSignOut = false;
   }
 
   void _resolve({required bool keepShown}) {
@@ -476,9 +550,14 @@ class _NetImageViewState extends State<NetImageView>
       _htmlFallback = true;
       return;
     }
+    if (_headersOfBefore(widget.provider)) {
+      _holdForSignOut();
+      return;
+    }
 
     _key = provider.keyFor(_configuration);
-    final stream = ScrollAwareImageProvider<NetImageKey>(
+    final stream = _HeldScrollAware(
+      this,
       context: _scrollContext,
       imageProvider: provider,
     ).resolve(_configuration);
@@ -540,7 +619,11 @@ class _NetImageViewState extends State<NetImageView>
     _thumbStream = null;
     _thumbKey = null;
     final thumbnail = widget.thumbnail;
-    if (thumbnail == null || thumbnail.imageKey == null) return;
+    if (thumbnail == null ||
+        thumbnail.imageKey == null ||
+        _headersOfBefore(thumbnail)) {
+      return;
+    }
     _thumbKey = thumbnail.keyFor(_configuration);
     final stream = thumbnail.resolve(_configuration);
     _thumbStream = stream;
@@ -860,6 +943,9 @@ class _NetImageViewState extends State<NetImageView>
 
   Widget _errorWidget(NetImageLoadException error) {
     final builder = widget.settings.errorBuilder;
+    if (builder == null && _heldForSignOut) {
+      return _placeholderOnly() ?? _sized(const SizedBox.shrink());
+    }
     return _sized(
       builder == null
           ? const _DefaultError()
@@ -1000,6 +1086,86 @@ class _NetImageViewState extends State<NetImageView>
       ..add(DiagnosticsProperty<NetImageProvider>('provider', widget.provider))
       ..add(EnumProperty<NetImageSource>('source', _source))
       ..add(DiagnosticsProperty<NetImageLoadException>('error', _error));
+  }
+}
+
+/// The counts of sign-outs and of the clears of a cache at one moment
+/// (those of `SignOutWatch`): fixed headers with credentials of that
+/// moment are of before a sign-out once one started or ended since, or a
+/// clear of [cache] that the app or another tab made ended since (see
+/// `NetImageRegistry.clearsOf`).
+final class _SignOutMark {
+  /// Notes the counts now, for [headers] sent through [cache].
+  _SignOutMark(Map<String, String>? headers, this.cache)
+    : headers = headers == null ? null : Map.of(headers),
+      _signOuts = NetImageRegistry.signOuts,
+      _clears = cache == null ? 0 : NetImageRegistry.clearsOf(cache);
+
+  /// Notes the counts now, for the fixed headers of [provider].
+  _SignOutMark.of(NetImageProvider provider)
+    : this(provider.headers, cacheOfCredentials(provider));
+
+  /// A copy of the headers.
+  final Map<String, String>? headers;
+
+  /// The cache of the headers, or null when they hold no credentials.
+  final NetCache? cache;
+  final int _signOuts;
+  final int _clears;
+
+  /// Whether a sign-out started or ended since, or a clear of [cache].
+  bool get passed {
+    final cache = this.cache;
+    return NetImageRegistry.signOuts != _signOuts ||
+        (cache != null && NetImageRegistry.clearsOf(cache) != _clears);
+  }
+
+  /// The cache of [provider] when its fixed headers hold credentials (as
+  /// its loads count them: the cache's `isAuthorized`), or null.
+  static NetCache? cacheOfCredentials(NetImageProvider provider) {
+    final headers = provider.headers;
+    if (headers == null) return null;
+    try {
+      final cache = NetImageGlobals.cacheFor(provider.cache, provider.mode);
+      return isAuthorizedRequest(cache, headers) ? cache : null;
+    } on Object {
+      // The load fails as it does without this test.
+      return null;
+    }
+  }
+}
+
+/// The `ScrollAwareImageProvider` of a view: a load that it defers while
+/// the list scrolls fast does not start once a sign-out or a clear passed
+/// since the resolve (see [_SignOutMark]), when the fixed headers of the
+/// provider hold credentials. The view shows that the image is not loaded.
+class _HeldScrollAware extends ScrollAwareImageProvider<NetImageKey> {
+  _HeldScrollAware(
+    this._view, {
+    required super.context,
+    required NetImageProvider super.imageProvider,
+  }) : _mark = _SignOutMark.of(imageProvider);
+
+  final _NetImageViewState _view;
+  final _SignOutMark _mark;
+
+  @override
+  void resolveStreamForKey(
+    ImageConfiguration configuration,
+    ImageStream stream,
+    NetImageKey key,
+    ImageErrorListener handleError,
+  ) {
+    if (stream.completer == null && _mark.cache != null && _mark.passed) {
+      // Only while the view still waits for this load: one that resolved
+      // again meanwhile (other headers, another URL) is not held.
+      if (_view.mounted && identical(_view._stream, stream)) {
+        _view._stream = null;
+        _view._holdForSignOut();
+      }
+      return;
+    }
+    super.resolveStreamForKey(configuration, stream, key, handleError);
   }
 }
 

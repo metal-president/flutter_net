@@ -202,6 +202,12 @@ class NetImage extends StatefulWidget {
 
   /// Request headers. They are not part of the cache key; a server that
   /// varies the image by a header says so with `Vary`.
+  ///
+  /// Pass credentials that change with the user with [headersBuilder]:
+  /// fixed headers with credentials that the widget got before a call of
+  /// [NetImage.clearAuthorized] or [NetImage.clearAll], or while it ran,
+  /// are not sent after the call, nor after a clear of its cache that the
+  /// app or another tab made (see [NetImage.clearAuthorized]).
   final Map<String, String>? headers;
 
   /// Returns request headers, called only when the network is needed.
@@ -863,11 +869,13 @@ class NetImage extends StatefulWidget {
   /// request: its response is not stored, and is given to nobody), and a
   /// [NetImage] of such an image that is made meanwhile stays on its
   /// placeholder until the call has ended (however long the caches take; with
-  /// calls that overlap, until all of them have ended). Images without headers
-  /// load as usual meanwhile, once their cache has removed the responses (a
-  /// request that starts during `NetCache.clearAuthorized` waits for that
-  /// before it reads the cache's store), except one with the same URL and size
-  /// as an image that waits: it shares that load, and waits with it. What [put]
+  /// calls that overlap, until all of them have ended; one with fixed
+  /// `headers` with credentials does not load then either, see below).
+  /// Images without headers load as usual meanwhile, once their cache has
+  /// removed the responses (a request that starts during
+  /// `NetCache.clearAuthorized` waits for that before it reads the cache's
+  /// store), except one with the same URL and size as an image that waits:
+  /// it shares that load, and waits with it. What [put]
   /// stored without the mark of an authorized request, and the call removes
   /// (see [put]), goes from the caches at the end of the call: a [NetImage]
   /// without headers that shows it meanwhile loads again then (a listener of a
@@ -881,14 +889,31 @@ class NetImage extends StatefulWidget {
   /// The [NetImage] widgets that show or load such an image, or have one
   /// as their thumbnail, show their placeholder from the call on. They
   /// load again after the first frame that follows the end of this call
-  /// (and of every other call of it in progress), with the headers that
-  /// the widget has by then and with what its `headersBuilder` returns
-  /// then: an app clears its credentials before the call, or right after
-  /// awaiting it, before it awaits anything else. A widget with fixed
-  /// `headers` that stays on screen loads again with the same headers
-  /// (pass credentials that change with the user with `headersBuilder`);
-  /// one whose nearest route is leaving (replaced or popped) does not load
+  /// (and of every other call of it in progress), with what their
+  /// `headersBuilder` returns then: an app clears its credentials before
+  /// the call, or right after awaiting it, before it awaits anything else.
+  /// One whose nearest route is leaving (replaced or popped) does not load
   /// again.
+  ///
+  /// A [NetImage] with fixed `headers` with credentials (those that its cache's
+  /// `isAuthorized` counts) that it got before the call, or while it ran, does
+  /// not load after the call, also when they are a key that all users share:
+  /// they may be the credentials of the user who signed out. The same holds
+  /// after a `clearAuthorized` or `clear` of its cache that does not go through
+  /// [NetImage] (the app's own, or a sign-out in another tab of the site). It
+  /// shows its `errorBuilder`, with a [NetImageCancelledException] (its
+  /// placeholder when it has none), shows nothing that it had before, and calls
+  /// no `onError`; its retry, [evict], [refresh] and a build with the same
+  /// headers load nothing. It loads as usual once it is built with other
+  /// headers (those of the next user, given after the call; with calls that
+  /// overlap, after the last one has ended), or made anew after the call: a
+  /// widget made after the call with the headers of the user who signed out
+  /// loads with them (an item of a list that scrolls into view, the `Hero` that
+  /// a flight back to a route builds anew), so change the screen right after
+  /// the call. A [NetImageProvider] used directly is not held so: a listener
+  /// that resolves it again after the call (a `DecorationImage` does when it is
+  /// painted) loads with its headers; pass credentials to it with its
+  /// `headersBuilder`.
   ///
   /// A load of such an image that started before this call gives its
   /// image to nobody. Another listener of the provider (an `Image`,
@@ -1232,6 +1257,11 @@ class NetImage extends StatefulWidget {
 }
 
 class _NetImageState extends State<NetImage> {
+  /// Keeps the state of the view (what it noted of the sign-outs, see
+  /// `NetImage.clearAuthorized`) when the widget changes between a
+  /// `LayoutBuilder` and none: the view is not made anew then.
+  final _viewKey = GlobalKey();
+
   NetImageDefaultsData get _data {
     final local = NetImageDefaults.maybeOf(context);
     final global = NetImageGlobals.defaults;
@@ -1420,6 +1450,7 @@ class _NetImageState extends State<NetImage> {
         : _providerFor(thumbnailUrl, data, resize);
     final blurHash = _blurHashPlaceholder();
     return NetImageView(
+      key: _viewKey,
       provider: provider,
       thumbnail: thumbnail,
       settings: ImageSettings(

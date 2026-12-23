@@ -25,7 +25,7 @@ export 'package:net_cache/net_cache.dart'
 
 export 'src/blur_hash.dart' show BlurHash, BlurHashPixels;
 export 'src/defaults.dart';
-export 'src/exceptions.dart' hide convertLoadError;
+export 'src/exceptions.dart' hide convertLoadError, heldForSignOut;
 export 'src/format.dart'
     show NetImageFormat, NetImageFormatOptions, ParsedNetImage;
 export 'src/provider.dart'

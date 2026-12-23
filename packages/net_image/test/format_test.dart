@@ -464,6 +464,11 @@ void main() {
     await load(tester);
     expect(vector, findsOneWidget);
     await completed(tester, NetImage.clearAuthorized());
+    // The headers of the next user (those of before the call are not sent
+    // again).
+    await tester.pumpWidget(
+      app(const NetImage(url, headers: {'authorization': 'Bearer b'})),
+    );
     await load(tester);
     expect(format.parses, 2);
     expect(format.parsed.first.disposed, isTrue);

@@ -510,12 +510,18 @@ void main() {
     final errors = <Object>[];
     var signIn = false;
     late StateSetter rebuild;
+    final user = ValueNotifier('Bearer a');
+    addTearDown(user.dispose);
     await tester.pumpWidget(
       app(
         Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const NetImage(url, headers: {'authorization': 'Bearer a'}),
+            ValueListenableBuilder<String>(
+              valueListenable: user,
+              builder: (context, value, _) =>
+                  NetImage(url, headers: {'authorization': value}),
+            ),
             // Another part of the tree, which builds on its own (another
             // route, for example).
             StatefulBuilder(
@@ -554,15 +560,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(errors, isEmpty);
     expect(tester.takeException(), isNull);
-    // Loaded again, once, with the same headers.
-    expect(sent, ['Bearer a', 'Bearer a']);
-    expect(widths(tester), [8]);
-    // And it is not left waiting: it loads again when asked to.
+    // Not loaded again with the fixed headers it had before the call.
+    expect(sent, ['Bearer a']);
+    expect(widths(tester), isEmpty);
+    // It is not left waiting: given the headers of the next user, it
+    // loads with them, and again when asked to.
+    user.value = 'Bearer b';
+    await load(tester);
+    await tester.pumpAndSettle();
+    expect(sent, ['Bearer a', 'Bearer b']);
+    expect(widths(tester), [16]);
     await completed(tester, NetImage.evict(url));
     await load(tester);
     await tester.pumpAndSettle();
-    expect(sent, ['Bearer a', 'Bearer a', 'Bearer a']);
-    expect(widths(tester), [8]);
+    expect(sent, ['Bearer a', 'Bearer b', 'Bearer b']);
+    expect(widths(tester), [16]);
   });
 
   testWidgets('clearAuthorized called during a build that is not part of a '
@@ -581,12 +593,18 @@ void main() {
     final errors = <Object>[];
     var signIn = false;
     late StateSetter rebuild;
+    final user = ValueNotifier('Bearer a');
+    addTearDown(user.dispose);
     await tester.pumpWidget(
       app(
         Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const NetImage(url, headers: {'authorization': 'Bearer a'}),
+            ValueListenableBuilder<String>(
+              valueListenable: user,
+              builder: (context, value, _) =>
+                  NetImage(url, headers: {'authorization': value}),
+            ),
             StatefulBuilder(
               builder: (context, setState) {
                 rebuild = setState;
@@ -617,13 +635,15 @@ void main() {
       isA<FlutterError>(),
     ], reason: 'what the call reported within 200 turns: $errors');
     expect(await stored(), 504);
-    // No sign-out is left in progress, and the next one works.
+    // No sign-out is left in progress, and the next one works: the widget,
+    // given the headers of the next user, loads with them.
     expect(NetImageRegistry.signingOut, isFalse);
     await completed(tester, NetImage.clearAuthorized());
+    user.value = 'Bearer b';
     await load(tester);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(widths(tester), [8]);
+    expect(widths(tester), [16]);
   });
 
   testWidgets('clearAll, with a cache of the app\'s own in use: headers '
@@ -950,9 +970,7 @@ void main() {
   testWidgets('a clearAll that throws (a closed cache) still lets the '
       'widgets load again', (tester) async {
     serve();
-    await tester.pumpWidget(
-      app(const NetImage(url, headers: {'authorization': 'Bearer a'})),
-    );
+    await tester.pumpWidget(app(NetImage(url, headersBuilder: tokenHeaders)));
     await load(tester);
     await tester.pumpAndSettle();
     expect(widths(tester), [8]);
@@ -1378,9 +1396,48 @@ void main() {
       });
     }
 
-    testWidgets('a widget of a route that stays loads again (a key that '
-        'all users share), also under a route that covers it, and a change '
-        'of its route afterwards loads nothing again', (tester) async {
+    for (final leave in ['pushReplacement', 'pop']) {
+      testWidgets('$leave: a widget with a headersBuilder is not loaded '
+          'again, also when the app clears its credentials only later', (
+        tester,
+      ) async {
+        serve();
+        final navigator = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(host(navigator));
+        unawaited(
+          navigator.currentState!.push(
+            page(NetImage(url, headersBuilder: tokenHeaders)),
+          ),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        // The screen changes right after the call; the token of the user
+        // who signed out is cleared only later.
+        await completed(
+          tester,
+          NetImage.clearAuthorized().then((_) {
+            final state = navigator.currentState!;
+            if (leave == 'pop') {
+              state.pop();
+            } else {
+              unawaited(state.pushReplacement(page(const SizedBox())));
+            }
+          }),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        token = 'none';
+        expect(sent, ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('a widget of a route that stays does not load again with '
+        'its fixed headers (also a key that all users share), also under a '
+        'route that covers it, nor when its route changes afterwards', (
+      tester,
+    ) async {
       serve();
       final navigator = GlobalKey<NavigatorState>();
       await tester.pumpWidget(host(navigator));
@@ -1394,20 +1451,21 @@ void main() {
       await completed(tester, NetImage.clearAuthorized());
       await load(tester);
       await tester.pumpAndSettle();
-      expect(sent, ['Bearer a', 'Bearer a']);
+      expect(sent, ['Bearer a']);
       // Its route comes to the top again, then is covered again: the
       // widget is built again, and loads nothing.
       navigator.currentState!.pop();
       await load(tester);
       await tester.pumpAndSettle();
-      expect(widths(tester), [8]);
+      expect(widths(tester), isEmpty);
       unawaited(navigator.currentState!.push(page(const SizedBox())));
       await load(tester);
       await tester.pumpAndSettle();
-      expect(sent, ['Bearer a', 'Bearer a']);
+      expect(sent, ['Bearer a']);
     });
 
-    testWidgets('a widget outside of the routes loads again', (tester) async {
+    testWidgets('a widget outside of the routes does not load again with '
+        'its fixed headers', (tester) async {
       serve();
       final navigator = GlobalKey<NavigatorState>();
       await tester.pumpWidget(host(navigator, beside: fixed('Bearer a')));
@@ -1423,8 +1481,8 @@ void main() {
       );
       await load(tester);
       await tester.pumpAndSettle();
-      expect(sent, ['Bearer a', 'Bearer a']);
-      expect(widths(tester), [8]);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
     });
   });
 
@@ -1685,23 +1743,20 @@ void main() {
     }
 
     testWidgets('a widget with fixed headers of an authorized request '
-        'shows its placeholder until the call ends, and loads then', (
-      tester,
-    ) async {
+        'shows its placeholder until the call ends, and does not load with '
+        'those headers then (they may be those of the user who signs out): '
+        'with the headers it gets afterwards', (tester) async {
       serve();
       slowCache();
+      Widget image(String user) => NetImage(
+        url,
+        cache: slow,
+        headers: {'authorization': user},
+        placeholder: const Text('PLACEHOLDER'),
+      );
       try {
         final signingOut = await heldCall(tester);
-        await tester.pumpWidget(
-          app(
-            NetImage(
-              url,
-              cache: slow,
-              headers: const {'authorization': 'Bearer a'},
-              placeholder: const Text('PLACEHOLDER'),
-            ),
-          ),
-        );
+        await tester.pumpWidget(app(image('Bearer a')));
         await load(tester);
         await tester.pump(const Duration(milliseconds: 200));
         expect(sent, isEmpty);
@@ -1711,9 +1766,14 @@ void main() {
         await completed(tester, signingOut);
         await load(tester);
         await tester.pumpAndSettle();
-        // With the headers that the widget has.
-        expect(sent, ['Bearer a']);
-        expect(widths(tester), [8]);
+        expect(sent, isEmpty);
+        expect(widths(tester), isEmpty);
+        expect(find.text('PLACEHOLDER'), findsOneWidget);
+        await tester.pumpWidget(app(image('Bearer b')));
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer b']);
+        expect(widths(tester), [16]);
       } finally {
         store.release();
         await load(tester);
@@ -2703,6 +2763,227 @@ void main() {
       await tester.pumpAndSettle();
       expect(sent, ['Bearer a', 'Bearer b']);
       expect(widths(tester), [16]);
+    });
+  });
+
+  group('fixed headers with credentials of before a sign-out:', () {
+    String item(int i) => 'https://example.com/list/$i.png';
+
+    testWidgets('a widget whose load a fast scroll deferred before the '
+        'call shows its errorBuilder after it, and loads nothing', (
+      tester,
+    ) async {
+      var afterCall = false;
+      final sentBefore = <int>{};
+      final sentAfter = <int>{};
+      final builtBefore = <int>{};
+      final errors = <NetImageLoadException>[];
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      for (var i = 0; i < 200; i++) {
+        images.network.on(item(i), (request) async {
+          final user = request.headers['authorization'];
+          if (user == 'Bearer a') (afterCall ? sentAfter : sentBefore).add(i);
+          return FakeResponse(200, body: ofA, headers: png);
+        });
+      }
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(400, 800)),
+            child: ListView.builder(
+              controller: controller,
+              itemCount: 200,
+              itemExtent: 50,
+              itemBuilder: (context, i) {
+                if (!afterCall) builtBefore.add(i);
+                return NetImage(
+                  item(i),
+                  key: ValueKey(i),
+                  width: 50,
+                  height: 50,
+                  headers: const {'authorization': 'Bearer a'},
+                  onError: errors.add,
+                  errorBuilder: (context, error, retry) =>
+                      Text('HELD', textDirection: TextDirection.ltr),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      controller.jumpTo(8000);
+      await load(tester);
+      await tester.pumpAndSettle();
+      builtBefore.clear();
+      sentBefore.clear();
+      // A fast fling toward the end: the items built meanwhile defer
+      // their loads (they are not told by the sign-out: nothing of theirs
+      // was requested yet).
+      await tester.fling(find.byType(ListView), const Offset(0, -600), 30000);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final deferred = builtBefore.difference(sentBefore);
+      expect(deferred, isNotEmpty);
+      afterCall = true;
+      await completed(tester, NetImage.clearAuthorized());
+      await tester.pumpAndSettle();
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sentAfter.intersection(builtBefore), isEmpty);
+      final shown = [
+        for (final i in deferred)
+          if (find.byKey(ValueKey(i)).evaluate().isNotEmpty) i,
+      ];
+      expect(shown, isNotEmpty);
+      for (final i in shown) {
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey(i)),
+            matching: find.text('HELD'),
+          ),
+          findsOneWidget,
+          reason: 'item $i',
+        );
+      }
+      expect(errors, isEmpty);
+    });
+
+    testWidgets('a load that a fast scroll deferred before the call does '
+        'not start after it, and the next user gets none of those images', (
+      tester,
+    ) async {
+      var afterCall = false;
+      final sentAfter = <int>{};
+      final builtBefore = <int>{};
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      for (var i = 0; i < 200; i++) {
+        images.network.on(item(i), (request) async {
+          final user = request.headers['authorization'];
+          if (afterCall && user == 'Bearer a') sentAfter.add(i);
+          return FakeResponse(
+            200,
+            body: user == 'Bearer a' ? ofA : ofB,
+            headers: png,
+          );
+        });
+      }
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(400, 800)),
+            child: ListView.builder(
+              controller: controller,
+              itemCount: 200,
+              itemExtent: 50,
+              itemBuilder: (context, i) {
+                if (!afterCall) builtBefore.add(i);
+                return NetImage(
+                  item(i),
+                  width: 50,
+                  height: 50,
+                  headers: const {'authorization': 'Bearer a'},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      // The user who signs out saw every image once: each is stored.
+      for (var offset = 0.0; offset <= 9200; offset += 400) {
+        controller.jumpTo(offset);
+        await load(tester);
+      }
+      controller.jumpTo(8000);
+      await load(tester);
+      await tester.pumpAndSettle();
+      // Nothing decoded is kept (after a memory warning, say): the items
+      // built during the fast scroll defer their loads.
+      PaintingBinding.instance.imageCache
+        ..clear()
+        ..clearLiveImages();
+      builtBefore.clear();
+      await tester.fling(find.byType(ListView), const Offset(0, -600), 30000);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(builtBefore, isNotEmpty);
+      afterCall = true;
+      await completed(tester, NetImage.clearAuthorized());
+      await tester.pumpAndSettle();
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sentAfter.intersection(builtBefore), isEmpty);
+      // The next user, on a screen of their own.
+      await tester.pumpWidget(const SizedBox());
+      for (final i in builtBefore) {
+        await tester.pumpWidget(
+          app(
+            NetImage(
+              item(i),
+              key: ValueKey(i),
+              width: 50,
+              height: 50,
+              headers: const {'authorization': 'Bearer b'},
+            ),
+          ),
+        );
+        await load(tester);
+        expect(widths(tester), [16], reason: 'item $i');
+      }
+    });
+
+    group('a clear of their cache that the app makes:', () {
+      late NetCache own;
+      setUp(() {
+        NetImage.debugOverride = null;
+        own = NetCache(
+          store: MemoryStore(),
+          client: images.network,
+          logLevel: LogLevel.none,
+        );
+        addTearDown(own.close);
+      });
+
+      for (final clear in ['clearAuthorized', 'clear']) {
+        testWidgets('$clear: they load nothing after it; those of the next '
+            'user load', (tester) async {
+          serve();
+          var user = 'Bearer a';
+          late StateSetter rebuild;
+          await tester.pumpWidget(
+            app(
+              StatefulBuilder(
+                builder: (context, setState) {
+                  rebuild = setState;
+                  return NetImage(
+                    url,
+                    cache: own,
+                    headers: {'authorization': user},
+                  );
+                },
+              ),
+            ),
+          );
+          await load(tester);
+          await tester.pumpAndSettle();
+          expect(sent, ['Bearer a']);
+          await completed(
+            tester,
+            clear == 'clear' ? own.clear() : own.clearAuthorized(),
+          );
+          await load(tester);
+          await tester.pumpAndSettle();
+          expect(sent, ['Bearer a']);
+          rebuild(() => user = 'Bearer b');
+          await load(tester);
+          await tester.pumpAndSettle();
+          expect(sent, ['Bearer a', 'Bearer b']);
+          expect(widths(tester), [16]);
+        });
+      }
     });
   });
 }

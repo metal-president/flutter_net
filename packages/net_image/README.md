@@ -302,7 +302,9 @@ Images loaded with an `Authorization` or `Cookie` header are stored and
 marked. When the user signs out or switches accounts, call
 `NetImage.clearAuthorized()`, so that the next user is not shown the
 previous user's images (this section lists the limits). Clear or replace
-the credentials first, then call it, then change the screen:
+the credentials first, then remove what you remove yourself, then call
+it, and change the screen right after it, with nothing awaited in
+between:
 
 ```dart
 import 'package:net_image/net_image.dart';
@@ -318,14 +320,20 @@ final avatar = NetImage(
   headersBuilder: authHeaders,
 );
 
+// The cache of the app's own requests (no images), if it has one.
+final api = NetCache();
+
 Future<void> signOut() async {
   // 1. The credentials: cleared, or replaced by those of the next user.
   token = null;
-  // 2. The stored and decoded images of the user who signed out.
+  // 2. What you remove yourself: an image that NetImage.put stored for
+  //    that user before any request with credentials (see below), and
+  //    the responses of your own requests.
+  await NetImage.evict('https://example.com/me/avatar.png');
+  await api.clearAuthorized();
+  // 3. The stored and decoded images of the user who signed out: last.
   await NetImage.clearAuthorized();
-  //    For an image that NetImage.put stored for that user before any
-  //    request with credentials (see below): NetImage.evict(url) as well.
-  // 3. The screen of the next user.
+  // 4. The screen of the next user, right away.
 }
 ```
 
@@ -333,18 +341,20 @@ When `onCacheError` gets an error whose `incompleteClear` is set, the
 sign-out could not remove everything: see
 [When a sign-out cannot remove everything](#when-a-sign-out-cannot-remove-everything).
 
-- **Pass credentials that change with the user with `headersBuilder`.**
-  Use fixed `headers` for what does not change with the user (a key that
-  all users of the app share). Headers that a custom `client` adds itself
-  are not seen by the cache, so `clearAuthorized()` would not find those
-  images.
+- **Pass credentials that change with the user with `headersBuilder`,
+  never in fixed `headers`.** A widget does not send the fixed `headers`
+  with credentials that it got before the call (or while it ran) after
+  the call, also when they are a key that all users of the app share: see
+  below. Headers that a custom `client` adds itself are not seen by the
+  cache, so `clearAuthorized()` would not find those images.
 - The sign-out lasts from the call to its end. An image with a
   `headersBuilder`, or with `headers` of an authorized request, that
   starts to load in between sends nothing and does not call its
   `headersBuilder`: no load that starts during the call sends the
   credentials of the user who signs out. A `NetImage` of such an image
   that is made meanwhile stays on its placeholder until the call has
-  ended (also one whose `headersBuilder` returns no credentials; images
+  ended (one with fixed `headers` with credentials does not load then
+  either; also one whose `headersBuilder` returns no credentials; images
   without headers load as usual, once their cache has removed the
   responses, except one with the same URL and size as an image that
   waits, which shares that load and waits with it), and
@@ -355,46 +365,71 @@ sign-out could not remove everything: see
   loads again once the call has ended (a listener of a `NetImageProvider`
   used directly keeps what it got).
 - The `NetImage` widgets that show or load an image of the user who signs
-  out show their placeholder from the call on. All of these load again
-  after the first frame that follows the end of `clearAuthorized()`, with
-  what their `headersBuilder` returns then (and with the `headers` that
-  the widget has by then).
+  out show their placeholder from the call on. They load again after the
+  first frame that follows the end of `clearAuthorized()`, with what their
+  `headersBuilder` returns then; not those with fixed `headers` with
+  credentials of before the end of the call (see below).
 - A widget of the user who signed out that is still on screen then loads
-  without credentials, when the app cleared them, and may show the error
-  of that load (a 401 or a 403): change the screen right after the call
-  (to the sign-in screen, for example). When the user switches accounts,
-  give the credentials of the next user before the call instead: the
-  widget then loads the image of the next user. A widget or a provider
-  that may send credentials (it has a `headersBuilder`, or `headers` with
-  credentials) does not join a load of the same image whose
-  `headersBuilder` returned none: the screen of the next user, made while
-  such a load is in progress, loads with its own headers and does not get
-  that error (not with a `NetImageProvider` inside a `ResizeImage`: use
-  `resize:` of the provider instead). One made while the
-  `headersBuilder` of that load has not returned yet (it waits to read a
-  token, for example) shares that load, and may get its error.
+  without credentials, when the app cleared them, and may show the error of
+  that load (a 401 or a 403): change the screen right after the call (to the
+  sign-in screen, for example). When the user switches accounts, give the
+  credentials of the next user before the call instead: the widget then
+  loads the image of the next user (a widget with fixed `headers` gets those
+  of the next user after the call, see below). A widget or a provider that
+  may send credentials (it has a `headersBuilder`, or `headers` with
+  credentials) does not join a load of the same image whose `headersBuilder`
+  returned none: the screen of the next user, made while such a load is in
+  progress, loads with its own headers and does not get that error (not with
+  a `NetImageProvider` inside a `ResizeImage`: use `resize:` of the provider
+  instead). One made while the `headersBuilder` of that load has not
+  returned yet (it waits to read a token, for example) shares that load, and
+  may get its error.
 - So an app that clears its credentials right after
   `await NetImage.clearAuthorized()`, before it awaits anything else, is
   safe too. One that awaits something else in between (a request to its
-  server, for example) is not: its widgets load again with the old
-  credentials, and that image is stored and shown again. Clear the
-  credentials first.
-- A widget with fixed `headers` loads again with those headers: right for
-  a key of the app, wrong for the credentials of one user. A widget whose
-  nearest route is leaving (it was replaced or popped; it is on screen
-  only while the transition runs) does not load again. That does not
-  cover a widget that stays on screen, a screen that is changed without
-  a route (an `AnimatedSwitcher`, for example), a widget in a route of a
-  nested `Navigator` (tabs, a shell) when the screen around that
-  navigator leaves, or a widget of the leaving screen that is built only
-  after the sign-out: there, fixed `headers` of one user
-  fetch that user's image once more after the sign-out. A `cacheKey` for
-  each user keeps that image from being shown to the next user, but it is
-  still fetched and stored. Only `headersBuilder` avoids both.
+  server, for example) is not: its widgets with a `headersBuilder` load
+  again with the old credentials, and that image is stored and shown
+  again. Clear the credentials first.
+- A widget with fixed `headers` with credentials (what the cache's
+  `isAuthorized` counts: by default an `Authorization` or `Cookie` header)
+  that it got before the end of the call does not load after the call: they
+  may be the credentials of the user who signed out. The same holds after a
+  clear of its cache that does not go through `NetImage` (the app's own
+  `clearAuthorized` or `clear` of that cache, or a sign-out in another tab
+  of the site, see [Signing out on the web](#signing-out-on-the-web)). It
+  shows its `errorBuilder`, with a `NetImageCancelledException` (its
+  placeholder when it has none), shows nothing that it had before, and calls
+  no `onError`. Its retry, `evict`, `refresh` and a build with the same
+  headers load nothing. It loads as usual once it is built with other
+  headers, or made anew after the call: so a widget made after the call with
+  the fixed headers of the user who signed out loads with them (an item of a
+  list that scrolls into view, a widget built while the route leaves, the
+  `Hero` of the route below when the route above is popped with a flight:
+  the copy that flies, and the hero once it has landed), and headers that
+  change at each build (a timestamp, a signature) are other headers. Change
+  the screen right after the call. With calls that overlap, headers given
+  before the last one has ended do not load either. That holds for a key
+  that all users of the app share as well: a widget that stays on screen
+  through a sign-out (outside the routes, around a nested `Navigator`, in a
+  route under the sign-in screen, but not its `Hero`, which a flight back to
+  it builds anew) shows its `errorBuilder` until it gets other headers or is
+  made anew; pass such a key with `headersBuilder` to have it load again.
+  When the user switches accounts on the same screen, give a widget with
+  fixed `headers` those of the next user after
+  `await NetImage.clearAuthorized()`: headers that it gets before the end of
+  the call do not load. A widget whose nearest route is leaving (it was
+  replaced or popped; it is on screen only while the transition runs) does
+  not load again in any case.
+- A `NetImageProvider` used directly (an `Image`, a `DecorationImage`,
+  `CircleAvatar.backgroundImage`) is not held so: a listener that resolves
+  it again after the call (a `DecorationImage` does when it is painted)
+  loads with its fixed `headers`. Pass credentials to it with its
+  `headersBuilder`, or make it anew with the headers of the next user.
 - Apart from a sign-out, a widget that is only built again with other
   `headers` at the same place does not load again, since headers are not
-  part of what identifies an image: give it a `key` that changes with the
-  user, or give each user's images a `cacheKey` of their own.
+  part of what identifies an image (except one that does not load for its
+  `headers` of before a sign-out, above): give it a `key` that changes
+  with the user, or give each user's images a `cacheKey` of their own.
 - A sign-out empties Flutter's `ImageCache`: every decoded image that it
   keeps, of this package or not (assets too), is decoded again when it is
   needed next. The images that widgets show stay on screen. (With an
@@ -438,21 +473,22 @@ sign-out could not remove everything: see
   that way is written before the call returns, unless the store can
   neither write its index nor delete the files (see `clearAuthorized` of
   `NetCache`).
-- That leaves the images that the app stores with `NetImage.put` for a
-  user before any request with credentials for their URL, and that no
-  such widget loaded since the app started: `NetImage` keeps that record
-  in memory only, so a load before the app started again does not count,
-  nor does one that finds the image decoded, or shares the load of a
-  widget without credentials. Remove them when that user signs out: with
-  `NetImage.evict` (with `cache:` for an image in a cache of your own),
-  right after `clearAuthorized()`, once the credentials are replaced. A
-  widget that still shows the image loads it again then, with what its
-  `headersBuilder` returns at that time, and goes on showing it until
-  the new image or an error arrives, or until its placeholder shows
-  (after `placeholderDelay`). Or give each user's images a `cacheKey` of
-  their own. `evict` leaves the write of the removal to the store
-  (within a second with the default disk cache); `flush()` on the cache
-  writes it at once.
+- That leaves the images that the app stores with `NetImage.put` for a user
+  before any request with credentials for their URL, and that no such widget
+  loaded since the app started: `NetImage` keeps that record in memory only,
+  so a load before the app started again does not count, nor does one that
+  finds the image decoded, or shares the load of a widget without
+  credentials. Remove them when that user signs out: with `NetImage.evict`
+  (with `cache:` for an image in a cache of your own), once the credentials
+  are replaced, and before `clearAuthorized()` (as in the example above). A
+  widget that still shows the image loads it again then, with the headers
+  that it has at that time (what its `headersBuilder` returns then), and
+  goes on showing it until the new image or an error arrives, or until its
+  placeholder shows (after `placeholderDelay`). What a widget with
+  credentials loads so counts for the call that follows, which removes it.
+  Or give each user's images a `cacheKey` of their own. `evict` leaves the
+  write of the removal to the store (within a second with the default disk
+  cache); `flush()` on the cache writes it at once.
 
 Decoded images are kept by URL (or `cacheKey`), not by headers: widgets
 that show the same URL at the same time share one image. An app that
@@ -486,9 +522,10 @@ Clear such a cache through `NetImage` (`clearAuthorized(cache: ...)`,
 `clearAll(cache: ...)`), not with its own `clearAuthorized`: that one
 does not remove what `NetImage.put` stored under the URLs that were
 loaded with credentials. (After its own `clear` or `clearAuthorized`,
-`NetImage` drops the decoded images once the cache has removed, and an
+`NetImage` drops the decoded images once the cache has removed, an
 image of an authorized request that was loading then is shown to
-nobody.)
+nobody, and a widget with fixed `headers` with credentials of before
+does not load again, as after a sign-out.)
 
 `NetImage.clearAll()` does the same for the images of authorized
 requests, also in those other caches, besides removing every other image
@@ -513,7 +550,8 @@ encryption in [Caching](#caching)).
 
 `NetImage.evict`, `refresh` and `put` are for one image that changed, and
 are no sign-out by themselves: they load the widgets showing it again at
-once, with the headers they have.
+once, with the headers they have (not one that does not load for its fixed
+`headers` of before a sign-out, see above).
 
 ### When a sign-out cannot remove everything
 
@@ -635,12 +673,13 @@ import 'package:net_image/net_image.dart';
 /// The URLs of the images that the app stores with put for the user.
 List<String> imagesPutForUser() => ['https://example.com/me/avatar.png'];
 
-/// In each tab, when the user signs out (in this tab or in another one).
+/// In each tab, when the user signs out (in this tab or in another one),
+/// once the credentials are cleared.
 Future<void> signedOut() async {
-  await NetImage.clearAuthorized();
   for (final url in imagesPutForUser()) {
     await NetImage.evict(url);
   }
+  await NetImage.clearAuthorized();
 }
 ```
 
@@ -652,7 +691,8 @@ reaches a tab (or where the browser gives no `BroadcastChannel`), it can
 still show what it holds in memory. The same happens in a tab whose app
 calls `clearAuthorized` or `clear` itself on a cache that images load
 through, instead of `NetImage.clearAuthorized()` or
-`NetImage.clearAll()`.
+`NetImage.clearAll()`. In both, a widget with fixed `headers` with
+credentials of before that removal does not load again (see above).
 
 An image that the browser shows itself (an `<img>` element: see
 [On the web](#on-the-web)) is fetched by the browser, with its cookies

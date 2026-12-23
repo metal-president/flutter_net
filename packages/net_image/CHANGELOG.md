@@ -8,6 +8,31 @@ version.
 
 - Requires `net_cache` 0.2.1, and `http` 1.7.0 (see the CHANGELOG of
   `net_cache` 0.2.1).
+- A `NetImage` with fixed `headers` with credentials (those that its cache's
+  `isAuthorized` counts) that it got before the end of a
+  `NetImage.clearAuthorized` or `NetImage.clearAll` no longer loads after
+  the call, nor after a `clearAuthorized` or `clear` that the app or another
+  tab of the site made of its cache: it shows its `errorBuilder`, with a
+  `NetImageCancelledException` (its placeholder when it has none), shows
+  nothing that it had before, calls no `onError`, and loads once it is built
+  with other headers or made anew. Before (also in 0.2.0), such a widget
+  that was still on screen after the call, for example while the app awaited
+  `NetImage.evict` before it changed the screen, as the README showed,
+  fetched the images of the user who signed out again with that user's
+  credentials: they were stored, and the widgets of the next user with the
+  same URLs showed them (when the server sent no `Vary: Authorization`),
+  also after the app started again. The example of "Signing out" in the
+  README now removes what the app removes itself (`NetImage.evict`, the
+  app's own caches) before the call, and changes the screen right after it.
+- Code that passes credentials in fixed `headers` of a `NetImage` that
+  stays on screen through a sign-out, also a key that all users of the
+  app share: that widget no longer loads again after the call with the
+  same headers, and shows its `errorBuilder` until it gets other headers
+  or is made anew. Pass such headers with `headersBuilder`. When the user
+  switches accounts on the same screen, give such a widget the headers of
+  the next user after the call returns: headers that it gets before the
+  end of the call do not load. A `NetImageProvider` used directly is not
+  held so (see "Signing out" in the README).
 - A cache of the app that opens the directory of a default cache that
   setting `NetImage.defaultCache` replaced can use it once the app has
   awaited the `close` of the cache it replaced: since `net_cache` 0.2.1

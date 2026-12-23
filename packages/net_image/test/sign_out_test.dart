@@ -548,11 +548,18 @@ void main() {
           await tester.pumpAndSettle();
           expect(widths(tester), [8]);
           await signOut(tester);
+          // Fixed headers: the app gives the widget those of the next user
+          // after the call (those it had before are not sent again).
+          if (!builder) {
+            await tester.pumpWidget(
+              app(const NetImage(url, headers: {'authorization': 'Bearer b'})),
+            );
+          }
           await load(tester);
           await tester.pumpAndSettle();
-          // With the headers of the widget: those of the builder changed.
-          expect(sent, ['Bearer a', if (builder) 'Bearer b' else 'Bearer a']);
-          expect(widths(tester), [if (builder) 16 else 8]);
+          // With the headers of the next user.
+          expect(sent, ['Bearer a', 'Bearer b']);
+          expect(widths(tester), [16]);
         });
       }
     }
@@ -1088,19 +1095,348 @@ void main() {
       expect(PaintingBinding.instance.imageCache.currentSize, 0);
     });
 
-    testWidgets('credentials that do not change (a key of the app) load '
-        'the image again, and it is shown as before', (tester) async {
+    testWidgets('fixed headers with credentials that a widget had before '
+        'the call are not sent again, also a key of the app: the widget '
+        'shows its errorBuilder, calls no onError, and loads once it gets '
+        'other headers (a widget made anew loads with any)', (tester) async {
       serve();
+      final errors = <NetImageLoadException>[];
+      final shown = <NetImageLoadException>[];
+      late VoidCallback retry;
+      var loads = 0;
+      Widget image(String user) => NetImage(
+        url,
+        headers: {'authorization': user},
+        onError: errors.add,
+        onLoad: (_) => loads++,
+        errorBuilder: (context, error, again) {
+          shown.add(error);
+          retry = again;
+          return const Text('ERROR');
+        },
+      );
+      await tester.pumpWidget(app(image('Bearer a')));
+      await load(tester);
+      await tester.pumpAndSettle();
+      await completed(tester, NetImage.clearAuthorized());
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      expect(find.text('ERROR'), findsOneWidget);
+      expect(shown.last, isA<NetImageCancelledException>());
+      // Trying again with the same headers loads nothing; another
+      // cancellation is worth trying again.
+      expect(shown.last.isTransient, isFalse);
+      expect(NetImageCancelledException(Uri.parse(url)).isTransient, isTrue);
+      expect(errors, isEmpty);
+      // Not by its retry, an eviction, a hot reload, or a build with the
+      // same headers in another map.
+      retry();
+      await completed(tester, NetImage.evict(url));
+      unawaited(tester.binding.reassembleApplication());
+      await tester.pumpWidget(app(image('Bearer a')));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      expect(errors, isEmpty);
+      // Other headers load as usual, and from then on, the widget is as
+      // any other: other headers alone do not load it again.
+      await tester.pumpWidget(app(image('Bearer b')));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a', 'Bearer b']);
+      expect(widths(tester), [16]);
+      final loadsWithB = loads;
+      await tester.pumpWidget(app(image('Bearer c')));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a', 'Bearer b']);
+      expect(loads, loadsWithB);
+      expect(widths(tester), [16]);
+      // A widget made after a sign-out loads with the headers it gets.
+      await completed(tester, NetImage.clearAuthorized());
+      await tester.pumpWidget(app(const SizedBox()));
+      await tester.pumpWidget(app(image('Bearer a')));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a', 'Bearer b', 'Bearer a']);
+      expect(widths(tester), [8]);
+      expect(errors, isEmpty);
+    });
+
+    testWidgets('without an errorBuilder, such a widget shows its '
+        'placeholder, and nothing of the user who signed out', (tester) async {
+      serve();
+      Widget image() => const NetImage(
+        url,
+        headers: {'authorization': 'Bearer a'},
+        placeholder: Text('PLACEHOLDER'),
+      );
+      await tester.pumpWidget(app(image()));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(widths(tester), [8]);
+      await completed(tester, NetImage.clearAuthorized());
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      expect(find.text('PLACEHOLDER'), findsOneWidget);
+    });
+
+    for (final method in ['clearAll', 'clearAuthorized with cache']) {
+      testWidgets('$method counts as a sign-out for such a widget too', (
+        tester,
+      ) async {
+        serve();
+        await tester.pumpWidget(
+          app(const NetImage(url, headers: {'authorization': 'Bearer a'})),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        await completed(
+          tester,
+          method == 'clearAll'
+              ? NetImage.clearAll()
+              : NetImage.clearAuthorized(cache: images.cache),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('a widget whose fixed headers change before the call does '
+        'not load with them after it (they are of before the call); one '
+        'whose headers change right after the call loads with them', (
+      tester,
+    ) async {
+      const second = 'https://example.com/second.png';
+      serve();
+      final sentSecond = <String?>[];
+      images.network.on(second, (request) {
+        final user = request.headers['authorization'];
+        sentSecond.add(user);
+        return FakeResponse(
+          200,
+          body: user == 'Bearer a' ? ofA : ofB,
+          headers: png,
+        );
+      });
+      final userOfFirst = ValueNotifier('Bearer a');
+      final userOfSecond = ValueNotifier('Bearer a');
+      addTearDown(userOfFirst.dispose);
+      addTearDown(userOfSecond.dispose);
+      Widget image(String target, ValueNotifier<String> user) =>
+          ValueListenableBuilder<String>(
+            valueListenable: user,
+            builder: (context, value, _) => NetImage(
+              target,
+              key: ValueKey(target),
+              headers: {'authorization': value},
+            ),
+          );
+      List<int?> widthsOf(String target) => [
+        for (final element
+            in find
+                .descendant(
+                  of: find.byKey(ValueKey(target)),
+                  matching: find.byType(RawImage),
+                )
+                .evaluate())
+          (element.widget as RawImage).image?.width,
+      ];
       await tester.pumpWidget(
-        app(const NetImage(url, headers: {'authorization': 'Bearer a'})),
+        app(
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [image(url, userOfFirst), image(second, userOfSecond)],
+          ),
+        ),
       );
       await load(tester);
       await tester.pumpAndSettle();
-      await completed(tester, NetImage.clearAuthorized().then((_) {}));
+      expect(widthsOf(url), [8]);
+      expect(widthsOf(second), [8]);
+      // The first one gets the headers of the next user before the call.
+      userOfFirst.value = 'Bearer b';
+      await tester.pump();
+      await completed(
+        tester,
+        // The second one right after it, before the next frame.
+        NetImage.clearAuthorized().then((_) => userOfSecond.value = 'Bearer b'),
+      );
       await load(tester);
       await tester.pumpAndSettle();
-      expect(sent, ['Bearer a', 'Bearer a']);
-      expect(widths(tester), [8]);
+      expect(sent, ['Bearer a']);
+      expect(widthsOf(url), isEmpty);
+      expect(sentSecond, ['Bearer a', 'Bearer b']);
+      expect(widthsOf(second), [16]);
+    });
+
+    for (final (before, after) in [(null, 100.0), (100.0, null)]) {
+      testWidgets('a widget whose size is ${before == null ? '' : 'no '}'
+          'longer known after the call loads nothing with the same headers '
+          '(its view is not made anew)', (tester) async {
+        serve();
+        var size = before;
+        late StateSetter rebuild;
+        await tester.pumpWidget(
+          app(
+            StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return SizedBox(
+                  width: 100,
+                  height: 100,
+                  child: NetImage(
+                    url,
+                    width: size,
+                    height: size,
+                    headers: const {'authorization': 'Bearer a'},
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        await completed(tester, NetImage.clearAuthorized());
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        // With a size, NetImage needs no LayoutBuilder; without one, it
+        // does.
+        rebuild(() => size = after);
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('headers that the app changes in place after the call (the '
+        'same map) are other headers: they load', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        app(
+          StatefulBuilder(
+            builder: (context, setState) {
+              rebuild = setState;
+              return NetImage(url, headers: headers);
+            },
+          ),
+        ),
+      );
+      await load(tester);
+      await tester.pumpAndSettle();
+      await completed(tester, NetImage.clearAuthorized());
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      rebuild(() => headers['authorization'] = 'Bearer b');
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a', 'Bearer b']);
+      expect(widths(tester), [16]);
+    });
+
+    testWidgets('fixed headers without credentials load as before after '
+        'a call', (tester) async {
+      serve();
+      await tester.pumpWidget(
+        app(const NetImage(url, headers: {'x-app': 'one'})),
+      );
+      await load(tester);
+      await tester.pumpAndSettle();
+      await completed(tester, NetImage.clearAuthorized());
+      await completed(tester, NetImage.evict(url));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, [null, null]);
+      expect(widths(tester), [16]);
+    });
+
+    testWidgets('such a widget that still showed an image (one decoded for '
+        'a widget without credentials) shows it no more once it would load '
+        'again', (tester) async {
+      serve();
+      Widget screen({required bool second}) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const NetImage(url),
+          if (second)
+            NetImage(
+              url,
+              headers: const {'authorization': 'Bearer a'},
+              errorBuilder: (context, error, retry) => const Text('ERROR'),
+            ),
+        ],
+      );
+      await tester.pumpWidget(app(screen(second: false)));
+      await load(tester);
+      await tester.pumpAndSettle();
+      // The second one finds the image decoded: it loads nothing, and does
+      // not count as one of an authorized request.
+      await tester.pumpWidget(app(screen(second: true)));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, [null]);
+      expect(widths(tester), [16, 16]);
+      await completed(tester, NetImage.clearAuthorized());
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(widths(tester), [16, 16]);
+      // A refresh loads both again, keeping what they show meanwhile: the
+      // second one does not load, and keeps nothing.
+      await completed(tester, NetImage.refresh(url));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, [null, null]);
+      expect(widths(tester), [16]);
+      expect(find.text('ERROR'), findsOneWidget);
+    });
+
+    testWidgets('the thumbnail of such a widget is not loaded either', (
+      tester,
+    ) async {
+      serve();
+      const thumbnail = 'https://example.com/a-small.png';
+      final sentForThumbnail = <String?>[];
+      images.network.on(thumbnail, (request) async {
+        sentForThumbnail.add(request.headers['authorization']);
+        return FakeResponse(200, body: ofA, headers: png);
+      });
+      const otherThumbnail = 'https://example.com/a-smaller.png';
+      images.network.on(otherThumbnail, (request) async {
+        sentForThumbnail.add(request.headers['authorization']);
+        return FakeResponse(200, body: ofA, headers: png);
+      });
+      Widget image(String thumbnailUrl) => NetImage(
+        url,
+        thumbnailUrl: thumbnailUrl,
+        headers: const {'authorization': 'Bearer a'},
+      );
+      await tester.pumpWidget(app(image(thumbnail)));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sentForThumbnail, ['Bearer a']);
+      await completed(tester, NetImage.clearAuthorized());
+      await load(tester);
+      await tester.pumpAndSettle();
+      // Also when only its thumbnail changes.
+      await tester.pumpWidget(app(image(otherThumbnail)));
+      await load(tester);
+      await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      expect(sentForThumbnail, ['Bearer a']);
+      expect(widths(tester), isEmpty);
     });
 
     testWidgets('not while another clearAuthorized is in progress, and '
