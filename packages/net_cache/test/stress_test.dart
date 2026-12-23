@@ -47,15 +47,75 @@ final class _Disk extends StressPlatform {
   @override
   bool get faults => faulty;
 
+  /// The attempts of file operations since [noteFileOperations], with the
+  /// time since then (null before; with [faulty] only), how many attempts
+  /// each operation on a file had, and how long the store waited before
+  /// the attempts that followed the first.
+  List<String>? _noted;
+  final _noteWatch = Stopwatch();
+  final _attempts = <String, int>{};
+  var _retries = 0;
+  var _retryWaits = Duration.zero;
+
+  /// What the store waits before the second, third, fourth and fifth
+  /// attempt (see `_retry` in disk_store.dart), with a margin of 50 ms.
+  static const _waitsBeforeAttempt = [60, 100, 150, 300];
+
+  void _note(String operation, String path) {
+    final noted = _noted;
+    if (noted == null) return;
+    final target = '$operation ${path.substring(root.path.length)}';
+    final attempt = (_attempts[target] ?? 0) + 1;
+    _attempts[target] = attempt;
+    if (attempt > 1) {
+      _retries++;
+      final waits = _waitsBeforeAttempt;
+      _retryWaits += Duration(
+        milliseconds: waits[min(attempt - 2, waits.length - 1)],
+      );
+    }
+    noted.add('$target @${_noteWatch.elapsedMilliseconds} ms');
+    if (noted.length > 40) noted.removeAt(0);
+  }
+
+  @override
+  void noteFileOperations() {
+    _noted = faulty ? [] : null;
+    _noteWatch
+      ..reset()
+      ..start();
+    _attempts.clear();
+    _retries = 0;
+    _retryWaits = Duration.zero;
+  }
+
+  @override
+  int get retriesNoted => _retries;
+
+  @override
+  Duration get retryWaitsNoted => _retryWaits;
+
+  @override
+  String get fileOperationsNoted {
+    final noted = _noted;
+    if (noted == null) return 'not noted (no hook without faults)';
+    return '${_attempts.length} operations on files, last (time since the '
+        'close started): ${noted.join(', ')}';
+  }
+
   StoreCipher? get _cipher => encrypted ? InsecureTestCipher() : null;
 
   @override
   Future<void> setUp(int seed) async {
     root = await Directory.systemTemp.createTemp('net_cache_stress');
+    _noted = null;
+    // (Without faults, no hook: the runs keep the timing of an app. The
+    // retries of the store are then not noted.)
     if (!faulty) return;
     DiskStore.debugRetryOnAllPlatforms = true;
     final faults = Random(seed + 3);
     DiskStore.debugBeforeFileOperation = (operation, path) async {
+      _note(operation, path);
       if (operation == 'delete' && faults.nextInt(20) == 0) {
         throw FileSystemException('In use', path);
       }

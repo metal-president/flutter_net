@@ -236,8 +236,10 @@ Uint8List _bodyOf(String version, int length) {
 const stressMaxBytes = 4 << 20;
 
 /// The longest a close may take in a run with no operation running (see
-/// `_Run._close`): far below the 5 s after which a close gives up waiting,
-/// and far above what a close takes then.
+/// `_Run._close`), besides the waits of the store before it tries a file
+/// operation again (see [StressPlatform.retryWaitsNoted]): far below the
+/// 5 s after which a close gives up waiting, and far above what a close
+/// takes then.
 const _closeLimit = Duration(seconds: 3);
 
 /// The store of the runs of a variant.
@@ -257,6 +259,23 @@ abstract class StressPlatform {
 
   /// What the store holds now, for a failure message.
   String describe(CacheStore store) => '';
+
+  /// Starts to note the attempts of file operations of the store (see
+  /// [retriesNoted]).
+  void noteFileOperations() {}
+
+  /// How many of the attempts noted since [noteFileOperations] were of an
+  /// operation on a file that was noted before (the store tries a refused
+  /// one again).
+  int get retriesNoted => 0;
+
+  /// How long the store waits before those attempts (on Windows, 10, 50,
+  /// 100 and then 250 ms before the attempts that follow the first), with
+  /// a margin of 50 ms for each.
+  Duration get retryWaitsNoted => Duration.zero;
+
+  /// The last attempts noted, for a failure message.
+  String get fileOperationsNoted => '';
 
   /// Checks the store when no operation runs: no file left in use, for
   /// example.
@@ -415,11 +434,13 @@ final class _Run {
 
   /// Closes the cache when no operation runs. It has nothing to wait for
   /// then: a close that waits for something until it gives up (5 s) and
-  /// warns, or that takes longer than [_closeLimit], fails the run. (A
+  /// warns, or that takes longer than [_closeLimit] and the waits of the
+  /// store before it tries a file operation again, fails the run. (A
   /// close that waited its whole limit, with no operation running, went
   /// unseen by the runs before.)
   Future<void> _close() async {
     _closingNow = true;
+    platform.noteFileOperations();
     final watch = Stopwatch()..start();
     try {
       await cache.close();
@@ -427,14 +448,19 @@ final class _Run {
       _closingNow = false;
     }
     final took = watch.elapsed;
+    final retries = platform.retriesNoted;
+    final limit = _closeLimit + platform.retryWaitsNoted;
     if (took > _longestClose) _longestClose = took;
     if (_closeWarnings.isNotEmpty) {
       _fail('close gave up a wait: ${_closeWarnings.join('; ')}');
     }
-    if (took > _closeLimit) {
+    if (took > limit) {
       _fail(
-        'close took ${took.inMilliseconds} ms with no operation running. '
-        'Store: ${platform.describe(cache.store)}',
+        'close took ${took.inMilliseconds} ms with no operation running '
+        '(limit ${limit.inMilliseconds} ms, with $retries attempts of file '
+        'operations that the store tried again). Store: '
+        '${platform.describe(cache.store)}. File operations: '
+        '${platform.fileOperationsNoted}',
       );
     }
   }

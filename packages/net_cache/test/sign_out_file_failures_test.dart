@@ -128,6 +128,10 @@ void main() {
   /// Every kind of operation since it was emptied.
   final seen = <_Kind>{};
 
+  /// The last file operations of the store (for the message of a test
+  /// that times out).
+  final operations = <String>[];
+
   _Kind kindOf(String operation, String path) {
     final relative = path.substring(directory.path.length);
     final first = relative
@@ -142,6 +146,8 @@ void main() {
     if (!path.startsWith(directory.path)) return;
     final kind = kindOf(operation, path);
     seen.add(kind);
+    operations.add('$operation ${path.substring(directory.path.length)}');
+    if (operations.length > 30) operations.removeAt(0);
     if (waiting == kind) {
       waiting = null;
       reached.complete();
@@ -238,6 +244,7 @@ void main() {
     );
     await cache.flush();
     seen.clear();
+    operations.clear();
     // On Windows, the store retries a file operation that the system
     // refuses for a moment (see DiskStore.debugRetryOnNoPlatform): not in
     // the rows, so that a refusal of the test counts at once.
@@ -504,7 +511,9 @@ void main() {
           const Duration(seconds: 10),
           onTimeout: () => fail(
             'The call did not come to $name; the call $state; '
-            'onError: $errors',
+            'onError: $errors; store: '
+            '${(cache.store as DiskStore).debugState}; last file '
+            'operations: ${operations.join(', ')}',
           ),
         );
         return signingOut;

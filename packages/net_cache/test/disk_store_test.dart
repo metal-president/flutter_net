@@ -3178,14 +3178,30 @@ void main() {
         return open(killed);
       }
 
+      /// How many file operations the hook of [refuse] refused.
+      var refusals = 0;
+
       /// Refuses the file operations that [refused] says.
       void refuse(bool Function(String operation, String path) refused) {
+        refusals = 0;
         _fileOperationHook = (operation, path) async {
           if (refused(operation, path)) {
+            refusals++;
             throw FileSystemException('Operation not permitted', path);
           }
         };
         addTearDown(() => _fileOperationHook = null);
+      }
+
+      /// Waits until [done], for 10 s at most (for a slow runner).
+      Future<void> waitUntil(bool Function() done, String what) async {
+        final watch = Stopwatch()..start();
+        while (!done()) {
+          if (watch.elapsed > const Duration(seconds: 10)) {
+            fail('No $what after 10 s; refused $refusals; errors: $errors');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
       }
 
       bool isIndex(String path) => path
@@ -4067,13 +4083,19 @@ void main() {
         await cache.flush();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        // Each change of the store starts a flush, which fails.
-        for (var i = 0; i < 3; i++) {
-          await cache.getBytes(Uri.parse('https://example.com/m$i'));
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
         bool aboutTheIndex(Object error) =>
             error is NetCacheStoreException && error.message.contains('index');
+        // Each change of the store, and the attempts of the store itself
+        // (1 ms apart at first, then twice as long each time), fail: at
+        // least one after each change (waited for, for a slow runner).
+        for (var i = 0; i < 3; i++) {
+          final before = refusals;
+          await cache.getBytes(Uri.parse('https://example.com/m$i'));
+          await waitUntil(() => refusals > before, 'refused write after $i');
+        }
+        await waitUntil(() => errors.any(aboutTheIndex), 'error of the index');
+        // (Time for a failure that would be told again.)
+        await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(errors.where(aboutTheIndex), hasLength(1));
         // Once the file operations work again, the store writes it (at
         // its next attempt: the intervals have grown meanwhile).
@@ -4264,19 +4286,27 @@ void main() {
             'write that failed, and then once that the index cannot be '
             'written', () async {
           _withoutRetries();
+          // (Its attempts would come a second apart at least.)
+          shortestRetry(const Duration(milliseconds: 1));
           final cache = await flushingByItself();
           refuse(
             (operation, path) =>
                 operation == 'append' ||
                 (operation == 'rename' && isIndex(path)),
           );
-          for (var i = 0; i < 4; i++) {
-            await cache.getBytes(Uri.parse('https://example.com/m$i'));
-            await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
           bool again(Object error) =>
               error is NetCacheStoreException &&
               error.message.contains('could not be written again');
+          // The attempts of the store itself to write the index fail: at
+          // least one after each change (waited for, for a slow runner).
+          for (var i = 0; i < 4; i++) {
+            final before = refusals;
+            await cache.getBytes(Uri.parse('https://example.com/m$i'));
+            await waitUntil(() => refusals > before, 'refused write after $i');
+          }
+          await waitUntil(() => errors.any(again), 'error of the index');
+          // (Time for a failure that would be told again.)
+          await Future<void>.delayed(const Duration(milliseconds: 50));
           expect(errors.first, isA<FileSystemException>());
           expect(errors.skip(1), [predicate(again)]);
           expect(
