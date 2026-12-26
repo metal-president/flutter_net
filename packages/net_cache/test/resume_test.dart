@@ -30,7 +30,12 @@ void main() {
       DiskStore(root, maxBytes: maxBytes, flushDelay: Duration.zero);
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_resume');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_resume'))
+          .resolveSymbolicLinksSync(),
+    );
     h = Harness(store: open());
   });
 

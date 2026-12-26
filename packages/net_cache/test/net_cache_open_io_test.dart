@@ -17,7 +17,12 @@ void main() {
   late Directory root;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_open');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_open'))
+          .resolveSymbolicLinksSync(),
+    );
   });
 
   tearDown(() async {

@@ -29,12 +29,18 @@ void main() {
   var counter = 0;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_test');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_test'))
+          .resolveSymbolicLinksSync(),
+    );
   });
 
   tearDown(() async {
     DiskStore.debugBeforeFileOperation = null;
     DiskStore.debugBeforeLockRelease = null;
+    DiskStore.debugWaitsForClose = null;
     DiskStore.debugRetryOnAllPlatforms = false;
     DiskStore.debugRetryOnNoPlatform = false;
     try {
@@ -2293,17 +2299,29 @@ void main() {
       return copy;
     }
 
-    /// The same, taken at once: nothing else runs while the files are
+    /// The same, taken at once: no code of the app runs while the files are
     /// copied, as when the app is killed in this very moment.
     Directory killedAtOnce() {
       final copy = dir('killed${counter++}');
-      for (final item in dir().listSync(recursive: true).whereType<File>()) {
-        if (_isLockFile(item)) continue;
-        final target = File(
-          '${copy.path}${item.path.substring(dir().path.length)}',
-        );
-        target.parent.createSync(recursive: true);
-        item.copySync(target.path);
+      final copied = <String>{};
+      var gone = true;
+      while (gone) {
+        gone = false;
+        for (final item in dir().listSync(recursive: true).whereType<File>()) {
+          final name = item.path.substring(dir().path.length);
+          if (_isLockFile(item) || copied.contains(name)) continue;
+          final target = File('${copy.path}$name');
+          target.parent.createSync(recursive: true);
+          try {
+            item.copySync(target.path);
+            copied.add(name);
+          } on PathNotFoundException {
+            // A delete or a rename that the store started before ended
+            // meanwhile: the file is gone, or has its new name, which the
+            // next listing finds.
+            gone = true;
+          }
+        }
       }
       return copy;
     }
@@ -8204,6 +8222,620 @@ void main() {
       );
     });
 
+    group('a store of this isolate whose close started', () {
+      /// Holds the release of the directory of the store that closes until
+      /// the returned completer completes.
+      Completer<void> holdRelease() {
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () => release.future;
+        return release;
+      }
+
+      test('a store that opens its directory meanwhile waits for the close '
+          'to end, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        final release = holdRelease();
+        final closing = first.close();
+        final second = store();
+        addTearDown(second.close);
+        var opened = false;
+        final entries = second.entries().whenComplete(() => opened = true);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(opened, isFalse);
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        expect(await entries, isEmpty);
+        expect(await second.isDiskAvailable(), isTrue);
+      });
+
+      test(
+        'one whose close started while it was still opening: a store '
+        'that opens the directory once it opened waits for the close too',
+        () async {
+          final first = store();
+          final release = holdRelease();
+          final opening = first.entries();
+          final closing = first.close();
+          await opening.then((_) {}, onError: (Object _) {});
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          final second = store();
+          addTearDown(second.close);
+          final entries = second.entries();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          DiskStore.debugBeforeLockRelease = null;
+          release.complete();
+          await closing;
+          expect(await entries, isEmpty);
+          expect(await second.isDiskAvailable(), isTrue);
+        },
+      );
+
+      test('a store that could not open the directory deletes what is there '
+          'at a clear once the close ends', () async {
+        final first = harness(store());
+        first.respond(200, body: 'of A', headers: cacheable);
+        await first.get();
+        final errors = <Object>[];
+        final second = Harness(
+          store: store(fallbackToMemory: true, errors: errors),
+        );
+        addTearDown(second.close);
+        await second.cache.count();
+        expect(errors, [isA<NetCacheStoreLockedException>()]);
+        // The cache closes its store once its own work ended: the clear
+        // starts once the store's close reached the release of the lock.
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (!reached.isCompleted) reached.complete();
+          return release.future;
+        };
+        final closing = first.close();
+        await reached.future;
+        final clear = second.cache.clear();
+        await pumpEventQueue();
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        await clear;
+        expect(errors, hasLength(1));
+        // Before the second one closes, which would try again.
+        final next = store();
+        addTearDown(next.close);
+        expect(await next.entries(), isEmpty);
+      });
+
+      for (final (name, make) in <(String, Harness Function(DiskStore))>[
+        ('a cache', harness),
+        (
+          'a cache with a memory layer',
+          (s) {
+            final h = Harness(store: s, memoryMaxBytes: 1 << 20);
+            addTearDown(h.close);
+            return h;
+          },
+        ),
+        (
+          'a cache that keeps authorized responses in memory only',
+          (s) {
+            final h = Harness(
+              store: s,
+              memoryMaxBytes: 1 << 20,
+              storeAuthorizedResponses: AuthorizedStorage.memoryOnly,
+            );
+            addTearDown(h.close);
+            return h;
+          },
+        ),
+      ]) {
+        for (final busy in [
+          '',
+          ' while it downloads',
+          ' right after a get',
+          ' while it opens',
+        ]) {
+          test('a store that opens the directory right after the close of '
+              '$name there was called$busy waits for it, and uses the '
+              'disk', () async {
+            final first = make(store());
+            first.respond(200, body: 'of A', headers: cacheable);
+            // The first get opens the store.
+            final opening = first.get().then((_) {}, onError: (Object _) {});
+            if (busy != ' while it opens') await opening;
+            StreamController<List<int>>? body;
+            Future<void>? pending;
+            if (busy == ' while it downloads') {
+              body = StreamController<List<int>>();
+              first.serve(
+                (_) => FakeResponse(
+                  200,
+                  body: body!.stream,
+                  headers: {'date': httpDate(first.clock.now()), ...cacheable},
+                ),
+                '$url/big',
+              );
+              pending = first
+                  .get(path: '$url/big')
+                  .then((_) {}, onError: (Object _) {});
+              body.add(List.filled(64 * 1024, 1));
+              await untilWriting();
+            } else if (busy == ' right after a get') {
+              first.respond(
+                200,
+                body: 'x' * 100000,
+                headers: cacheable,
+                path: '$url/c',
+              );
+              // Stopped by the close, or stored before it.
+              pending = first
+                  .get(path: '$url/c')
+                  .then((_) {}, onError: (Object _) {});
+            }
+            final closing = first.close();
+            if (busy == ' while it opens') {
+              // The first store took the directory (else the second one
+              // could take it first, and the test would show nothing).
+              final lock = File('${dir().path}/lock');
+              while (!lock.existsSync()) {
+                await Future<void>.delayed(const Duration(milliseconds: 1));
+              }
+            }
+            final errors = <Object>[];
+            final second = store(fallbackToMemory: true, errors: errors);
+            addTearDown(second.close);
+            final available = second.isDiskAvailable();
+            // Not awaited: the download that the close stopped no longer
+            // reads it.
+            body?.close().ignore();
+            await pending;
+            await opening;
+            await closing;
+            expect(await available, isTrue);
+            expect(errors, isEmpty);
+          });
+        }
+      }
+
+      test('a store that could not open the directory deletes what is there '
+          'at a clear right after the close of the cache there was '
+          'called', () async {
+        final first = harness(store());
+        first.respond(200, body: 'of A', headers: cacheable);
+        await first.get();
+        final errors = <Object>[];
+        final second = Harness(
+          store: store(fallbackToMemory: true, errors: errors),
+        );
+        addTearDown(second.close);
+        await second.cache.count();
+        expect(errors, [isA<NetCacheStoreLockedException>()]);
+        final closing = first.close();
+        await second.cache.clear();
+        await closing;
+        expect(errors, hasLength(1));
+        expect(second.errors, isEmpty);
+        // Before the second one closes, which would try again.
+        final next = store();
+        addTearDown(next.close);
+        expect(await next.entries(), isEmpty);
+      });
+
+      /// Holds the release of the directory of the next store that closes,
+      /// until the returned completer completes; [reached] completes once
+      /// that store got there. Stores that close later release theirs as
+      /// usual.
+      ({Completer<void> reached, Completer<void> release}) holdNextRelease() {
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (reached.isCompleted) return Future<void>.value();
+          reached.complete();
+          return release.future;
+        };
+        addTearDown(() {
+          DiskStore.debugBeforeLockRelease = null;
+          if (!release.isCompleted) release.complete();
+        });
+        return (reached: reached, release: release);
+      }
+
+      test('a store that opens the directory while the store that waited '
+          'with it for a close took it, and started to close, waits for that '
+          'close too, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        final held = holdNextRelease();
+        final closingFirst = first.close();
+        await held.reached.future;
+        // The second store waits for the first one, and starts to close
+        // meanwhile (as its cache would).
+        final second = store();
+        final opening = second.entries().then((_) {}, onError: (Object _) {});
+        final errors = <Object>[];
+        final third = store(fallbackToMemory: true, errors: errors);
+        addTearDown(third.close);
+        final available = third.isDiskAvailable();
+        // Both wait for the first one now.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        second.closeStarted();
+        final closingSecond = second.close();
+        held.release.complete();
+        await closingFirst;
+        await opening;
+        await closingSecond;
+        expect(await available, isTrue);
+        expect(errors, isEmpty);
+      });
+
+      test(
+        'a store that could not open the directory deletes what is there '
+        'at a clear, while the store that waited with it for a close took '
+        'the directory and started to close: once that close ended',
+        () async {
+          final first = harness(store());
+          first.respond(200, body: 'of A', headers: cacheable);
+          await first.get();
+          final errors = <Object>[];
+          final sweeping = Harness(
+            store: store(fallbackToMemory: true, errors: errors),
+          );
+          addTearDown(sweeping.close);
+          await sweeping.cache.count();
+          expect(errors, [isA<NetCacheStoreLockedException>()]);
+          final held = holdNextRelease();
+          final closingFirst = first.close();
+          await held.reached.future;
+          final secondErrors = <Object>[];
+          final second = store(fallbackToMemory: true, errors: secondErrors);
+          final opening = second.entries().then((_) {}, onError: (Object _) {});
+          await pumpEventQueue();
+          final clear = sweeping.cache.clear();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          second.closeStarted();
+          final closingSecond = second.close();
+          held.release.complete();
+          await closingFirst;
+          await opening;
+          await closingSecond;
+          await clear;
+          // Neither found the directory held by the other.
+          expect(secondErrors, isEmpty);
+          expect(errors, hasLength(1));
+          expect(sweeping.errors, isEmpty);
+          // Before the sweeping one closes, which would try again.
+          final next = store();
+          addTearDown(next.close);
+          expect(await next.entries(), isEmpty);
+        },
+      );
+
+      for (final sweep in [false, true]) {
+        test(
+          sweep
+              ? 'a store that could not open the directory deletes what is '
+                    'there at a clear while one that is closed itself is still '
+                    'opening it: once that close ended'
+              : 'a store that opens the directory while one that is closed '
+                    'itself is still opening it waits for that close, and uses '
+                    'the disk',
+          () async {
+            final before = harness(store());
+            before.respond(200, body: 'of A', headers: cacheable);
+            await before.get();
+            await before.close();
+            final errors = <Object>[];
+            Harness? sweeping;
+            if (sweep) {
+              final holder = store();
+              await holder.entries();
+              sweeping = Harness(
+                store: store(fallbackToMemory: true, errors: errors),
+              );
+              addTearDown(sweeping.close);
+              await sweeping.cache.count();
+              expect(errors, [isA<NetCacheStoreLockedException>()]);
+              await holder.close();
+            }
+            // Something for the open to remove: its turn holds the open,
+            // once it took the directory.
+            File(
+              '${dir().path}${Platform.pathSeparator}tmp'
+              '${Platform.pathSeparator}left',
+            ).writeAsStringSync('x');
+            final reached = Completer<void>();
+            final release = Completer<void>();
+            DiskStore.debugBeforeFileOperation = (operation, path) {
+              if (operation != 'delete' || !path.endsWith('tmp')) {
+                return Future<void>.value();
+              }
+              if (!reached.isCompleted) reached.complete();
+              return release.future;
+            };
+            addTearDown(() {
+              DiskStore.debugBeforeFileOperation = null;
+              if (!release.isCompleted) release.complete();
+            });
+            final first = store();
+            final opening = first.entries().then(
+              (_) {},
+              onError: (Object _) {},
+            );
+            // The app closes the store itself, while it opens.
+            final closing = first.close();
+            await reached.future;
+            DiskStore.debugBeforeFileOperation = null;
+            if (sweep) {
+              final clear = sweeping!.cache.clear();
+              await pumpEventQueue();
+              release.complete();
+              await opening;
+              await closing;
+              await clear;
+              expect(errors, hasLength(1));
+              expect(sweeping.errors, isEmpty);
+              final next = store();
+              addTearDown(next.close);
+              expect(await next.entries(), isEmpty);
+            } else {
+              final second = store(fallbackToMemory: true, errors: errors);
+              addTearDown(second.close);
+              final available = second.isDiskAvailable();
+              await pumpEventQueue();
+              release.complete();
+              await opening;
+              await closing;
+              expect(await available, isTrue);
+              expect(errors, isEmpty);
+            }
+          },
+        );
+      }
+
+      test('the directory closed and opened again twice in a row: each store '
+          'that opens it waits for the close of the one before, and uses the '
+          'disk', () async {
+        var current = store();
+        await current.entries();
+        for (var i = 0; i < 2; i++) {
+          final release = holdRelease();
+          addTearDown(() {
+            if (!release.isCompleted) release.complete();
+          });
+          final closing = current.close();
+          final errors = <Object>[];
+          final next = store(fallbackToMemory: true, errors: errors);
+          addTearDown(next.close);
+          final available = next.isDiskAvailable();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          DiskStore.debugBeforeLockRelease = null;
+          release.complete();
+          await closing;
+          expect(await available, isTrue, reason: 'store ${i + 2}');
+          expect(errors, isEmpty, reason: 'store ${i + 2}');
+          current = next;
+        }
+      });
+
+      group('reached through another path', () {
+        final sep = Platform.pathSeparator;
+        String real() => dir().path;
+        String link() => '${root.path}${sep}link';
+        String dots() => '${root.path}${sep}other$sep..${sep}cache';
+
+        setUp(() async {
+          await dir().create(recursive: true);
+          await Directory('${root.path}${sep}other').create();
+          if (!Platform.isWindows) await Link(link()).create(dir().path);
+        });
+
+        for (final sweep in [false, true]) {
+          for (final (name, closingAt, openingAt, linked)
+              in <(String, String Function(), String Function(), bool)>[
+                ('the closing one through a link', link, real, true),
+                ('the other one through a link', real, link, true),
+                ('the closing one through a path with ..', dots, real, false),
+                ('the other one through a path with ..', real, dots, false),
+              ]) {
+            test(
+              sweep
+                  ? 'a store that could not open the directory deletes what '
+                        'is there at a clear once the close of the store '
+                        'there ended, $name'
+                  : 'a store that opens the directory waits for the close of '
+                        'the store there, and uses the disk, $name',
+              () async {
+                if (linked && _skippedOnWindows()) return;
+                final first = harness(store(directory: Directory(closingAt())));
+                first.respond(200, body: 'of A', headers: cacheable);
+                await first.get();
+                final errors = <Object>[];
+                Harness? sweeping;
+                if (sweep) {
+                  sweeping = Harness(
+                    store: store(
+                      directory: Directory(openingAt()),
+                      fallbackToMemory: true,
+                      errors: errors,
+                    ),
+                  );
+                  addTearDown(sweeping.close);
+                  await sweeping.cache.count();
+                  expect(errors, [isA<NetCacheStoreLockedException>()]);
+                }
+                final release = holdRelease();
+                addTearDown(() {
+                  if (!release.isCompleted) release.complete();
+                });
+                final closing = first.close();
+                if (sweep) {
+                  final clear = sweeping!.cache.clear();
+                  await Future<void>.delayed(const Duration(milliseconds: 20));
+                  DiskStore.debugBeforeLockRelease = null;
+                  release.complete();
+                  await closing;
+                  await clear;
+                  expect(errors, hasLength(1));
+                  expect(sweeping.errors, isEmpty);
+                  final next = store();
+                  addTearDown(next.close);
+                  expect(await next.entries(), isEmpty);
+                } else {
+                  final second = store(
+                    directory: Directory(openingAt()),
+                    fallbackToMemory: true,
+                    errors: errors,
+                  );
+                  addTearDown(second.close);
+                  final available = second.isDiskAvailable();
+                  await Future<void>.delayed(const Duration(milliseconds: 20));
+                  DiskStore.debugBeforeLockRelease = null;
+                  release.complete();
+                  await closing;
+                  expect(await available, isTrue);
+                  expect(errors, isEmpty);
+                }
+              },
+            );
+          }
+        }
+      });
+
+      test('a deletion of what earlier runs left that waits for the close '
+          'before a store that opens does takes the directory first, and '
+          'the store that opens waits for it, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        // A cache whose store could not use the directory: its clear
+        // deletes what earlier runs left there once it can.
+        final storeErrors = <Object>[];
+        final cacheErrors = <Object>[];
+        final sweeping = NetCache(
+          store: store(fallbackToMemory: true, errors: storeErrors),
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+          onError: (error, _) => cacheErrors.add(error),
+        );
+        addTearDown(sweeping.close);
+        await sweeping.count();
+        expect(storeErrors, [isA<NetCacheStoreLockedException>()]);
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (!reached.isCompleted) reached.complete();
+          return release.future;
+        };
+        final closing = first.close();
+        await reached.future;
+        final sweepWaits = Completer<void>();
+        DiskStore.debugWaitsForClose = () {
+          if (!sweepWaits.isCompleted) sweepWaits.complete();
+        };
+        final clear = sweeping.clear();
+        await sweepWaits.future;
+        final errors = <Object>[];
+        final second = store(fallbackToMemory: true, errors: errors);
+        addTearDown(second.close);
+        final available = second.isDiskAvailable();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        await clear;
+        expect(cacheErrors, isEmpty);
+        expect(await available, isTrue);
+        expect(errors, isEmpty);
+      });
+
+      test('the 10 seconds count in all: after a close that ends in 6 '
+          'seconds, the store that waits waits for the close of a store that '
+          'took the directory meanwhile only for what is left of them, then '
+          'is locked out', () async {
+        final first = store();
+        await first.entries();
+        DiskStore.debugBeforeLockRelease = () =>
+            Future<void>.delayed(const Duration(seconds: 6));
+        final closingFirst = first.close();
+        final second = store();
+        final secondOpen = second.entries().then<void>(
+          (_) {},
+          onError: (Object _) {},
+        );
+        // The second store waits for the close before the third does, and
+        // takes the directory first.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final third = store();
+        addTearDown(third.close);
+        final watch = Stopwatch()..start();
+        final thirdOpen = expectLater(
+          third.entries(),
+          throwsA(isA<NetCacheStoreLockedException>()),
+        );
+        // Closed while it waits: once it takes the directory, it is closing
+        // (6 seconds again).
+        final closingSecond = second.close();
+        await thirdOpen;
+        expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 9)));
+        await closingFirst;
+        await secondOpen;
+        await closingSecond;
+      }, timeout: const Timeout(Duration(seconds: 60)));
+
+      test('one that does not end in 10 seconds leaves the directory to it: '
+          'the store that waits is locked out, as by an open one', () async {
+        final first = store();
+        await first.entries();
+        final release = holdRelease();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        final closing = first.close();
+        final second = store();
+        addTearDown(second.close);
+        final watch = Stopwatch()..start();
+        await expectLater(
+          second.entries(),
+          throwsA(isA<NetCacheStoreLockedException>()),
+        );
+        expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 9)));
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+      }, timeout: const Timeout(Duration(seconds: 60)));
+    });
+
+    test('resolvedPath is null before the store opens, then the path that it '
+        'resolved when it opened, also once a link on the way leads '
+        'elsewhere and after the close', () async {
+      final sep = Platform.pathSeparator;
+      final target = Directory('${root.path}${sep}target')..createSync();
+      final other = Directory('${root.path}${sep}other')..createSync();
+      final useLink = !Platform.isWindows;
+      final link = Link('${root.path}${sep}alias');
+      if (useLink) link.createSync(target.path);
+      final s = store(directory: useLink ? Directory(link.path) : target);
+      expect(s.resolvedPath, isNull);
+      await s.entries();
+      final resolved = target.resolveSymbolicLinksSync();
+      expect(s.resolvedPath, resolved);
+      if (useLink) link.updateSync(other.path);
+      expect(s.resolvedPath, resolved);
+      await s.close();
+      expect(s.resolvedPath, resolved);
+    });
+
+    test('resolvedPath is set also when the store cannot use the directory, '
+        'as another store holds it', () async {
+      final first = store();
+      addTearDown(first.close);
+      await first.entries();
+      final second = store(fallbackToMemory: true);
+      addTearDown(second.close);
+      expect(await second.isDiskAvailable(), isFalse);
+      expect(second.resolvedPath, dir().resolveSymbolicLinksSync());
+    });
+
     test('the directory can be used again after close', () async {
       final first = store();
       await first.entries();
@@ -8270,6 +8902,445 @@ void main() {
       expect(errors, [isA<NetCacheStoreLockedException>()]);
       expect((await h.get()).body, 'memory');
       expect(h.requests, 1);
+    });
+  });
+
+  // The relative path whose current directory changed is tested in
+  // net_image: the current directory belongs to the process, which runs
+  // the other test files at the same time here.
+  group('a link on the way that leads elsewhere once the store opened: '
+      'the store goes on in the directory that it opened', () {
+    final sep = Platform.pathSeparator;
+    const ofA = {'authorization': 'Bearer A'};
+    Uri url(String name) => Uri.parse('https://example.com/$name');
+
+    /// The store of the cache opened last.
+    late DiskStore disk;
+
+    /// A cache over a store of [directory]: its client answers with the
+    /// credentials of the request.
+    NetCache open(Directory directory) {
+      final cache = NetCache(
+        store: disk = DiskStore(
+          directory,
+          maxBytes: 1 << 20,
+          flushDelay: Duration.zero,
+        ),
+        client: MockClient(
+          (request) async => http.Response(
+            'of ${request.headers['authorization'] ?? 'nobody'}',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(cache.close);
+      return cache;
+    }
+
+    /// Whether the cache of a next start on [directory] gives what it
+    /// stored for user A at one of [names], to a request of user A or B.
+    Future<bool> servesA(Directory directory, List<String> names) async {
+      final next = NetCache(
+        store: DiskStore(directory, maxBytes: 1 << 20),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+      );
+      try {
+        for (final name in names) {
+          for (final user in ['A', 'B']) {
+            final response = await next.get(
+              url(name),
+              headers: {'authorization': 'Bearer $user'},
+              policy: CachePolicy.cacheOnly,
+            );
+            if (response.body == 'of Bearer A') return true;
+          }
+        }
+        return false;
+      } finally {
+        await next.close();
+      }
+    }
+
+    for (final method in ['clearAuthorized', 'clear']) {
+      for (final writes in [0, 1, 2]) {
+        test('$method, after $writes writes since: it leaves nothing of the '
+            'user in either directory, and wrote nothing in the other '
+            'one', () async {
+          if (Platform.isWindows) return;
+          final a = Directory('${root.path}${sep}a')..createSync();
+          final b = Directory('${root.path}${sep}b')..createSync();
+          final link = Link('${root.path}${sep}alias')..createSync(a.path);
+          final cache = open(Directory(link.path));
+          await cache.getBytes(url('a0'), headers: ofA);
+          await cache.flush();
+          link.updateSync(b.path);
+          for (var i = 0; i < writes; i++) {
+            await cache.getBytes(url('w$i'), headers: ofA);
+            await cache.flush();
+          }
+          await (method == 'clearAuthorized'
+              ? cache.clearAuthorized()
+              : cache.clear());
+          await cache.close();
+          final inB = b.listSync();
+          final names = ['a0', for (var i = 0; i < writes; i++) 'w$i'];
+          expect(await servesA(a, names), isFalse);
+          expect(inB, isEmpty);
+        });
+      }
+    }
+
+    test('a link that leads elsewhere, then back: the store wrote nothing in '
+        'the other directory, and a cache there finds nothing of the '
+        'user', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'), headers: ofA);
+      await cache.flush();
+      link.updateSync(b.path);
+      for (var i = 0; i < 2; i++) {
+        await cache.getBytes(url('w$i'), headers: ofA);
+        await cache.flush();
+      }
+      link.updateSync(a.path);
+      await cache.getBytes(url('w2'), headers: ofA);
+      await cache.flush();
+      await cache.clearAuthorized();
+      await cache.close();
+      final inB = b.listSync();
+      const names = ['a0', 'w0', 'w1', 'w2'];
+      expect(await servesA(b, names), isFalse);
+      expect(await servesA(a, names), isFalse);
+      expect(inB, isEmpty);
+    });
+
+    for (final to in ['another directory', 'nowhere']) {
+      test('a store that could not open the directory, as another held it, '
+          'whose link leads to $to now: a sign-out deletes what earlier runs '
+          'stored in the directory that it resolved then', () async {
+        if (Platform.isWindows) return;
+        final a = Directory('${root.path}${sep}a')..createSync();
+        final b = Directory('${root.path}${sep}b');
+        if (to == 'another directory') b.createSync();
+        final link = Link('${root.path}${sep}alias')..createSync(a.path);
+        final earlier = open(a);
+        await earlier.getBytes(url('a0'), headers: ofA);
+        await earlier.close();
+        // The file of a new index that an earlier run left, and one of
+        // another in the other directory.
+        File('${a.path}${sep}index.1a.tmp').writeAsStringSync('');
+        if (to == 'another directory') {
+          File('${b.path}${sep}index.2b.tmp').writeAsStringSync('');
+        }
+        final holder = DiskStore(a, maxBytes: 1 << 20);
+        addTearDown(holder.close);
+        await holder.entries();
+        final errors = <Object>[];
+        final cache = NetCache(
+          store: disk = DiskStore(
+            Directory(link.path),
+            maxBytes: 1 << 20,
+            fallbackToMemory: true,
+            logLevel: LogLevel.none,
+          ),
+          client: MockClient((request) async => http.Response('', 500)),
+          logLevel: LogLevel.none,
+          onError: (error, _) => errors.add(error),
+        );
+        addTearDown(cache.close);
+        expect(await disk.isDiskAvailable(), isFalse);
+        expect(disk.resolvedPath, a.resolveSymbolicLinksSync());
+        link.updateSync(b.path);
+        // The sign-out waits for the close of the one that holds it.
+        var waits = 0;
+        DiskStore.debugWaitsForClose = () => waits++;
+        final closing = holder.close();
+        await cache.clearAuthorized();
+        await closing;
+        expect(waits, 1);
+        expect(errors, isEmpty);
+        String name(FileSystemEntity item) => item.path.split(sep).last;
+        expect(a.listSync().map(name), everyElement(isIn(['lock', 'owner'])));
+        expect(
+          [if (b.existsSync()) ...b.listSync().map(name)],
+          [if (to == 'another directory') 'index.2b.tmp'],
+        );
+        expect(await servesA(a, ['a0']), isFalse);
+      });
+    }
+
+    test('a resolved path with U+FFFD (as Windows gives for a name that it '
+        'cannot read): the store keeps its files where its path leads, which '
+        'the resolved path may not lead to', () async {
+      if (Platform.isWindows) return;
+      final named = Directory('${root.path}${sep}a\u{FFFD}b')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(named.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'));
+      await cache.flush();
+      expect(disk.resolvedPath, named.resolveSymbolicLinksSync());
+      expect(disk.transientDirectory.path, '${link.path}${sep}files');
+      link.updateSync(b.path);
+      for (var i = 0; i < 2; i++) {
+        await cache.getBytes(url('w$i'));
+        await cache.flush();
+      }
+      await cache.close();
+      expect(b.listSync(), isNotEmpty);
+    });
+
+    test('a store that could not open a directory whose resolved path has '
+        'U+FFFD, whose link leads now to a directory that another store of '
+        'the isolate holds: a sign-out deletes nothing there, and tells that '
+        'it could not delete what earlier runs stored', () async {
+      if (Platform.isWindows) return;
+      final named = Directory('${root.path}${sep}a\u{FFFD}b')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(named.path);
+      final holder = DiskStore(named, maxBytes: 1 << 20);
+      addTearDown(holder.close);
+      await holder.entries();
+      final errors = <Object>[];
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 1 << 20,
+          fallbackToMemory: true,
+          logLevel: LogLevel.none,
+        ),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+        onError: (error, _) => errors.add(error),
+      );
+      addTearDown(cache.close);
+      expect(await disk.isDiskAvailable(), isFalse);
+      await holder.close();
+      link.updateSync(b.path);
+      final other = NetCache(
+        store: DiskStore(b, maxBytes: 1 << 20, flushDelay: Duration.zero),
+        client: MockClient(
+          (request) async => http.Response(
+            'stored',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(other.close);
+      await other.getBytes(url('b0'));
+      await other.flush();
+      await cache.clearAuthorized();
+      final response = await other.get(
+        url('b0'),
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.body, 'stored');
+      expect(
+        errors,
+        contains(
+          isA<NetCacheStoreException>()
+              .having(
+                (error) => error.incompleteClear,
+                'incompleteClear',
+                isNotNull,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                contains('in ${link.path} is in use'),
+              ),
+        ),
+      );
+    });
+
+    test('a store that could not open the directory, as another held it, '
+        'whose resolved directory is a link now to a directory that another '
+        'store of the isolate holds: a sign-out deletes nothing there, and '
+        'tells that it could not delete what earlier runs stored', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final holder = DiskStore(a, maxBytes: 1 << 20);
+      addTearDown(holder.close);
+      await holder.entries();
+      final errors = <Object>[];
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 1 << 20,
+          fallbackToMemory: true,
+          logLevel: LogLevel.none,
+        ),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+        onError: (error, _) => errors.add(error),
+      );
+      addTearDown(cache.close);
+      expect(await disk.isDiskAvailable(), isFalse);
+      expect(disk.resolvedPath, a.resolveSymbolicLinksSync());
+      await holder.close();
+      a.renameSync('${root.path}${sep}a-before');
+      Link(a.path).createSync(b.path);
+      final other = NetCache(
+        store: DiskStore(b, maxBytes: 1 << 20, flushDelay: Duration.zero),
+        client: MockClient(
+          (request) async => http.Response(
+            'stored',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(other.close);
+      await other.getBytes(url('b0'));
+      await other.flush();
+      await cache.clearAuthorized();
+      final response = await other.get(
+        url('b0'),
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.body, 'stored');
+      expect(
+        errors,
+        contains(
+          isA<NetCacheStoreException>()
+              .having(
+                (error) => error.incompleteClear,
+                'incompleteClear',
+                isNotNull,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                contains('${link.path} (resolved: ${a.path}) is in use'),
+              ),
+        ),
+      );
+    });
+
+    test('what it stores since is found where it opened, and nowhere '
+        'else', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'));
+      await cache.flush();
+      link.updateSync(b.path);
+      await cache.getBytes(url('w0'));
+      await cache.flush();
+      expect(
+        disk.transientDirectory.path,
+        '${a.resolveSymbolicLinksSync()}${sep}files',
+      );
+      await cache.close();
+      expect(b.listSync(), isEmpty);
+      final next = NetCache(
+        store: DiskStore(a, maxBytes: 1 << 20),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(next.close);
+      for (final name in ['a0', 'w0']) {
+        final response = await next.get(
+          url(name),
+          policy: CachePolicy.cacheOnly,
+        );
+        expect(response.body, 'of nobody');
+      }
+    });
+
+    test('a body cut off, and a sign-out whose index cannot be written, '
+        'once the link leads elsewhere: the part of the body and the mark of '
+        'the sign-out are in the directory that it opened', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      var refused = false;
+      Future<void> refuse(String operation, String path) async {
+        final name = path.split(sep).last;
+        if (refused &&
+            (operation == 'append' && name == 'index' ||
+                operation == 'rename' && name.startsWith('index.'))) {
+          throw FileSystemException('Refused by the test', path);
+        }
+      }
+
+      DiskStore.debugRetryOnNoPlatform = true;
+      DiskStore.debugBeforeFileOperation = refuse;
+      DiskStore.debugBeforeIndexAppend = (path) => refuse('append', path);
+      addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
+      const length = 2000;
+      var cut = true;
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 16 << 20,
+          flushDelay: const Duration(hours: 1),
+          logLevel: LogLevel.none,
+        ),
+        memoryMaxBytes: 0,
+        retry: RetryOptions.none,
+        resume: const ResumeOptions(minBytes: 1),
+        logLevel: LogLevel.none,
+        client: MockClient.streaming((request, _) async {
+          final body = utf8.encode('A' * length);
+          final headers = {
+            'cache-control': 'max-age=600',
+            'etag': '"v1"',
+            'accept-ranges': 'bytes',
+          };
+          if (request.url.path == '/part' && cut) {
+            cut = false;
+            return http.StreamedResponse(
+              () async* {
+                yield body.sublist(0, length ~/ 2);
+                throw http.ClientException('Connection reset');
+              }(),
+              200,
+              contentLength: length,
+              headers: headers,
+              request: request,
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(body),
+            200,
+            contentLength: length,
+            headers: headers,
+            request: request,
+          );
+        }),
+      );
+      addTearDown(cache.close);
+      await cache.getBytes(url('a0'), headers: ofA);
+      await cache.flush();
+      link.updateSync(b.path);
+      await expectLater(
+        cache.get(url('part'), headers: ofA),
+        throwsA(isA<NetCacheNetworkException>()),
+      );
+      // The store keeps the part once the request failed.
+      await cache.flush();
+      expect(Directory('${a.path}${sep}partial').listSync(), isNotEmpty);
+      refused = true;
+      await cache.clearAuthorized();
+      expect(File('${a.path}${sep}pending-clear').existsSync(), isTrue);
+      expect(b.listSync(), isEmpty);
     });
   });
 

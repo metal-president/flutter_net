@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -253,29 +254,47 @@ class _NetImageViewState extends State<NetImageView>
       _info == null ? null : _completerOf(_stream)?.cacheInfo;
 
   @override
+  CacheInfo? get shownThumbnailInfo => _thumb == null ? null : _thumbCacheInfo;
+
+  /// The cache metadata of [_thumb] (meaningful only while it is set): of
+  /// the stream that gave it, which a later thumbnail URL replaces.
+  CacheInfo? _thumbCacheInfo;
+
+  @override
+  CacheInfo? get shownPreviousInfo =>
+      _previous == null ? null : _previousCacheInfo;
+
+  /// The cache metadata of [_previous] (meaningful only while it is set).
+  CacheInfo? _previousCacheInfo;
+
+  @override
   bool get hasError => _error != null;
 
   /// Whether the user signed out and the image waits to be loaded again.
   bool _signedOut = false;
 
-  /// The counts of sign-outs and of the clears of its cache when the
-  /// widget got its fixed headers: when it was made, and again when they
-  /// changed (see [_headersOfBefore]).
-  late _SignOutMark _headersMark;
+  /// The fixed headers that the widget had, with the counts of the
+  /// sign-outs and of the clears of the caches that `NetImage` watches from
+  /// when it first had them (see [_headersOfBefore]).
+  final _seen = _SeenHeaders();
 
   /// Whether the image is not loaded, for the headers of [_headersOfBefore].
   bool _heldForSignOut = false;
   bool _heldLogged = false;
 
-  /// Whether [provider] has fixed headers with credentials (see
-  /// [_SignOutMark.cacheOfCredentials]) that the widget got before a
-  /// sign-out (`NetImage.clearAuthorized`, `NetImage.clearAll`) started or
-  /// ended, or before a clear of its cache that the app or another tab
-  /// made ended (see [_SignOutMark]): they may be the credentials of the
-  /// user who signed out, and no load starts with them. Headers that the
-  /// widget gets afterwards load as usual.
+  /// Notes the fixed headers of [provider] as the widget sees them now (see
+  /// [_SeenHeaders.saw]), and returns whether they hold credentials (see
+  /// [_SignOutMark.cacheOfCredentials]) that the widget had before a
+  /// sign-out (`NetImage.clearAuthorized`, `NetImage.clearAll`) or a clear
+  /// that another tab made started or ended, or before a clear that the app
+  /// made of the cache that it has them with now ended (see
+  /// [_SignOutMark]): a map that it
+  /// had then (whatever the app put in it since), or what such a map held
+  /// when the widget saw it, in any map (see [_SeenHeaders]). They may be
+  /// the credentials of the user who signed out, and no load starts with
+  /// them. Headers that the widget did not have before load as usual.
   bool _headersOfBefore(NetImageProvider provider) =>
-      _SignOutMark.cacheOfCredentials(provider) != null && _headersMark.passed;
+      _seen.saw(provider) && _SignOutMark.cacheOfCredentials(provider) != null;
 
   /// Shows that the image is not loaded (see [_headersOfBefore]): the
   /// `errorBuilder`, or the placeholder when there is none. Nothing of the
@@ -289,8 +308,9 @@ class _NetImageViewState extends State<NetImageView>
         LogLevel.info,
         'NetImage: ${widget.provider.cacheKey ?? widget.provider.url} is '
         'not loaded: its fixed headers with credentials were given before '
-        'a sign-out. Give it the headers of the next user after the '
-        'sign-out, make it anew, or pass credentials with headersBuilder.',
+        'a sign-out, or before a clear of the cache that it has them with. '
+        'Give it headers that it did not have before, in a new map, make it '
+        'anew, or pass credentials with headersBuilder.',
       );
     }
     _stopListening(_thumbStream, _thumbListener, _thumbKey);
@@ -391,7 +411,7 @@ class _NetImageViewState extends State<NetImageView>
   @override
   void initState() {
     super.initState();
-    _headersMark = _SignOutMark.of(widget.provider);
+    _seen.saw(widget.provider);
   }
 
   @override
@@ -405,21 +425,15 @@ class _NetImageViewState extends State<NetImageView>
   @override
   void didUpdateWidget(NetImageView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // Other fixed headers are of after the sign-outs so far (see
-    // _headersOfBefore); a rebuild with the same ones is not.
-    // Compared with a copy: a map that the app changed in place counts.
-    final headersChanged = !mapEquals(
-      widget.provider.headers,
-      _headersMark.headers,
-    );
-    if (headersChanged) {
-      _headersMark = _SignOutMark.of(widget.provider);
-    }
+    // What the map of the old widget holds now (the app may have changed
+    // it in place), and the headers of the new one.
+    _seen.saw(oldWidget.provider);
+    final ofBefore = _headersOfBefore(widget.provider);
     // After a sign-out the image is loaded by reloadAfterSignOut, with
     // the widget of that moment.
     if (_signedOut) return;
     if (widget.provider != oldWidget.provider ||
-        (headersChanged && _heldForSignOut)) {
+        (_heldForSignOut && !ofBefore)) {
       _keepOnError = false;
       _resolve(keepShown: widget.keepOldImageOnUrlChange);
     }
@@ -520,6 +534,7 @@ class _NetImageViewState extends State<NetImageView>
     final provider = policy == null
         ? widget.provider
         : widget.provider.copyWith(policy: policy);
+    final shownBefore = shownInfo;
     final previousStream = _stream;
     _stopListening(previousStream, _listener, _key);
     _stream = null;
@@ -528,6 +543,7 @@ class _NetImageViewState extends State<NetImageView>
     if (keepShown && _info != null) {
       _disposeInfo(_previous);
       _previous = _info;
+      _previousCacheInfo = shownBefore;
       // The image of the provider that the widget had so far.
       _previousKey = _key?.cacheKey;
     } else if (!keepShown) {
@@ -611,6 +627,9 @@ class _NetImageViewState extends State<NetImageView>
         completer is NetImageStreamCompleter ? completer : null,
       );
       _previous = image;
+      _previousCacheInfo = completer is NetImageStreamCompleter
+          ? completer.cacheInfo
+          : null;
     }
   }
 
@@ -619,11 +638,8 @@ class _NetImageViewState extends State<NetImageView>
     _thumbStream = null;
     _thumbKey = null;
     final thumbnail = widget.thumbnail;
-    if (thumbnail == null ||
-        thumbnail.imageKey == null ||
-        _headersOfBefore(thumbnail)) {
-      return;
-    }
+    if (thumbnail == null || thumbnail.imageKey == null) return;
+    if (_headersOfBefore(thumbnail)) return;
     _thumbKey = thumbnail.keyFor(_configuration);
     final stream = thumbnail.resolve(_configuration);
     _thumbStream = stream;
@@ -847,9 +863,11 @@ class _NetImageViewState extends State<NetImageView>
       return;
     }
     _tagVector(info, _completerOf(_thumbStream));
+    final cacheInfo = _completerOf(_thumbStream)?.cacheInfo;
     _update(() {
       _disposeInfo(_thumb);
       _thumb = info;
+      _thumbCacheInfo = cacheInfo;
     });
   }
 
@@ -1089,35 +1107,54 @@ class _NetImageViewState extends State<NetImageView>
   }
 }
 
-/// The counts of sign-outs and of the clears of a cache at one moment
-/// (those of `SignOutWatch`): fixed headers with credentials of that
-/// moment are of before a sign-out once one started or ended since, or a
-/// clear of [cache] that the app or another tab made ended since (see
-/// `NetImageRegistry.clearsOf`).
+/// The counts of the sign-outs and of the clears of the caches that
+/// `NetImage` watches from the moment that the widget first had fixed
+/// headers (those of `SignOutWatch`): fixed headers with credentials of
+/// that moment are of before a sign-out once one started or ended since (a
+/// clear that another tab made counts as one), and of before a clear of a
+/// cache that the app made once the widget has them with a cache whose
+/// clear ended since (see
+/// `NetImageRegistry.passedSince`), also one that it had them with only
+/// after the clear. A clear of another cache does not count: the widget
+/// does not send them there. The clears count also for headers that held no
+/// credentials at that moment: the app may put them in the same map later.
 final class _SignOutMark {
-  /// Notes the counts now, for [headers] sent through [cache].
-  _SignOutMark(Map<String, String>? headers, this.cache)
-    : headers = headers == null ? null : Map.of(headers),
-      _signOuts = NetImageRegistry.signOuts,
-      _clears = cache == null ? 0 : NetImageRegistry.clearsOf(cache);
+  /// Notes the counts now, or those of the moment that [earlier] marks
+  /// (which have not passed a sign-out) noted for the same headers, when it
+  /// came before.
+  _SignOutMark(Iterable<_SignOutMark?> earlier)
+    : _signOuts = NetImageRegistry.signOuts,
+      _clears = earlier.fold(
+        NetImageRegistry.clears,
+        (clears, mark) =>
+            mark == null ? clears : math.min(clears, mark._clears),
+      );
 
-  /// Notes the counts now, for the fixed headers of [provider].
-  _SignOutMark.of(NetImageProvider provider)
-    : this(provider.headers, cacheOfCredentials(provider));
+  /// A mark that has passed a sign-out (headers of before, on every
+  /// cache): its count of sign-outs, -1, is never the current one.
+  _SignOutMark.passed() : _signOuts = -1, _clears = -1;
 
-  /// A copy of the headers.
-  final Map<String, String>? headers;
-
-  /// The cache of the headers, or null when they hold no credentials.
-  final NetCache? cache;
   final int _signOuts;
   final int _clears;
 
-  /// Whether a sign-out started or ended since, or a clear of [cache].
-  bool get passed {
-    final cache = this.cache;
-    return NetImageRegistry.signOuts != _signOuts ||
-        (cache != null && NetImageRegistry.clearsOf(cache) != _clears);
+  /// Whether a sign-out started or ended since.
+  bool get signedOut => NetImageRegistry.passedSince(_signOuts, _clears, null);
+
+  /// Whether a sign-out started or ended since, or a clear of [cache], the
+  /// cache that the widget has the headers with now.
+  bool passedWith(NetCache? cache) =>
+      NetImageRegistry.passedSince(_signOuts, _clears, cache);
+
+  /// The cache of [provider] when it has fixed headers (with credentials
+  /// or not), or null.
+  static NetCache? cacheOfHeaders(NetImageProvider provider) {
+    if (provider.headers == null) return null;
+    try {
+      return NetImageGlobals.cacheFor(provider.cache, provider.mode);
+    } on Object {
+      // The load fails as it does without this test.
+      return null;
+    }
   }
 
   /// The cache of [provider] when its fixed headers hold credentials (as
@@ -1135,19 +1172,97 @@ final class _SignOutMark {
   }
 }
 
+/// The fixed headers that a widget had: the maps that it got, and digests
+/// of what they held when it saw them (at its builds, its resolves, and
+/// each time a load may start: see [_HeldScrollAware]), each with a
+/// [_SignOutMark] of when the widget first had it. A map or a content that
+/// the widget had before a sign-out, or before a clear of the cache that it
+/// has it with now, is of before (see [saw]), and so is what a map of
+/// before holds when the widget sees it: the app may have changed that map
+/// in place. The maps are kept weakly; of the contents, the first one and
+/// the last seven (one seen again is one of the last ones again), so that a
+/// map that the app changes at every build (one with a signature, for
+/// example) does not make them grow. No header value is kept: a digest
+/// only.
+final class _SeenHeaders {
+  final _maps = Expando<_SignOutMark>();
+  final _digests = <int>[];
+  final _marks = <_SignOutMark>[];
+  static const _max = 8;
+
+  /// A digest of what a request with [headers] sends: one header for each
+  /// name in lower case (names that differ in case only name the same
+  /// header), with the last value given for it. Two contents with the same
+  /// digest count as one: that can only hold more.
+  static int _digest(Map<String, String> headers) {
+    final sent = {
+      for (final MapEntry(:key, :value) in headers.entries)
+        key.toLowerCase(): value,
+    };
+    return Object.hashAllUnordered([
+      for (final MapEntry(:key, :value) in sent.entries)
+        Object.hash(key, value),
+    ]);
+  }
+
+  /// Notes the fixed headers of [provider] as they are now: its map, and
+  /// what it holds, with its cache. What was of before a sign-out stays so;
+  /// otherwise the mark keeps the counts of the moment that the widget
+  /// first had them, so that they are of before a clear on the cache that
+  /// was cleared, and on that one only. Returns whether they are of before
+  /// with the cache of [provider]: its map, or what it holds.
+  bool saw(NetImageProvider provider) {
+    final headers = provider.headers;
+    if (headers == null) return false;
+    final digest = _digest(headers);
+    final at = _digests.indexOf(digest);
+    final ofMap = _maps[headers];
+    final ofContent = at >= 0 ? _marks[at] : null;
+    final cache = _SignOutMark.cacheOfHeaders(provider);
+    final passed =
+        (ofMap?.passedWith(cache) ?? false) ||
+        (ofContent?.passedWith(cache) ?? false);
+    final mark = (ofMap?.signedOut ?? false) || (ofContent?.signedOut ?? false)
+        ? _SignOutMark.passed()
+        : _SignOutMark([ofMap, ofContent]);
+    _maps[headers] = mark;
+    // Headers without credentials never wait (see _headersOfBefore): only
+    // the map is noted, for credentials that the app puts in it later.
+    if (at < 0 && _SignOutMark.cacheOfCredentials(provider) == null) {
+      return passed;
+    }
+    if (at == 0) {
+      _marks[0] = mark;
+      return passed;
+    }
+    if (at > 0) {
+      _digests.removeAt(at);
+      _marks.removeAt(at);
+    } else if (_digests.length == _max) {
+      _digests.removeAt(1);
+      _marks.removeAt(1);
+    }
+    _digests.add(digest);
+    _marks.add(mark);
+    return passed;
+  }
+}
+
 /// The `ScrollAwareImageProvider` of a view: a load that it defers while
-/// the list scrolls fast does not start once a sign-out or a clear passed
-/// since the resolve (see [_SignOutMark]), when the fixed headers of the
-/// provider hold credentials. The view shows that the image is not loaded.
+/// the list scrolls fast does not start when the fixed headers of the
+/// provider are of before a sign-out or a clear then (see
+/// [_NetImageViewState._headersOfBefore]; also credentials put in place in
+/// a map that held none at the resolve), and the view shows that the image
+/// is not loaded. What the map holds each time a load may start (also each
+/// time the list defers it again) is noted with the headers of the view.
 class _HeldScrollAware extends ScrollAwareImageProvider<NetImageKey> {
-  _HeldScrollAware(
+  const _HeldScrollAware(
     this._view, {
     required super.context,
     required NetImageProvider super.imageProvider,
-  }) : _mark = _SignOutMark.of(imageProvider);
+  });
 
   final _NetImageViewState _view;
-  final _SignOutMark _mark;
 
   @override
   void resolveStreamForKey(
@@ -1156,7 +1271,11 @@ class _HeldScrollAware extends ScrollAwareImageProvider<NetImageKey> {
     NetImageKey key,
     ImageErrorListener handleError,
   ) {
-    if (stream.completer == null && _mark.cache != null && _mark.passed) {
+    final provider = imageProvider as NetImageProvider;
+    // The credentials as the load would send them now: a map changed in
+    // place since the resolve counts (noted at each check). The view
+    // resolves each time with a new stream, which has no completer here.
+    if (_view._headersOfBefore(provider)) {
       // Only while the view still waits for this load: one that resolved
       // again meanwhile (other headers, another URL) is not held.
       if (_view.mounted && identical(_view._stream, stream)) {

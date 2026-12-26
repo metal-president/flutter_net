@@ -18,7 +18,13 @@ void main() {
   late bool renameRefused;
 
   setUp(() {
-    root = Directory.systemTemp.createTempSync('net_cache_part_removal');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_cache_part_removal')
+          .resolveSymbolicLinksSync(),
+    );
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     refused = false;
     renameRefused = false;

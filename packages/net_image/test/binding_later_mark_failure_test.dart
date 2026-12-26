@@ -50,7 +50,13 @@ void main() {
   }
 
   setUp(() {
-    root = Directory.systemTemp.createTempSync('net_image_binding_later');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_image_binding_later')
+          .resolveSymbolicLinksSync(),
+    );
     // The lookup of the platform, which needs the binding.
     debugApplicationCacheDirectory = () async {
       ServicesBinding.instance;

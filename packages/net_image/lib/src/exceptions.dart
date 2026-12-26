@@ -131,8 +131,8 @@ final class NetImageInvalidUrlException extends NetImageLoadException {
 
 /// The load was cancelled (for example because no widget shows the image
 /// anymore), or was not started: a `NetImage` loads nothing with fixed
-/// `headers` with credentials that it got before a sign-out (see
-/// `NetImage.clearAuthorized`).
+/// `headers` with credentials that it got before a sign-out, or before a
+/// clear of the cache that it has them with (see `NetImage.clearAuthorized`).
 final class NetImageCancelledException extends NetImageLoadException {
   /// Creates a cancellation error.
   const NetImageCancelledException(super.url, {this.cause});
@@ -144,13 +144,15 @@ final class NetImageCancelledException extends NetImageLoadException {
   String get message => 'Cancelled${url == null ? '' : ' loading $url'}';
 
   /// True, except for a load that was not started for the headers of
-  /// before a sign-out: trying again with the same headers loads nothing.
+  /// before a sign-out, or before a clear of the cache that the widget has
+  /// them with: trying again with the same headers loads nothing.
   @override
   bool get isTransient => !identical(cause, heldForSignOut);
 }
 
 /// The [NetImageCancelledException.cause] of a load that a `NetImage` did
-/// not start: its fixed headers with credentials are of before a sign-out.
+/// not start: its fixed headers with credentials are of before a sign-out,
+/// or before a clear of the cache that it has them with.
 const Object heldForSignOut = _HeldForSignOut();
 
 final class _HeldForSignOut {
@@ -158,7 +160,8 @@ final class _HeldForSignOut {
 
   @override
   String toString() =>
-      'Not started: fixed headers with credentials given before a sign-out';
+      'Not started: fixed headers with credentials given before a sign-out, '
+      'or before a clear of the cache that the widget has them with';
 }
 
 /// Converts an error of `net_cache` or of the HTTP client.

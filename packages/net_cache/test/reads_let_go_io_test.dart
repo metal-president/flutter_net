@@ -39,7 +39,12 @@ void main() {
   late List<NetLogRecord> logs;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_let_go');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_let_go'))
+          .resolveSymbolicLinksSync(),
+    );
     logs = [];
   });
 

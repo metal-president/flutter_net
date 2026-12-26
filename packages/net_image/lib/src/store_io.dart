@@ -40,9 +40,100 @@ typedef DiskStoreErrorHandler = void Function(
 /// Whether disk stores are available.
 const bool diskStoresAvailable = true;
 
-/// Replaces the lookup of the application cache directory, for tests.
+/// Whether [kept] and [next] keep their entries in the same directory: both a
+/// [DiskStore], or the store of a default disk cache (which opens one), whose
+/// directories are the same once links and `.` or `..` are resolved (the
+/// directory of a default store that has not looked it up yet is that of the
+/// default stores that looked it up, or that of another such store). The
+/// compare creates the directory of [next], the store that is used from now on,
+/// as it does when it opens; it creates none for [kept]. For [kept] that
+/// opened, both the path that its store resolved then
+/// ([DiskStore.resolvedPath]), where it keeps its files, and its path resolved
+/// now must be that of [next]: when its path leads elsewhere now (a link on the
+/// way changed, or the current directory for a relative path), [kept] is kept,
+/// as for another directory. For [kept] that has not opened yet, its path
+/// resolved now. False for any other store, whose directory cannot be told, and
+/// for a directory that the system cannot create or resolve (as one after a
+/// link to nothing, a loop of links, a file or a name that is too long, or one
+/// of [kept] that does not exist), which a store cannot open either, or whose
+/// resolved path has U+FFFD (which Windows gives for a name that it cannot
+/// convert, so that two such directories can resolve the same): [kept] is then
+/// kept, and cleared at the next sign-out.
+bool sameDiskDirectory(CacheStore kept, CacheStore next) {
+  final directory = _directoryOf(next, create: true);
+  if (directory == null) return false;
+  final resolved = _resolvedOf(kept);
+  return (resolved == null || resolved == directory) &&
+      directory == _directoryOf(kept, create: false);
+}
+
+/// The path that the disk store of [store] resolved when it opened, if it
+/// did (see [sameDiskDirectory]).
+String? _resolvedOf(CacheStore store) => switch (store) {
+  DiskStore() => store.resolvedPath,
+  _LazyDiskStore() => store._made?.resolvedPath,
+  _ => null,
+};
+
+/// The directory of [store] (see [sameDiskDirectory]): a path, the
+/// lookup of the application cache directory when no default store did
+/// it yet, or null.
+Object? _directoryOf(CacheStore store, {required bool create}) =>
+    switch (store) {
+      DiskStore() => _canonical(store.directory.path, create: create),
+      _LazyDiskStore() => switch (store._directory ??
+          _LazyDiskStore._lookedUp) {
+        final path? => _canonical(path, create: create),
+        null => _LazyDiskStore,
+      },
+      _ => null,
+    };
+
+/// The directory of [path] as the system resolves it, links and all. With
+/// [create], the directory is created first, as a store creates it when it
+/// opens, so that the system resolves the path that the store uses. Null
+/// when the directory cannot be created or resolved (one that does not
+/// exist, without [create]), when its resolved path has U+FFFD, or when
+/// the compare fails (see [sameDiskDirectory]).
+String? _canonical(String path, {required bool create}) {
+  try {
+    if (debugCanonicalFails?.call(path) ?? false) {
+      throw ArgumentError.value(path, 'path');
+    }
+    final directory = Directory(path);
+    if (create) directory.createSync(recursive: true);
+    final resolved = directory.resolveSymbolicLinksSync();
+    // Windows gives U+FFFD for a name that it cannot convert, and two
+    // directories whose names differ only there resolve the same: another
+    // directory.
+    return resolved.contains('\u{FFFD}') ? null : resolved;
+  } on Object {
+    // A directory that the system cannot create or resolve, which a store
+    // cannot open either: another directory.
+    return null;
+  }
+}
+
+/// Makes the directory compare (see [sameDiskDirectory]) fail for the
+/// paths that it returns true for, for tests: such a path counts as
+/// another directory.
 @visibleForTesting
-Future<Directory> Function()? debugApplicationCacheDirectory;
+bool Function(String path)? debugCanonicalFails;
+
+/// Replaces the lookup of the application cache directory, for tests.
+/// Setting it forgets the directory that the default stores looked up (see
+/// [sameDiskDirectory]).
+@visibleForTesting
+Future<Directory> Function()? get debugApplicationCacheDirectory =>
+    _debugApplicationCacheDirectory;
+
+@visibleForTesting
+set debugApplicationCacheDirectory(Future<Directory> Function()? lookUp) {
+  _debugApplicationCacheDirectory = lookUp;
+  _LazyDiskStore._lookedUp = null;
+}
+
+Future<Directory> Function()? _debugApplicationCacheDirectory;
 
 /// Whether [store] keeps its entries on disk: false for a memory store, or
 /// for a disk store that fell back to memory.
@@ -58,7 +149,7 @@ Future<bool> storeUsesDisk(CacheStore store) async {
   }
 }
 
-final class _LazyDiskStore extends CacheStore {
+final class _LazyDiskStore extends CacheStore implements CloseAwareStore {
   _LazyDiskStore(
     this._maxBytes,
     this._memoryBytes,
@@ -67,6 +158,12 @@ final class _LazyDiskStore extends CacheStore {
   );
 
   final String? _directory;
+
+  /// The application cache directory's `net_image`, once a default store
+  /// without a directory of its own looked it up (see
+  /// [sameDiskDirectory]).
+  static String? _lookedUp;
+
   final int _maxBytes;
   final int _memoryBytes;
   final DiskStoreErrorHandler _onError;
@@ -112,6 +209,21 @@ final class _LazyDiskStore extends CacheStore {
 
   bool _closed = false;
   CacheStore? _resolved;
+
+  /// The disk store, once it is made (see [closeStarted]).
+  DiskStore? _made;
+
+  /// Whether the cache of this store started to close.
+  bool _cacheClosing = false;
+
+  /// Passes the call on to the disk store, now or once it is made: a disk
+  /// store of this isolate that opens its directory meanwhile waits for its
+  /// close.
+  @override
+  void closeStarted() {
+    _cacheClosing = true;
+    _made?.closeStarted();
+  }
 
   @override
   int get maxBytes => _resolved?.maxBytes ?? _maxBytes;
@@ -194,6 +306,7 @@ final class _LazyDiskStore extends CacheStore {
     }
     _waitingForBinding = false;
     _lookupFailure = null;
+    if (_directory == null) _lookedUp = directory.path;
     late final DiskStore store;
     store = DiskStore(
       directory,
@@ -206,6 +319,8 @@ final class _LazyDiskStore extends CacheStore {
       // net_image.
       logLevel: LogLevel.none,
     );
+    _made = store;
+    if (_cacheClosing) store.closeStarted();
     if (_clearOwed) {
       // What earlier runs stored, of the user who signed out meanwhile
       // too: removed before anything of it can be read.

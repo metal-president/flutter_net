@@ -16,7 +16,7 @@ import 'store.dart';
 /// other. The memory part holds at most [memoryBytes]; entries are removed
 /// in the order of [CacheStore.evictionCandidates] (by the time of `clock`),
 /// and [onEvicted] is called for each.
-final class SplitStore extends CacheStore {
+final class SplitStore extends CacheStore implements CloseAwareStore {
   /// Creates a split store over [main].
   SplitStore(
     this.main, {
@@ -268,6 +268,11 @@ final class SplitStore extends CacheStore {
   // The memory part keeps nothing beyond its entries.
   @override
   Future<void> beforeClear(CacheClearScope scope) => main.beforeClear(scope);
+
+  @override
+  void closeStarted() {
+    if (main case final CloseAwareStore main) main.closeStarted();
+  }
 
   @override
   Future<void> clearsDone() => main.clearsDone();

@@ -41,7 +41,13 @@ void main() {
   var copies = 0;
 
   setUp(() {
-    root = Directory.systemTemp.createTempSync('net_cache_vary');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_cache_vary')
+          .resolveSymbolicLinksSync(),
+    );
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     errors = [];
     logs = [];

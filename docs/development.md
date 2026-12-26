@@ -35,8 +35,20 @@ Package rules:
 - Dependencies come only from the Dart and Flutter teams. The one
   exception: `net_svg` gets `xml` and `petitparser` through `flutter_svg`.
   No package has native code of its own.
-- No synchronous I/O on the main isolate. Timers stop when a cache is
-  closed or a widget is disposed.
+- No synchronous I/O on the main isolate, with one exception: the setters
+  of `NetImage.defaultCache` and `NetImage.memoryCache` compare the
+  directory of the new cache with those of the caches that they replace
+  (`sameDiskDirectory` in `packages/net_image/lib/src/store_io.dart`), and,
+  while a sign-out with a cache runs, with those of its caches that are
+  closed (also for a default cache that `net_image` makes, and a cache of
+  the app's own that it first loads an image through). A setter cannot wait,
+  and a replaced cache on the same directory must be closed before the new
+  one opens there. The compare creates the directory of the new cache and
+  lets the system resolve the paths (`createSync`,
+  `resolveSymbolicLinksSync`): about 10 µs a call on a local disk on Linux
+  (5 to 25 µs), about 50 µs when it creates three levels, a few ms at worst
+  under load, and longer on a network disk, where a call can stall.
+- Timers stop when a cache is closed or a widget is disposed.
 - The clock, the HTTP client and the store can be replaced, so every
   behavior can be tested without real time or network.
 - Cache behavior tests are tables of cases (headers in, decision out).

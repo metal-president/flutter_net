@@ -321,6 +321,29 @@ abstract class CacheStore {
   Future<void> close();
 }
 
+/// What a [CacheStore] implements to be told when the close of its cache
+/// starts.
+///
+/// For a store that keeps a directory that another store of the same
+/// isolate may open meanwhile, as a `DiskStore` does: that other store waits
+/// for the close of this one instead of finding the directory held, also while
+/// the cache still ends its own work. A store of your own that wraps a store
+/// that is one implements it too, and passes [closeStarted] on: else the
+/// other store waits only from the [CacheStore.close] of the store behind
+/// it, and finds the directory held before that.
+///
+/// A type of its own, apart from [CacheStore], so that a store that
+/// implements [CacheStore] has nothing to add for it.
+abstract interface class CloseAwareStore {
+  /// Called by the cache when its `NetCache.close` starts, before it ends
+  /// its own work (it stops its downloads, and waits for the writes and
+  /// removals in progress) and calls [CacheStore.close]: the store is
+  /// closing from now on. Called once, also when the store was not used
+  /// yet. What it throws goes to the `onError` of the cache, as a
+  /// `NetCacheStoreException`, and the close goes on.
+  void closeStarted();
+}
+
 /// Writes one body into a [CacheStore].
 abstract interface class CacheWriter {
   /// Appends [chunk] to the body. The readers of the response have the same

@@ -26,7 +26,12 @@ void main() {
   late Directory root;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_get_file');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_get_file'))
+          .resolveSymbolicLinksSync(),
+    );
     // The directory of temporary files without a DiskStore: one of the
     // test on Linux (elsewhere the system's, shared by the tests).
     debugTemporaryFilesBase = root.path;

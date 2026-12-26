@@ -3590,7 +3590,7 @@ class NetCache {
   /// entry that the call removed (marked authorized or not), [onError] gets
   /// such an error at the end of the call (unless a sign-out before it left
   /// something, or another one runs: the mark then stays), and the store
-  /// deletes them when it opens next. A file that [getFile] returned for an
+  /// deletes them when it opens next. A file that `getFile` returned for an
   /// entry that the call removes stays until it is released, as with [remove]
   /// (but for that of an authorized request, which [clearAuthorized] deleted):
   /// release the files of the user who signs out. A stored response that [test]
@@ -4322,18 +4322,17 @@ class NetCache {
   /// wait for the read of an encrypted body that still waits for a file
   /// slot of a `DiskStore` (all `maxOpenFiles` in use): its file goes once
   /// that read has one, or as the store closes (on Windows, when the store
-  /// is opened next). The files
-  /// that `NetCacheFiles.getFile` returned for such requests are deleted,
-  /// also a stored file that it protects, and a `getFile` of such a
-  /// request in progress throws [NetCacheCancelledException] (see
-  /// `getFile`). A
-  /// response that starts to arrive after the call is not written at all: its
-  /// [CacheInfo.isStored] is false, with [NotStoredReason.authorized].
-  /// If a store does not end the write of a body within [responseTimeout]
-  /// + [idleTimeout], this goes on without it: the temporary file is then
-  /// deleted when that write ends, or when the store is opened next. A
-  /// [close] that comes meanwhile ends this wait at once, and waits for
-  /// that write itself before it closes the store.
+  /// is opened next). The files that `NetCacheFiles.getFile` returned for
+  /// such requests are deleted, also a stored file that it protects, and a
+  /// `getFile` of such a request in progress throws
+  /// [NetCacheCancelledException] (see `getFile`). A response that starts to
+  /// arrive after the call is not written at all: its [CacheInfo.isStored]
+  /// is false, with [NotStoredReason.authorized]. If a store does not end
+  /// the write of a body within [responseTimeout] + [idleTimeout], this goes
+  /// on without it: the temporary file is then deleted when that write ends,
+  /// or when the store is opened next. A [close] that comes meanwhile ends
+  /// this wait at once, and waits for that write itself before it closes the
+  /// store.
   ///
   /// First, it lets the store remove what it keeps that the removal of
   /// entries does not reach (`CacheStore.beforeClear`): a `DiskStore` that
@@ -5222,20 +5221,20 @@ class NetCache {
   /// continue it. A [put] in progress stores its entry after the clear,
   /// unless the entry has the mark of an authorized request, or a removal
   /// for a sign-out called after the put is for it (see [put]), and so
-  /// does a request that is not authorized and whose body is
-  /// still arriving: its response is stored when it ends. Every file
-  /// that `NetCacheFiles.getFile` returned is deleted, and a `getFile` of
-  /// an authorized request in progress throws [NetCacheCancelledException]
-  /// (see `getFile`).
-  /// When this signs a user out, the order of [clearAuthorized] holds:
-  /// the credentials cleared or replaced before the call, the requests of
-  /// the next user started when it has returned (a request made during
-  /// the call waits for the removal, as during [clearAuthorized]). As
-  /// [clearAuthorized] does, it first lets the store remove what it keeps
-  /// that its clear does not reach (`CacheStore.beforeClear`); when that
-  /// fails, [onError] gets a [NetCacheStoreException] with
-  /// [NetCacheStoreException.incompleteClear] set to [CacheClearScope.all],
-  /// and this goes on: that failure does not make it throw.
+  /// does a request that is not authorized and whose body is still
+  /// arriving: its response is stored when it ends. Every file that
+  /// `NetCacheFiles.getFile` returned is deleted, and a `getFile` of an
+  /// authorized request in progress throws [NetCacheCancelledException]
+  /// (see `getFile`). When this signs a user out, the order of
+  /// [clearAuthorized] holds: the credentials cleared or replaced before
+  /// the call, the requests of the next user started when it has returned
+  /// (a request made during the call waits for the removal, as during
+  /// [clearAuthorized]). As [clearAuthorized] does, it first lets the store
+  /// remove what it keeps that its clear does not reach
+  /// (`CacheStore.beforeClear`); when that fails, [onError] gets a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
+  /// set to [CacheClearScope.all], and this goes on: that failure does not
+  /// make it throw.
   ///
   /// When the store cannot be emptied (whatever the store and the reason:
   /// a `DiskStore` that cannot tell whose its directory is or cannot write
@@ -5244,22 +5243,20 @@ class NetCache {
   /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
   /// set to [CacheClearScope.all] and what the store threw as its `cause`
   /// (as it is, when the store threw such an exception): the same failure
-  /// arrives both ways. The responses of
-  /// authorized requests are removed all the same, as [clearAuthorized]
-  /// removes them, and [updates] receives the change of a
-  /// [clearAuthorized] ([CacheClearScope.authorized]) instead of that of a
-  /// clear: an app that calls this when the user signs out leaves none of
-  /// them for the next user while it runs (a [close] that is called
+  /// arrives both ways. The responses of authorized requests are removed all
+  /// the same, as [clearAuthorized] removes them, and [updates] receives the
+  /// change of a [clearAuthorized] ([CacheClearScope.authorized]) instead of
+  /// that of a clear: an app that calls this when the user signs out leaves
+  /// none of them for the next user while it runs (a [close] that is called
   /// meanwhile closes the store after that removal). When that removal
   /// fails too, its failure is logged. A `DiskStore` keeps the mark of
   /// the removal (see [clearAuthorized]) until it has emptied its entries
   /// and written that (a later [flush], [clear] or [close] finds it
   /// written): if the app ends before, the next start removes every
-  /// response again. One whose
-  /// directory cannot be written at all (the mark neither) leaves its
-  /// files as they are: if the app ends before the directory can be
-  /// written again, the next start may find those responses again. Call
-  /// this again then.
+  /// response again. One whose directory cannot be written at all (the
+  /// mark neither) leaves its files as they are: if the app ends before
+  /// the directory can be written again, the next start may find those
+  /// responses again. Call this again then.
   ///
   /// A `DiskStore` that empties itself and cannot delete some of its files
   /// (they are in use, or the directory refuses) still returns. The files
@@ -5271,14 +5268,13 @@ class NetCache {
   /// at each flush that it starts by itself (not the metadata file of a
   /// part, whose name the part of a new download of the same response
   /// uses); those of its entries that are still there are deleted when the
-  /// store is opened next. If the
-  /// app ends while such a part is still there, the next start removes it
-  /// again (the mark stays while it is there). The store's own `onError` and
-  /// log (those of the `DiskStore`, not [onError] of the cache) get one
-  /// report with the number of the files. When the clear fails instead
-  /// (the store cannot write its index either), that number is in the
-  /// log of the store only; the clear that succeeds later reports how
-  /// many are left then.
+  /// store is opened next. If the app ends while such a part is still there,
+  /// the next start removes it again (the mark stays while it is there). The
+  /// store's own `onError` and log (those of the `DiskStore`, not [onError]
+  /// of the cache) get one report with the number of the files. When the
+  /// clear fails instead (the store cannot write its index either), that
+  /// number is in the log of the store only; the clear that succeeds later
+  /// reports how many are left then.
   Future<void> clear() async {
     _checkOpen();
     _clearsRunning++;
@@ -6376,6 +6372,16 @@ class NetCache {
   Future<void> _closeOnce() async {
     _closed = true;
     _closing.complete();
+    // At once: a store of this isolate that opens the directory of this
+    // one meanwhile waits for its close (see CloseAwareStore).
+    try {
+      if (_store case final CloseAwareStore store) store.closeStarted();
+    } on Object catch (error, stack) {
+      _reportError(
+        NetCacheStoreException('Telling the store of the close failed', error),
+        stack,
+      );
+    }
     unawaited(_clearsElsewhere.cancel());
     // The requests that wait for the removal of a sign-out stop waiting
     // (see _removalsEnded), and fail as cancelled.

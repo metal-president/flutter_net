@@ -3,11 +3,21 @@
 This version fixes more cases in which what a user who had signed out
 (`clearAuthorized`, `clear`) left was returned again, also at the next
 start of the app: see Fixes. Most of them are in 0.2.0 and 0.1.0 too:
-move to this version. A subclass of `NetCache` that overrides `put`,
-`putStream` or `removeWhere` has to add their new parameter, and a store
-of your own that wraps another store, or implements `CacheStore`, has to
-pass on or add `beforeClear`, `clearsDone` and `clearedElsewhere` (see
-New).
+move to this version (see "Moving from 0.2.0").
+
+### Moving from 0.2.0
+
+- A store written with `implements CacheStore` no longer compiles: this
+  version adds `beforeClear`, `clearsDone` and `clearedElsewhere` to
+  `CacheStore`, each with a default implementation for a store that
+  extends it. Extend `CacheStore`, as the README asks since 0.2.0, or add
+  the three (see New).
+- A store of your own that wraps another store has to pass the three on
+  to it, and one that wraps a `DiskStore` should implement
+  `CloseAwareStore` too (see New).
+- A subclass of `NetCache` that overrides `put`, `putStream` or
+  `removeWhere` has to add their new parameter (`authorized` for the first
+  two, `forSignOut` for `removeWhere`; see New).
 
 ### Fixes
 
@@ -239,8 +249,18 @@ New).
   and then opened the same directory (after another part of the app
   closed the cache without waiting, for example), found the directory
   still held, and the new store worked in memory or threw. A later call
-  now returns when the first one does, once the directory is released
-  (see Behaviour changes). Since 0.1.0.
+  now returns when the first one does, once the directory is released (see
+  Behaviour changes). Since 0.1.0. A `DiskStore` that opens a directory, or
+  deletes what earlier runs stored there (at a clear, when it could not open
+  it), while a store of the same isolate that took the directory is
+  closing it (from the start of the `close` of its `NetCache`, which
+  closes the store once its own work ended; also a `DiskStore` closed
+  while it still opens, and one that waited with it, took the directory
+  first, and is closing: each is waited for), also waits until that close
+  released it, 10 seconds at most in all (then it fails as before, as for
+  a store that keeps it open): before, it found the directory held at
+  once, also right after another part of the app started the close without
+  waiting.
 - On platforms other than Windows, a `DiskStore.close` called while a
   `clear` that was not waited for moved the store to memory (it could not
   lock the directory again) could return while the store still had its
@@ -274,6 +294,16 @@ New).
   for the files of authorized responses too: it now tries again to delete
   them at each `flush`, at a sign-out and as it closes, as it does with
   the files that it deletes one by one. Since 0.1.0.
+- A `DiskStore` whose path led to another directory while it was open (a
+  link on the way that leads elsewhere, or a change of the current
+  directory when the path is relative) went on in that one: its clears
+  left what it had stored in the directory that it opened, where a later
+  store found it. It now keeps its files, and those of
+  `transientDirectory`, in the directory that it resolved when it opened
+  (`resolvedPath`), and the paths that `getFile` returns start with that
+  path once it opened. When that path has U+FFFD, which Windows gives in
+  place of a name that it cannot read, the store uses its path as before
+  (see `DiskStore.directory`). Since 0.1.0.
 
 ### New
 
@@ -298,6 +328,23 @@ New).
   store of your own that wraps another store has to pass it on, as it
   does `beforeClear`. A store written with `implements CacheStore` has to
   add it.
+- `CloseAwareStore`, a type apart from `CacheStore` with one method,
+  `closeStarted`, which the cache calls on a store that is one when its
+  `close` starts, before it ends its own work and closes the store: a
+  `DiskStore` is one, and notes then that it is closing, so that another
+  `DiskStore` of the same isolate that opens the directory meanwhile waits
+  for its close (see Fixes). A store of your own that wraps a store that is
+  one implements it too and passes the call on: else another `DiskStore`
+  that opens the directory meanwhile waits only from the `close` of the
+  store behind it, and finds the directory held before that. A store that
+  implements `CacheStore` has nothing to add for it.
+- `DiskStore.resolvedPath`: the path of the directory as the store
+  resolved it when it opened (links, `.` and `..` resolved), or null
+  before that and when it could not make or resolve the directory. It does
+  not change afterwards, also when a link on the way leads elsewhere
+  later: the store keeps its files there, unless it has U+FFFD (see
+  Fixes). `NetImage` compares it with the directory of a new default
+  cache.
 - `NetCacheStoreException.incompleteClear` (and the constructor of the
   same name): set on the error of a `clearAuthorized`, a `clear` or a
   `removeWhere` with `forSignOut` that could not remove everything it

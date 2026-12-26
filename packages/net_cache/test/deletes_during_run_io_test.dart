@@ -38,7 +38,12 @@ void main() {
   late List<String> operations;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_deletes_run');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_deletes_run'))
+          .resolveSymbolicLinksSync(),
+    );
     locked = false;
     operations = [];
     // A delete that fails is not retried at once, on Windows either: the

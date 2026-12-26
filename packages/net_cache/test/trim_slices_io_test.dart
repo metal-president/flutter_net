@@ -34,7 +34,12 @@ void main() {
   );
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_trim_slices');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_trim_slices'))
+          .resolveSymbolicLinksSync(),
+    );
     time = DateTime.utc(2026, 1, 1);
     errors = [];
     firstDelete = Completer<void>();

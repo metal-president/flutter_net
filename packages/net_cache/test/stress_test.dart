@@ -107,7 +107,12 @@ final class _Disk extends StressPlatform {
 
   @override
   Future<void> setUp(int seed) async {
-    root = await Directory.systemTemp.createTemp('net_cache_stress');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_stress'))
+          .resolveSymbolicLinksSync(),
+    );
     _noted = null;
     // (Without faults, no hook: the runs keep the timing of an app. The
     // retries of the store are then not noted.)

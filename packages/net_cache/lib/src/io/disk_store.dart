@@ -86,10 +86,13 @@ const _maxReadChunk = 1024 * 1024;
 ///
 /// Only one store at a time may use a directory: the store takes a file lock,
 /// and operations fail with [NetCacheStoreLockedException] when another process
-/// holds it or another store of the same isolate uses the directory. The lock
-/// is per process on Android, iOS, macOS and Linux, so give each isolate its
-/// own directory. With [fallbackToMemory], a store that cannot use its
-/// directory keeps working in memory instead.
+/// holds it or another store of the same isolate uses the directory. A store
+/// of the same isolate whose [close] started (from the start of the close
+/// of its cache: see [closeStarted]) is waited for once it took the directory,
+/// until it released it (10 seconds at most in all): one that had not taken it
+/// yet is not. The lock is per process on Android, iOS, macOS and Linux, so
+/// give each isolate its own directory. With [fallbackToMemory], a store that
+/// cannot use its directory keeps working in memory instead.
 ///
 /// The store reads its index on first use, asynchronously.
 ///
@@ -102,7 +105,7 @@ const _maxReadChunk = 1024 * 1024;
 /// With a [cipher], the store encrypts the bodies, the response headers
 /// and the records of its index, and names its files with an HMAC of their
 /// ids (see [StoreCipher]).
-final class DiskStore extends CacheStore {
+final class DiskStore extends CacheStore implements CloseAwareStore {
   /// Creates a store in [directory], which is created if needed and should be
   /// used by nothing else. A directory that no store has used (it has no
   /// `index` file) cannot be used when it holds an `index` that is not a file,
@@ -137,9 +140,8 @@ final class DiskStore extends CacheStore {
   ///   earlier runs stored there at a sign-out or a clear of the cache,
   ///   when it can take the directory then (see [beforeClear]; in a
   ///   directory that no store used, only the files of the store's names).
-  ///   A
-  ///   store whose directory was deleted while it runs, and that finds the
-  ///   directory locked by a store of another process when it makes it
+  ///   A store whose directory was deleted while it runs, and that finds
+  ///   the directory locked by a store of another process when it makes it
   ///   again (or cannot write its owner file there, or cannot lock it
   ///   again for a [clear]), works in memory whatever this setting (on
   ///   Android, iOS, macOS and Linux). When it does so, it deletes the
@@ -195,6 +197,11 @@ final class DiskStore extends CacheStore {
   /// lock file, for tests: the release waits for the future it returns.
   @visibleForTesting
   static Future<void> Function()? debugBeforeLockRelease;
+
+  /// Called when a store of this isolate starts to wait for the close of
+  /// another one of this isolate that holds its directory, for tests.
+  @visibleForTesting
+  static void Function()? debugWaitsForClose;
 
   /// What the store holds now (file slots, files in use, writers), to tell
   /// why something waits. For tests.
@@ -264,7 +271,36 @@ final class DiskStore extends CacheStore {
   static bool debugRetryOnNoPlatform = false;
 
   /// The directory of the store.
+  ///
+  /// When it opens, the store resolves this path ([resolvedPath]), and from
+  /// then on it makes the path of each file from the resolved one: a link on
+  /// the way to the directory that leads elsewhere later, or a change of the
+  /// current directory when the path is relative, does not move the store.
+  /// Before that, and when it could not make or resolve the directory, it makes
+  /// them from this path; so it does too when the resolved path has U+FFFD
+  /// (which Windows gives in place of a name that it cannot read), and such a
+  /// change then moves it. The names on the way (also those of the current
+  /// directory, when the path is relative) are to be UTF-8: with another name,
+  /// the store can wait for ever to open (and its clears and its close with
+  /// it), and a replacement of a cache over the store in `net_image` can stop
+  /// the isolate; so can, during a sign-out there with a cache that is closed
+  /// meanwhile, a cache that `net_image` is given, makes or first uses, when
+  /// the store is that of the closed one or of the new one.
   final Directory directory;
+
+  /// The path of [directory] as the store resolved it when it opened
+  /// (absolute, with links, `.` and `..` resolved; also when it could not
+  /// use the directory then, as another store held it), or null until it
+  /// has resolved it (before its first operation, for example) and when it
+  /// could not make or resolve the directory. Once set, it does not change:
+  /// also when a link on the way leads elsewhere later, and once the store
+  /// is closed. The store keeps its files there, unless it has U+FFFD (see
+  /// [directory]).
+  String? get resolvedPath => _resolvedPath;
+  String? _resolvedPath;
+
+  /// [resolvedPath] once set, unless it has U+FFFD (see [_root]).
+  String? _resolvedRoot;
 
   /// The most body files open at once.
   final int maxOpenFiles;
@@ -364,6 +400,71 @@ final class DiskStore extends CacheStore {
   /// The deletions of [beforeClear] in progress in this isolate, by
   /// directory: a store that opens a directory waits for its deletion.
   static final _sweeps = <String, Completer<void>>{};
+
+  /// The directories of the stores of this isolate that are closing (their
+  /// [close], or that of their cache, started: see [closeStarted]), until
+  /// they release them: a store that opens one of them, or deletes what is
+  /// there ([_sweepDirectory]), waits for that first (see [_holderOf]).
+  static final _closingDirectories = <String, Completer<void>>{};
+
+  /// The mark of this store in [_closingDirectories], if any.
+  Completer<void>? _closingMark;
+
+  /// Whether the cache of this store started to close (see
+  /// [closeStarted]).
+  bool _cacheClosing = false;
+
+  /// Notes that the cache of this store started to close: a store of this
+  /// isolate that opens the directory from now on waits for the close of
+  /// this one, also while the cache still ends its own work before it calls
+  /// [close]. A store that is still opening notes it once it opened.
+  @override
+  void closeStarted() {
+    _cacheClosing = true;
+    _markClosing();
+  }
+
+  /// Notes that this store is closing (its [close], or that of its cache,
+  /// started), while it holds its directory (see [_closingDirectories]).
+  void _markClosing() {
+    final canonical = _canonicalPath;
+    if (canonical == null || _closingMark != null) return;
+    _closingMark = _closingDirectories[canonical] ??= Completer<void>();
+  }
+
+  /// Ends the mark of [_markClosing]: the directory was released, or the
+  /// close ended.
+  void _endClosingMark() {
+    final mark = _closingMark;
+    if (mark == null) return;
+    _closingMark = null;
+    _closingDirectories.removeWhere((_, closing) => identical(closing, mark));
+    if (!mark.isCompleted) mark.complete();
+  }
+
+  /// What a store of this isolate that takes [canonical] waits for first,
+  /// or null when there is nothing: the release by a store that is closing
+  /// it (see [_closingDirectories]), until [waited] reached 10 seconds (a
+  /// directory that such a store still holds then is one that another
+  /// store has: see [NetCacheStoreLockedException]); and, with [sweeps], a
+  /// deletion of [_sweepDirectory] there. The caller asks again after each
+  /// wait, and takes the directory in the same turn once there is nothing:
+  /// another store that waited too may have taken it meanwhile, and started
+  /// to close.
+  static Future<void>? _holderOf(
+    String canonical,
+    Stopwatch waited, {
+    required bool sweeps,
+  }) {
+    final closing = _closingDirectories[canonical];
+    final left = const Duration(seconds: 10) - waited.elapsed;
+    if (closing != null && left > Duration.zero) {
+      debugWaitsForClose?.call();
+      return closing.future.timeout(left, onTimeout: () {});
+    }
+    return sweeps ? _sweeps[canonical]?.future : null;
+  }
+
   RandomAccessFile? _journal;
   final _journalLock = _Lock();
 
@@ -479,11 +580,19 @@ final class DiskStore extends CacheStore {
   }
 
   /// A directory for files that are not cache entries (for example
-  /// downloads that may not be stored). Emptied when the store opens.
+  /// downloads that may not be stored), in the directory where the store
+  /// keeps its files (see [directory]). Emptied when the store opens.
   Directory get transientDirectory => Directory(_path('files'));
 
-  String _path(String name) =>
-      '${directory.path}${Platform.pathSeparator}$name';
+  /// The path where the store keeps its files: the one that it resolved
+  /// when it opened, so that a link on the way, or the current directory,
+  /// that changes later does not move it (see [directory]). The path of
+  /// [directory] before that, when it could not make or resolve it, and
+  /// when the resolved path has U+FFFD, which Windows gives in place of a
+  /// name that it cannot read: that path may lead nowhere.
+  String get _root => _resolvedRoot ?? directory.path;
+
+  String _path(String name) => '$_root${Platform.pathSeparator}$name';
 
   String _dataPath(String fileName) =>
       '${_path('data')}${Platform.pathSeparator}$fileName';
@@ -860,14 +969,26 @@ final class DiskStore extends CacheStore {
     try {
       await directory.create(recursive: true);
       final canonical = await directory.resolveSymbolicLinks();
-      // A store that deletes what earlier runs stored there (one that
+      _resolvedPath = canonical;
+      if (!canonical.contains('\u{FFFD}')) _resolvedRoot = canonical;
+      // A store of this isolate that is closing holds it until it closed;
+      // a store that deletes what earlier runs stored there (one that
       // could not open the directory) holds it for that time only.
-      await _sweeps[canonical]?.future;
+      final waited = Stopwatch()..start();
+      for (
+        Future<void>? holder;
+        (holder = _holderOf(canonical, waited, sweeps: true)) != null;
+      ) {
+        await holder;
+      }
       // File locks do not exclude a second store in the same process.
       if (!_openDirectories.add(canonical)) {
         throw NetCacheStoreLockedException(directory.path);
       }
       _canonicalPath = canonical;
+      // It, or its cache, started to close while it opened (see
+      // closeStarted).
+      if (_cacheClosing || _closing) _markClosing();
       final lockFile = File(_path('lock'));
       final handle = await lockFile.open(mode: FileMode.append);
       try {
@@ -1218,6 +1339,7 @@ final class DiskStore extends CacheStore {
       // opened the directory while it was closing would have its lock
       // released by that close (a lock belongs to the process).
       if (canonical != null) _openDirectories.remove(canonical);
+      _endClosingMark();
     }
   }
 
@@ -1724,7 +1846,7 @@ final class DiskStore extends CacheStore {
   /// [_newIndexFile]; `index.tmp` and `index.restored` of 0.1.0).
   Future<void> _deleteIndexFilesOfEarlierRuns() async {
     final pattern = RegExp(r'^index\.(?:[0-9a-f]+\.tmp|tmp|restored)$');
-    await for (final item in directory.list()) {
+    await for (final item in Directory(_root).list()) {
       if (item is File && pattern.hasMatch(item.uri.pathSegments.last)) {
         await _deleteNow(item.path);
       }
@@ -4728,20 +4850,24 @@ final class DiskStore extends CacheStore {
       ));
     } on Object catch (error, stack) {
       _clearOwed = _wider(_clearOwed, scope);
+      // The directory where its files are (see [_root]).
+      final at = _root == directory.path
+          ? directory.path
+          : '${directory.path} (resolved: $_root)';
       Error.throwWithStackTrace(
         NetCacheStoreException.incompleteClear(
           switch (error) {
             NetCacheStoreLockedException() =>
-              'The disk cache in ${directory.path} is in use by another '
-                  'instance: what earlier runs stored there is not deleted',
+              'The disk cache in $at is in use by another instance: what '
+                  'earlier runs stored there is not deleted',
             _DirectoryNotFound() =>
-              'The disk cache found no directory at ${directory.path}: '
-                  'what earlier runs stored there, if anything, is not '
-                  'deleted, and can be found again if the directory comes '
-                  'back (as on storage that is not mounted now)',
+              'The disk cache found no directory at $at: what earlier runs '
+                  'stored there, if anything, is not deleted, and can be '
+                  'found again if the directory comes back (as on storage '
+                  'that is not mounted now)',
             _ =>
-              'What earlier runs stored in the disk cache in '
-                  '${directory.path} could not all be deleted',
+              'What earlier runs stored in the disk cache in $at could not '
+                  'all be deleted',
           },
           scope,
           error,
@@ -4761,8 +4887,21 @@ final class DiskStore extends CacheStore {
     // The directory may be on storage that comes back, with what earlier
     // runs stored there (one that is not mounted now): nothing tells that
     // none is there. None is made.
-    if (!await directory.exists()) throw _DirectoryNotFound(directory.path);
-    final canonical = await directory.resolveSymbolicLinks();
+    if (!await Directory(_root).exists()) {
+      throw _DirectoryNotFound(_root);
+    }
+    // As _open takes it, for the directory where the files are: where
+    // [_root] leads now. That is the path that _open resolved, unless that
+    // directory, or one on its way, is a link now (the files are where it
+    // leads), or the store makes the paths of its files from [directory].
+    final canonical = await Directory(_root).resolveSymbolicLinks();
+    final waited = Stopwatch()..start();
+    for (
+      Future<void>? holder;
+      (holder = _holderOf(canonical, waited, sweeps: false)) != null;
+    ) {
+      await holder;
+    }
     // File locks do not exclude a second store in the same process.
     if (!_openDirectories.add(canonical)) {
       throw NetCacheStoreLockedException(directory.path);
@@ -4865,7 +5004,7 @@ final class DiskStore extends CacheStore {
     }
     final newIndex = RegExp(r'^index\.(?:[0-9a-f]+\.tmp|tmp|restored)$');
     try {
-      await for (final item in directory.list()) {
+      await for (final item in Directory(_root).list()) {
         if (item is! File || !newIndex.hasMatch(item.uri.pathSegments.last)) {
           continue;
         }
@@ -5444,6 +5583,7 @@ final class DiskStore extends CacheStore {
       await runZoned(_closeOnce, zoneValues: {_closingKey: true});
     } finally {
       _closeEnded = true;
+      _endClosingMark();
       for (final waiter in _closeWaiters) {
         waiter.complete();
       }
@@ -5488,6 +5628,7 @@ final class DiskStore extends CacheStore {
 
   Future<void> _closeOnce() async {
     _closing = true;
+    _markClosing();
     final ready = _ready;
     // A store that never opened is closed at once: an operation that came
     // while this waits below would open it, and leave its directory
@@ -5499,6 +5640,8 @@ final class DiskStore extends CacheStore {
       } on Object {
         // The store never opened.
       }
+      // One that opened meanwhile holds its directory now.
+      _markClosing();
     }
     _flushTimer?.cancel();
     _flushTimer = null;

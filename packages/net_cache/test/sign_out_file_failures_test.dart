@@ -220,7 +220,13 @@ void main() {
   }
 
   setUp(() async {
-    root = Directory.systemTemp.createTempSync('net_cache_failures');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_cache_failures')
+          .resolveSymbolicLinksSync(),
+    );
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     errors = [];
     requests = [];

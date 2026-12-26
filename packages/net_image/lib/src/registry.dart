@@ -26,6 +26,12 @@ abstract interface class NetImageClient {
   /// The cache metadata of the image shown, or null while none is shown.
   CacheInfo? get shownInfo;
 
+  /// The cache metadata of the thumbnail shown, or null.
+  CacheInfo? get shownThumbnailInfo;
+
+  /// The cache metadata of the image of before that is still shown, or null.
+  CacheInfo? get shownPreviousInfo;
+
   /// Whether loading failed.
   bool get hasError;
 
@@ -204,39 +210,95 @@ abstract final class NetImageRegistry {
     binding.ensureVisualUpdate();
   }
 
-  /// How many clears of each cache [watchClears] saw end.
-  static final _clearsOf = Expando<int>();
+  static var _clears = 0;
 
-  /// How many clears of [cache] (its `cleared` changes) [watchClears] saw
-  /// end: a load of an authorized request through [cache] that started
-  /// before one of them ends as at a sign-out (see `SignOutWatch`). Those
-  /// of `NetImage.clearAuthorized` and `NetImage.clearAll` count too: their
-  /// loads end at the call already.
-  static int clearsOf(NetCache cache) => _clearsOf[cache] ?? 0;
+  /// The number in [clears] of the last clear of each cache that
+  /// [watchClears] saw end.
+  static final _lastClearOf = Expando<int>();
+
+  /// How many clears (`cleared` changes) [watchClears] saw end so far, of
+  /// all the caches that it watches, and how many clears another tab told
+  /// of: each one has the next number. Those of `NetImage.clearAuthorized`
+  /// and `NetImage.clearAll` count too: what was noted before them has
+  /// passed by the sign-out already.
+  static int get clears => _clears;
+
+  /// Whether [watchClears] saw a clear of [cache] end after [clears] was
+  /// the count of all of them.
+  static bool clearedSince(NetCache cache, int clears) =>
+      (_lastClearOf[cache] ?? 0) > clears;
+
+  /// The number in [clears] of the last clear that another tab of the site
+  /// made of a cache that [watchClears] watches (a sign-out or a clear
+  /// there), counted when the tab tells it and again when the cache has
+  /// removed: it counts as a sign-out (see [passedSince]).
+  static var _lastClearElsewhere = 0;
+
+  /// The caches that another tab told of a clear that they have not ended
+  /// yet (see [watchClears]).
+  static final _clearElsewhereAhead = Expando<bool>();
+
+  /// Whether the user signed out (a sign-out started or ended) since
+  /// [signOuts] was the count of [NetImageRegistry.signOuts] (also in
+  /// another tab of the site, which cleared a cache that [watchClears]
+  /// watches since [clears] was the count of [NetImageRegistry.clears]), or
+  /// a clear of [cache] that [watchClears] saw ended since then: the one
+  /// test of what was noted before, for a load (see `SignOutWatch`) and for
+  /// the fixed headers of a widget. A cache that it does not watch tells
+  /// nothing of its clears.
+  static bool passedSince(int signOuts, int clears, NetCache? cache) =>
+      _signOuts != signOuts ||
+      _lastClearElsewhere > clears ||
+      (cache != null && clearedSince(cache, clears));
 
   /// The caches whose clears [watchClears] watches.
   static final _watchedClears = Expando<bool>();
 
-  /// Watches the clears of [cache] that no `NetImage.clearAuthorized` or
-  /// `NetImage.clearAll` makes: a `clearAuthorized` or `clear` that the
-  /// app calls on the cache itself, and a sign-out or a clear that another
-  /// tab of the site makes, which the cache follows (with an
-  /// `IndexedDbStore`: see `CacheStore.clearedElsewhere`). Once the cache
-  /// has removed, what is decoded goes as at a sign-out: Flutter's
+  /// Watches the clears of [cache]: each one advances [clears] (see
+  /// [clearedSince]). For one that no `NetImage.clearAuthorized` or
+  /// `NetImage.clearAll` makes (a `clearAuthorized` or `clear` that the app
+  /// calls on the cache itself, and a sign-out or a clear that another tab
+  /// of the site makes, which the cache follows: with an `IndexedDbStore`,
+  /// see `CacheStore.clearedElsewhere`), once the cache has removed, what
+  /// is decoded goes as at a sign-out: Flutter's
   /// `ImageCache` is emptied, and the widgets that show an image of the
-  /// cache stored for an authorized request (after a clear: every image
-  /// of the cache) show it no more, and load again after the next frame.
-  /// A load of an authorized request through the cache that started
-  /// before ends as at a sign-out: its image goes to nobody, and is not
-  /// kept (see `SignOutWatch`).
+  /// cache stored for an authorized request (also a thumbnail, or the image
+  /// of before that a widget keeps while it loads again or after that load
+  /// failed; after a clear: every image of the cache) show it no more, and
+  /// load again after the next frame. A load of an authorized request
+  /// through the cache that started before ends as at a sign-out: its image
+  /// goes to nobody, and is not kept (see `SignOutWatch`).
+  ///
+  /// A clear that another tab made counts as a sign-out (see
+  /// [passedSince]) for what was noted before the tab told it, and for
+  /// what was noted before the cache has removed: the user may have signed
+  /// out there.
   static void watchClears(NetCache cache) {
     if (_watchedClears[cache] ?? false) return;
     _watchedClears[cache] = true;
+    try {
+      // Told before the cache removes what the other tab removed: counted
+      // now, as a sign-out counts from its start, and again with the
+      // change of that removal, which follows.
+      cache.store.clearedElsewhere.listen((scope) {
+        _lastClearElsewhere = ++_clears;
+        // A shared cache removes nothing at a sign-out: no change follows.
+        if (scope == CacheClearScope.authorized && cache.shared) return;
+        _clearElsewhereAhead[cache] = true;
+      }, onError: (Object _) {});
+    } on StateError {
+      // A store of the app's own whose stream takes one listener only:
+      // its clears count as clears of the cache.
+    }
     cache.updates.listen((change) {
-      if (change.type == CacheChangeType.cleared) {
-        _clearsOf[cache] = clearsOf(cache) + 1;
-        _clearedOutside(cache, change.scope);
+      if (change.type != CacheChangeType.cleared) return;
+      final number = ++_clears;
+      _lastClearOf[cache] = number;
+      if (_clearElsewhereAhead[cache] ?? false) {
+        _clearElsewhereAhead[cache] = false;
+        _lastClearElsewhere = number;
       }
+      _clearedOutside(cache, change.scope);
     }, onError: (Object _) {});
   }
 
@@ -253,7 +315,10 @@ abstract final class NetImageRegistry {
     final all = scope != CacheClearScope.authorized;
     for (final client in allClients) {
       if (!identical(client.imageCache, cache)) continue;
-      if (all || (client.shownInfo?.storedWithAuthorization ?? false)) {
+      if (all ||
+          (client.shownInfo?.storedWithAuthorization ?? false) ||
+          (client.shownThumbnailInfo?.storedWithAuthorization ?? false) ||
+          (client.shownPreviousInfo?.storedWithAuthorization ?? false)) {
         client.signedOut();
       }
     }

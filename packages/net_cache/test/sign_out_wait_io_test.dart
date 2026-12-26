@@ -57,7 +57,12 @@ void main() {
   late List<NetLogRecord> logs;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_sign_out_wait');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_sign_out_wait'))
+          .resolveSymbolicLinksSync(),
+    );
     errors = [];
     logs = [];
     addTearDown(() => DiskStore.debugBeforeFileOperation = null);

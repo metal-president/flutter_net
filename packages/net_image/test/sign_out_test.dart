@@ -1319,32 +1319,785 @@ void main() {
       });
     }
 
-    testWidgets('headers that the app changes in place after the call (the '
-        'same map) are other headers: they load', (tester) async {
+    for (final changed in ['before', 'after']) {
+      testWidgets('a map of headers that the app changes in place (the same '
+          'map) $changed the call keeps the mark of before: it loads nothing '
+          'after the call; made anew, it loads', (tester) async {
+        serve();
+        var headers = {'authorization': 'Bearer a'};
+        Key? key;
+        late StateSetter rebuild;
+        await tester.pumpWidget(
+          app(
+            StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return NetImage(url, key: key, headers: headers);
+              },
+            ),
+          ),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        // A token of the same user that the app refreshed in the map
+        // before the call, without a build: also a credential of the user
+        // who signs out.
+        if (changed == 'before') headers['authorization'] = 'Bearer a2';
+        await completed(tester, NetImage.clearAuthorized());
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        rebuild(() {
+          if (changed == 'after') headers['authorization'] = 'Bearer b';
+        });
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        expect(widths(tester), isEmpty);
+        // What it got through that map counts as the headers of before,
+        // also when the app passes them in a new map.
+        rebuild(() => headers = Map.of(headers));
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a']);
+        rebuild(() {
+          key = const ValueKey('b');
+          headers = {'authorization': 'Bearer b'};
+        });
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, ['Bearer a', 'Bearer b']);
+        expect(widths(tester), [16]);
+      });
+    }
+
+    testWidgets('a map of headers that the app changes in place before the '
+        'call, and passes in a new map after it (no build in between), loads '
+        'nothing after the call', (tester) async {
       serve();
       final headers = {'authorization': 'Bearer a'};
+      var given = headers;
       late StateSetter rebuild;
       await tester.pumpWidget(
         app(
           StatefulBuilder(
             builder: (context, setState) {
               rebuild = setState;
-              return NetImage(url, headers: headers);
+              return NetImage(url, headers: given);
             },
           ),
         ),
       );
       await load(tester);
       await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      headers['authorization'] = 'Bearer a2';
       await completed(tester, NetImage.clearAuthorized());
       await load(tester);
       await tester.pumpAndSettle();
-      expect(sent, ['Bearer a']);
-      rebuild(() => headers['authorization'] = 'Bearer b');
+      rebuild(() => given = Map.of(headers));
       await load(tester);
       await tester.pumpAndSettle();
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    for (final build in ['no build', 'a build']) {
+      testWidgets('a held widget whose map the app empties in place after '
+          'the call ($build in between), then given the headers of before '
+          'in a new map, loads nothing with them', (tester) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        late StateSetter rebuild;
+        await tester.pumpWidget(
+          app(
+            StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return NetImage(url, headers: given);
+              },
+            ),
+          ),
+        );
+        await load(tester);
+        await tester.pumpAndSettle();
+        await completed(tester, NetImage.clearAuthorized());
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(widths(tester), isEmpty);
+        headers.remove('authorization');
+        if (build == 'a build') {
+          // Without credentials now, it loads as such a widget does.
+          rebuild(() {});
+          await load(tester);
+          await tester.pumpAndSettle();
+          expect(sent, ['Bearer a', null]);
+          expect(widths(tester), [16]);
+        }
+        rebuild(() => given = {'authorization': 'Bearer a'});
+        await load(tester);
+        await tester.pumpAndSettle();
+        await completed(tester, NetImage.evict(url));
+        await load(tester);
+        await tester.pumpAndSettle();
+        expect(sent, build == 'a build' ? ['Bearer a', null] : ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    /// A widget with fixed [headers] (or the map that [given] returns),
+    /// that [rebuild] builds again.
+    Future<StateSetter> pumpShared(
+      WidgetTester tester,
+      Map<String, String> Function() given,
+    ) async {
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        app(
+          StatefulBuilder(
+            builder: (context, setState) {
+              rebuild = setState;
+              return NetImage(url, headers: given());
+            },
+          ),
+        ),
+      );
+      await load(tester);
+      await tester.pumpAndSettle();
+      return rebuild;
+    }
+
+    Future<void> settle(WidgetTester tester) async {
+      await load(tester);
+      await tester.pumpAndSettle();
+    }
+
+    for (final build in ['no build', 'a build']) {
+      testWidgets('a token that the app refreshed in place before the call '
+          '(a build in between), then removed in place after it ($build in '
+          'between) and gave again in a new map, loads nothing', (
+        tester,
+      ) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        final rebuild = await pumpShared(tester, () => given);
+        // The token of the same user, refreshed in the shared map.
+        headers['authorization'] = 'Bearer a2';
+        rebuild(() {});
+        await settle(tester);
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        expect(widths(tester), isEmpty);
+        headers.remove('authorization');
+        if (build == 'a build') {
+          rebuild(() {});
+          await settle(tester);
+        }
+        rebuild(() => given = {'authorization': 'Bearer a2'});
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        expect(sent, build == 'a build' ? ['Bearer a', null] : ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('a token that the app refreshed in place twice before the '
+        'call (builds in between), given in a new map after it with the '
+        'token of between, loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      for (final refreshed in ['Bearer a2', 'Bearer a3']) {
+        headers['authorization'] = refreshed;
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('the first token of a map that the app refreshed in place '
+        'many times before the call (builds in between), given in a new map '
+        'after it, loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      for (var i = 2; i < 11; i++) {
+        headers['authorization'] = 'Bearer a$i';
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('a token that the app refreshed in place before the call '
+        'and that a load sent (no build in between), given in a new map '
+        'after the call, loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer a2']);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      headers.remove('authorization');
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer a2']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('a map that the app changed in place before it gave the '
+        'headers of before in a new map (no build in between) keeps what it '
+        'held: given in a new map after the call, that loads nothing', (
+      tester,
+    ) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    for (final build in ['no build', 'a build']) {
+      testWidgets('a token that the app refreshed in place before the call '
+          '(no build, no load in between), removed in place after it '
+          '($build in between) and gave again in a new map, loads nothing', (
+        tester,
+      ) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        final rebuild = await pumpShared(tester, () => given);
+        // The widget sees the token of the same user first when the call
+        // holds it.
+        headers['authorization'] = 'Bearer a2';
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        expect(widths(tester), isEmpty);
+        headers.remove('authorization');
+        if (build == 'a build') {
+          rebuild(() {});
+          await settle(tester);
+        }
+        rebuild(() => given = {'authorization': 'Bearer a2'});
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        expect(sent, build == 'a build' ? ['Bearer a', null] : ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('a token that the app refreshed in place after the call '
+        '(no build), that a retry held, removed in place and gave again in a '
+        'new map, loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      headers['authorization'] = 'Bearer a2';
+      NetImage.retryAll();
+      await settle(tester);
+      expect(widths(tester), isEmpty);
+      headers.remove('authorization');
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    for (final after in ['a new map', 'the map']) {
+      testWidgets('a token that the app refreshed in place before the call '
+          '(a build in between), before other headers in a new map, given '
+          'again in $after after the call, loads nothing', (tester) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        final rebuild = await pumpShared(tester, () => given);
+        headers['authorization'] = 'Bearer a2';
+        rebuild(() {});
+        await settle(tester);
+        rebuild(() => given = {'authorization': 'Bearer c'});
+        await settle(tester);
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        rebuild(
+          () => given = after == 'the map'
+              ? headers
+              : {'authorization': 'Bearer a2'},
+        );
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        // The image for the other headers came from the cache.
+        expect(sent, ['Bearer a']);
+        expect(widths(tester), isEmpty);
+      });
+    }
+
+    testWidgets('the headers that the widget got first in a new map, given '
+        'again after the call with other headers in a new map in between, '
+        'load nothing (also when the app refreshed that map in place)', (
+      tester,
+    ) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer c'});
+      await settle(tester);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    for (final back in ['a new map', 'the map']) {
+      testWidgets('a token that the app refreshed in place before the call '
+          '(a build in between), before no fixed headers and other headers '
+          'in a new map, given again in $back after the call, loads '
+          'nothing', (tester) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        Map<String, String>? given = headers;
+        late StateSetter rebuild;
+        await tester.pumpWidget(
+          app(
+            StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return NetImage(url, headers: given);
+              },
+            ),
+          ),
+        );
+        await settle(tester);
+        headers['authorization'] = 'Bearer a2';
+        rebuild(() {});
+        await settle(tester);
+        rebuild(() => given = null);
+        await settle(tester);
+        rebuild(() => given = {'authorization': 'Bearer c'});
+        await settle(tester);
+        final before = sent.length;
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        rebuild(
+          () => given = back == 'the map'
+              ? headers
+              : {'authorization': 'Bearer a2'},
+        );
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        expect(sent.skip(before), isEmpty);
+        expect(widths(tester), isEmpty);
+      });
+
+      testWidgets('a token that the app refreshed in place before the call '
+          '(a build in between), given again in $back after other headers '
+          'that the widget got after the call, loads nothing', (tester) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        final rebuild = await pumpShared(tester, () => given);
+        headers['authorization'] = 'Bearer a2';
+        rebuild(() {});
+        await settle(tester);
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        rebuild(() => given = {'authorization': 'Bearer c'});
+        await settle(tester);
+        expect(sent, ['Bearer a', 'Bearer c']);
+        expect(widths(tester), [16]);
+        rebuild(
+          () => given = back == 'the map'
+              ? headers
+              : {'authorization': 'Bearer a2'},
+        );
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        expect(sent, ['Bearer a', 'Bearer c']);
+        expect(widths(tester), isEmpty);
+        await expectNextUserGetsOwnImage(tester);
+      });
+    }
+
+    testWidgets('headers that the widget did not have before the call load '
+        'after it: other headers in a new map, those refreshed in place, '
+        'and the next ones in a new map', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      final other = {'authorization': 'Bearer c'};
+      rebuild(() => given = other);
+      await settle(tester);
+      other['authorization'] = 'Bearer c2';
+      rebuild(() {});
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer b'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer c', 'Bearer c2', 'Bearer b']);
+      expect(widths(tester), [16]);
+    });
+
+    testWidgets('a token that the app refreshed in place seven times before '
+        'the call (builds in between), the map emptied in place after it: '
+        'the second token given in a new map loads nothing (headers without '
+        'credentials take no place among the last seven)', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      for (var i = 2; i < 9; i++) {
+        headers['authorization'] = 'Bearer a$i';
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      headers.remove('authorization');
+      rebuild(() {});
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent.where((user) => user == 'Bearer a2'), isEmpty);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('the first token, seen again in place after another one, '
+        'stays of before when seven more come: given again in a new map '
+        'after the call, it loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      for (final next in [
+        'a2',
+        'a',
+        'a3',
+        'a4',
+        'a5',
+        'a6',
+        'a7',
+        'a8',
+        'a9',
+      ]) {
+        headers['authorization'] = 'Bearer $next';
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      final before = sent.length;
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent.skip(before), isEmpty);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('a token refreshed in place and back to the first one, built '
+        'again several times: the second one given in a new map after the '
+        'call loads nothing (the first one seen again takes no place among '
+        'the last seven)', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      headers['authorization'] = 'Bearer a';
+      for (var i = 0; i < 7; i++) {
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      final before = sent.length;
+      rebuild(() => given = {'authorization': 'Bearer a2'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent.skip(before), isEmpty);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('other headers in a new map after the call, changed in place '
+        'to a token of before, load nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      final other = {'authorization': 'Bearer c'};
+      rebuild(() => given = other);
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer c']);
+      other['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer c']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('the headers of before with names in another case, in a new '
+        'map after the call, load nothing', (tester) async {
+      serve();
+      var given = {'Authorization': 'Bearer a'};
+      final rebuild = await pumpShared(tester, () => given);
+      expect(sent, ['Bearer a']);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      rebuild(() => given = {'AUTHORIZATION': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      rebuild(() => given = {'authorization': 'Bearer b'});
+      await settle(tester);
       expect(sent, ['Bearer a', 'Bearer b']);
       expect(widths(tester), [16]);
+    });
+
+    testWidgets('the headers of before in another order, in a new map after '
+        'the call, load nothing', (tester) async {
+      serve();
+      var given = {'authorization': 'Bearer a', 'accept': 'image/png'};
+      final rebuild = await pumpShared(tester, () => given);
+      expect(sent, ['Bearer a']);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      rebuild(
+        () => given = {'accept': 'image/png', 'authorization': 'Bearer a'},
+      );
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      rebuild(
+        () => given = {'accept': 'image/png', 'authorization': 'Bearer b'},
+      );
+      await settle(tester);
+      expect(sent, ['Bearer a', 'Bearer b']);
+      expect(widths(tester), [16]);
+    });
+
+    testWidgets('a new map after the call with the headers of before, that '
+        'the app then refreshes in place with another token, loads nothing', (
+      tester,
+    ) async {
+      serve();
+      var given = {'authorization': 'Bearer a'};
+      final rebuild = await pumpShared(tester, () => given);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      final again = {'authorization': 'Bearer a'};
+      rebuild(() => given = again);
+      await settle(tester);
+      again['authorization'] = 'Bearer a2';
+      rebuild(() {});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('a widget built many times with the same headers before the '
+        'call is held after it, and logs why once', (tester) async {
+      serve();
+      final logs = <NetLogRecord>[];
+      NetImage.configure(logLevel: LogLevel.info, onLog: logs.add);
+      final given = {'authorization': 'Bearer a'};
+      final rebuild = await pumpShared(tester, () => given);
+      // Each build notes the headers again: what the widget keeps of them
+      // does not grow.
+      for (var i = 0; i < 40; i++) {
+        rebuild(() {});
+        await tester.pump();
+      }
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      for (var i = 0; i < 3; i++) {
+        rebuild(() {});
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+      }
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+      final held = [
+        for (final record in logs)
+          if (record.message.contains('is not loaded')) record,
+      ];
+      expect(held, hasLength(1));
+      expect(held.single.level, LogLevel.info);
+      expect(held.single.message, isNot(contains('Bearer')));
+    });
+
+    for (final again in ['seen again', 'not seen again']) {
+      final outcome = again == 'seen again'
+          ? 'loads nothing'
+          : 'loads (beyond the last seven different ones)';
+      testWidgets('a token that the app refreshed in place many times before '
+          'the call ($again at a later build), given in a new map after it, '
+          '$outcome', (tester) async {
+        serve();
+        final headers = {'authorization': 'Bearer a'};
+        var given = headers;
+        final rebuild = await pumpShared(tester, () => given);
+        for (var i = 2; i < 9; i++) {
+          headers['authorization'] = 'Bearer a$i';
+          rebuild(() {});
+          await settle(tester);
+        }
+        if (again == 'seen again') {
+          headers['authorization'] = 'Bearer a2';
+          rebuild(() {});
+          await settle(tester);
+        }
+        headers['authorization'] = 'Bearer a9';
+        rebuild(() {});
+        await settle(tester);
+        await completed(tester, NetImage.clearAuthorized());
+        await settle(tester);
+        headers.remove('authorization');
+        rebuild(() => given = {'authorization': 'Bearer a2'});
+        await settle(tester);
+        await completed(tester, NetImage.evict(url));
+        await settle(tester);
+        // Beyond the last seven, a token is forgotten (see the docs).
+        expect(sent.contains('Bearer a2'), again == 'not seen again');
+      });
+    }
+
+    testWidgets('the token before the last of a map that the app refreshed '
+        'in place many times before the call (builds in between), given in '
+        'a new map after it, loads nothing', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      final rebuild = await pumpShared(tester, () => given);
+      for (var i = 2; i < 11; i++) {
+        headers['authorization'] = 'Bearer a$i';
+        rebuild(() {});
+        await settle(tester);
+      }
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      headers.remove('authorization');
+      rebuild(() => given = {'authorization': 'Bearer a9'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a']);
+      expect(widths(tester), isEmpty);
+    });
+
+    testWidgets('the first token of a widget whose first URL is not valid, '
+        'refreshed in place before the call, loads nothing when given in a '
+        'new map after it', (tester) async {
+      serve();
+      final headers = {'authorization': 'Bearer a'};
+      var given = headers;
+      var target = 'not a url';
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        app(
+          StatefulBuilder(
+            builder: (context, setState) {
+              rebuild = setState;
+              return NetImage(target, headers: given);
+            },
+          ),
+        ),
+      );
+      await settle(tester);
+      headers['authorization'] = 'Bearer a2';
+      rebuild(() => target = url);
+      await settle(tester);
+      await completed(tester, NetImage.clearAuthorized());
+      await settle(tester);
+      headers.remove('authorization');
+      rebuild(() => given = {'authorization': 'Bearer a'});
+      await settle(tester);
+      await completed(tester, NetImage.evict(url));
+      await settle(tester);
+      expect(sent, ['Bearer a2']);
+      expect(widths(tester), isEmpty);
     });
 
     testWidgets('fixed headers without credentials load as before after '

@@ -125,7 +125,12 @@ void main() {
   late List<String> logs;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_proxy');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_proxy'))
+          .resolveSymbolicLinksSync(),
+    );
     origin = Origin();
     await origin.start();
     logs = [];

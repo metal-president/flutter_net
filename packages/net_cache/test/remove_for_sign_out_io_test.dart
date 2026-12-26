@@ -51,7 +51,13 @@ void main() {
   late Map<Uri, StreamController<List<int>>> bodies;
 
   setUp(() {
-    root = Directory.systemTemp.createTempSync('net_cache_sign_out_removal');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_cache_sign_out_removal')
+          .resolveSymbolicLinksSync(),
+    );
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     errors = [];
     events = [];

@@ -1,5 +1,6 @@
 // A later `close` returns once the first one ended: an app that awaits it,
-// and then opens the same directory, finds the directory free.
+// and then opens the same directory, finds the directory free. A close
+// whose store fails when it is told of the close closes it all the same.
 @TestOn('vm')
 library;
 
@@ -458,6 +459,52 @@ void main() {
       expect(logs, isEmpty);
     });
   });
+
+  test('a close whose store fails when it is told of the close reports '
+      'that, and closes the store all the same', () async {
+    final errors = <Object>[];
+    final failing = _FailsWhenTold();
+    final cache = NetCache(
+      store: failing,
+      logLevel: LogLevel.warning,
+      onLog: logs.add,
+      onError: (error, _) => errors.add(error),
+      client: MockClient((request) async => http.Response('body', 200)),
+    );
+    await cache.close();
+    expect(failing.closed, isTrue);
+    expect(errors, [
+      isA<NetCacheStoreException>().having(
+        (e) => e.cause,
+        'cause',
+        isA<StateError>(),
+      ),
+    ]);
+  });
+}
+
+/// A store over memory whose [closeStarted] throws.
+final class _FailsWhenTold extends CacheStore implements CloseAwareStore {
+  final _inner = MemoryStore(maxBytes: 1 << 20);
+
+  /// Whether [close] was called.
+  var closed = false;
+
+  @override
+  int get maxBytes => _inner.maxBytes;
+
+  @override
+  void closeStarted() => throw StateError('closeStarted in this test');
+
+  @override
+  Future<void> close() {
+    closed = true;
+    return _inner.close();
+  }
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
 }
 
 /// A store whose [close] runs [onClose], which closes the store in memory

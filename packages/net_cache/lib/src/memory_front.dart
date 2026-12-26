@@ -13,7 +13,7 @@ import 'store.dart';
 /// Bodies of up to 1/8 of [memoryMaxBytes] are kept, least recently used
 /// first out, up to [memoryMaxBytes] in total. Everything else, including
 /// the limits, comes from [inner].
-final class MemoryFrontStore extends CacheStore {
+final class MemoryFrontStore extends CacheStore implements CloseAwareStore {
   /// Creates a memory layer of [memoryMaxBytes] over [inner].
   MemoryFrontStore(this.inner, {required this.memoryMaxBytes})
     : assert(memoryMaxBytes > 0, 'memoryMaxBytes must be positive');
@@ -225,6 +225,11 @@ final class MemoryFrontStore extends CacheStore {
 
   @override
   Future<void> beforeClear(CacheClearScope scope) => inner.beforeClear(scope);
+
+  @override
+  void closeStarted() {
+    if (inner case final CloseAwareStore inner) inner.closeStarted();
+  }
 
   @override
   Future<void> clearsDone() => inner.clearsDone();

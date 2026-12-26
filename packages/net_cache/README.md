@@ -1316,11 +1316,17 @@ other files there.
 - One store per directory: a second store fails with `NetCacheStoreLockedException`, or,
   with `fallbackToMemory: true`, works in memory, logs a warning and calls
   `onError`; `await store.isDiskAvailable()` tells which. Within an
-  isolate, a list of open directories catches a second store (and keeps
-  the lock file open once, because closing any handle of it would release
-  a POSIX lock). Between processes, a file lock does. On Android, iOS,
-  macOS and Linux the file lock is per process, so it cannot tell isolates
-  of one app apart: give each isolate its own directory and its own cache.
+  isolate, a list of open directories catches a second store (and keeps the
+  lock file open once, because closing any handle of it would release a
+  POSIX lock). Between processes, a file lock does. A second store of this
+  isolate waits for a store whose `close` started (from the start of the
+  `close` of its cache; also for one that took the directory while it
+  waited, and is closing) until it released the directory, 10 seconds at most
+  in all, and then fails as above. A store whose `close` started before it
+  took its directory is not waited for: the second store can take the
+  directory first. On Android, iOS, macOS and Linux the file lock is per
+  process, so it cannot tell isolates of one app apart: give each isolate its
+  own directory and its own cache.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock until the app restarts; with `fallbackToMemory: true`
   the store works in memory meanwhile, and the warning says why.
@@ -1364,13 +1370,13 @@ the responses of requests that were not authorized too. It then gives the
 directory up, and works in memory until the app restarts. `remove` and
 `removeWhere` do not do this, except `removeWhere` with `forSignOut`
 (part of a sign-out), which does it as `clear` does. A store of this
-isolate that opens the
-directory meanwhile waits for that deletion; a store of another process
-that opens it then cannot take it, and works in memory (or throws) as
-when another store holds it. A `DiskStore` without `fallbackToMemory`
-(the default) that cannot open its directory does the same at those
-calls; it keeps no entries (a removal finds none), and its other
-operations throw what opening threw (a
+isolate that opens the directory meanwhile waits for that deletion (and the
+deletion waits for a store of this isolate that is closing the directory, 10
+seconds at most); a store of another process that opens it then cannot take
+it, and works in memory (or throws) as when another store holds it. A
+`DiskStore` without `fallbackToMemory` (the default) that cannot open its
+directory does the same at those calls; it keeps no entries (a removal finds
+none), and its other operations throw what opening threw (a
 `NetCacheStoreLockedException` when another store holds the directory),
 so `onError` gets those errors during the call too, and `clear` throws
 what the clear of the store throws, as it does for any store.
@@ -1447,7 +1453,9 @@ next start, which removes that scope again, and what was stored after
 the sign-out in that scope is downloaded again. And it has to pass
 `CacheStore.clearedElsewhere` on, through which an `IndexedDbStore` tells
 the sign-outs of the other tabs: without it, the cache of this tab does
-not sign out with them (see [On the web](#on-the-web)).
+not sign out with them (see [On the web](#on-the-web)). See
+[Custom stores](#custom-stores) for `CloseAwareStore`, which one that
+wraps a `DiskStore` implements too.
 
 ### Encryption
 
@@ -1895,10 +1903,15 @@ done: call `clearAuthorized` again, or `clear`, which throws when the
 store fails.
 
 A store that wraps another one passes on `beforeClear`, `clearsDone` and
-`clearedElsewhere`. Without `beforeClear`, a `DiskStore` behind it marks
-no sign-out (the next start does not remove it again) and tries no part
-file again that an earlier removal left, and an `IndexedDbStore` neither
-reads its index again nor tells the other tabs; see
+`clearedElsewhere`, and, when the store behind it is a `CloseAwareStore`
+(a `DiskStore` is one), implements `CloseAwareStore` and passes on its
+`closeStarted` (without it, a `DiskStore` of the same isolate that opens
+the directory of a `DiskStore` behind it waits only from the `close` of
+that store, and finds the directory held while the cache ends its own work
+before it). Without `beforeClear`, a `DiskStore` behind it marks no
+sign-out (the next start does not remove it again) and tries no part file
+again that an earlier removal left, and an `IndexedDbStore` neither reads
+its index again nor tells the other tabs; see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 `CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`

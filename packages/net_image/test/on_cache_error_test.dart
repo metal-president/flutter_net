@@ -65,7 +65,13 @@ void main() {
 
   setUp(() {
     TestWidgetsFlutterBinding.ensureInitialized();
-    root = Directory.systemTemp.createTempSync('net_image_on_cache_error');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_image_on_cache_error')
+          .resolveSymbolicLinksSync(),
+    );
     debugApplicationCacheDirectory = () async => root;
     told = [];
     logs = [];

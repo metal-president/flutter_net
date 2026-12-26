@@ -164,7 +164,13 @@ void main() {
   late NetCache cache;
 
   setUp(() async {
-    root = Directory.systemTemp.createTempSync('net_cache_part_left');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      Directory.systemTemp
+          .createTempSync('net_cache_part_left')
+          .resolveSymbolicLinksSync(),
+    );
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     errors = [];
     requests = [];
