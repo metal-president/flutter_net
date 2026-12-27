@@ -161,6 +161,22 @@ void main() {
     look(tester);
   }
 
+  /// Pumps frames as [frames] does until the screen of [user] shows all
+  /// its images with [width], for 2,000 frames at most: on a slow machine
+  /// they can take longer than the frames that [frames] pumps. It does not
+  /// fail when they do not come: the expect after it does.
+  Future<void> shown(WidgetTester tester, String user, int width) async {
+    for (var i = 0; i < 2000; i++) {
+      final now = shownBy(tester, user);
+      if (now.length == _urls.length && now.every((w) => w == width)) return;
+      await tester.pump(const Duration(milliseconds: 16));
+      look(tester);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 1)),
+      );
+    }
+  }
+
   /// Waits for [future], with frames and real time meanwhile.
   Future<T> completed<T>(WidgetTester tester, Future<T> future) async {
     var done = false;
@@ -309,11 +325,13 @@ void main() {
           try {
             await start(tester, online: true);
             await signIn(tester, 'user-a', form);
+            await shown(tester, 'user-a', _widthOfA);
             expect(shownBy(tester, 'user-a'), List.filled(7, _widthOfA));
             await completed(tester, signOut(order));
             await frames(tester);
             await signIn(tester, 'user-b', form);
             await frames(tester);
+            await shown(tester, 'user-b', _widthOfB);
             expect(leaks(), isEmpty);
             expect(shownBy(tester, 'user-b'), List.filled(7, _widthOfB));
           } finally {
@@ -328,10 +346,15 @@ void main() {
           try {
             await start(tester, online: true);
             await signIn(tester, 'user-a', form);
+            await shown(tester, 'user-a', _widthOfA);
+            expect(shownBy(tester, 'user-a'), List.filled(7, _widthOfA));
             await completed(tester, signOut(order));
             await frames(tester);
             await signIn(tester, 'user-b', form);
             await frames(tester);
+            // Stored for the next start.
+            await shown(tester, 'user-b', _widthOfB);
+            expect(shownBy(tester, 'user-b'), List.filled(7, _widthOfB));
             await end(tester);
             await start(tester, online: false);
             token = 'user-b';
@@ -342,6 +365,7 @@ void main() {
               ),
             );
             await frames(tester);
+            await shown(tester, 'user-b', _widthOfB);
             expect(leaks(), isEmpty);
             // What was stored for the next user.
             expect(shownBy(tester, 'user-b'), List.filled(7, _widthOfB));
@@ -357,6 +381,8 @@ void main() {
           try {
             await start(tester, online: true);
             await signIn(tester, 'user-a', form);
+            await shown(tester, 'user-a', _widthOfA);
+            expect(shownBy(tester, 'user-a'), List.filled(7, _widthOfA));
             await completed(tester, signOut(order));
             // A few frames of the change of screen, then the app ends.
             await frames(tester, count: 3);
