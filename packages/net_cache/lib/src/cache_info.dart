@@ -95,7 +95,11 @@ enum NotStoredReason {
   /// `AuthorizedStorage.none`, or, in a shared cache, the response has
   /// none of `public`, `s-maxage` and `must-revalidate`. Also when the
   /// user signed out (`NetCache.clearAuthorized`, or `NetCache.clear`)
-  /// after the request was sent and before its response arrived.
+  /// after the request was sent and before its response arrived. For
+  /// `NetCache.put` and `NetCache.putStream`: an entry with the mark of an
+  /// authorized request, in the same cases, and an entry that a removal for
+  /// a sign-out (`NetCache.removeWhere` with `forSignOut`) called after the
+  /// put is for (see `NetCache.put`).
   authorized,
 
   /// The response has `Cache-Control: private`, and the cache is shared.
@@ -207,7 +211,12 @@ final class CacheInfo {
   /// The current age of the response (RFC 9111 4.2.3).
   final Duration? age;
 
-  /// When the response was stored.
+  /// When the response was stored, in whole milliseconds. A cache gives no
+  /// two responses that it stores the same time: when several arrive in
+  /// the same millisecond, or while the clock stands still or goes back,
+  /// each gets a millisecond after the one before. Another cache, such as
+  /// the one of the next start or of another tab, takes its times from the
+  /// clock anew.
   final DateTime? storedAt;
 
   /// When the stored response was last used before this request.
@@ -240,7 +249,11 @@ final class CacheInfo {
   final CacheMissReason? missReason;
 
   /// Why a response from the network is not stored, when [isStored] is
-  /// false and [source] is [CacheSource.network].
+  /// false and [source] is [CacheSource.network]; also why `NetCache.put`
+  /// or `NetCache.putStream` did not store an entry
+  /// ([NotStoredReason.authorized], with [source] [CacheSource.cache]: one
+  /// with the mark of an authorized request, or one that a removal for a
+  /// sign-out called after the put is for).
   final NotStoredReason? notStoredReason;
 
   /// For a download that continues an interrupted one (see

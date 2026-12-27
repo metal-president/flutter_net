@@ -1,3 +1,595 @@
+## 0.2.1
+
+This version fixes more cases in which what a user who had signed out
+(`clearAuthorized`, `clear`) left was returned again, also at the next
+start of the app: see Fixes. Most of them are in 0.2.0 and 0.1.0 too:
+move to this version (see "Moving from 0.2.0").
+
+### Moving from 0.2.0
+
+- A store written with `implements CacheStore` no longer compiles: this
+  version adds `beforeClear`, `clearsDone` and `clearedElsewhere` to
+  `CacheStore`, each with a default implementation for a store that
+  extends it. Extend `CacheStore`, as the README asks since 0.2.0, or add
+  the three (see New).
+- A store of your own that wraps another store has to pass the three on
+  to it, and one that wraps a `DiskStore` should implement
+  `CloseAwareStore` too (see New).
+- A subclass of `NetCache` that overrides `put`, `putStream` or
+  `removeWhere` has to add their new parameter (`authorized` for the first
+  two, `forSignOut` for `removeWhere`; see New).
+
+### Fixes
+
+- A `DiskStore` that could not open its directory (it works in memory
+  since it opened, or, without `fallbackToMemory`, its operations throw)
+  now deletes what earlier runs stored there at `clearAuthorized` and
+  `clear` of the cache, when it can take the directory at that moment: the
+  responses of the user who signed out, and every other response there.
+  When it cannot (also when there is no directory at its path then, as on
+  storage that is not mounted, which can bring it back), that does not
+  make the call throw: the cache's `onError` gets a
+  `NetCacheStoreException` with `incompleteClear`, and the store tries
+  again at the next of these calls and when it closes. An `IndexedDbStore`
+  that could not open its database empties it in the same way. Before,
+  those responses were found by the next run that could use the directory
+  or the database.
+- A `DiskStore` that left its directory while it ran tries again, at those
+  calls, at `flush` and when it closes, to delete the files of its own
+  that it could not delete when it left (with `incompleteClear` at those
+  calls while some are left, and at the close after such a call that could
+  not delete them all; a `flush` tells nothing, and logs one warning with
+  their number).
+- A `clear` of a `DiskStore` that cannot lock its directory again (it then
+  works in memory, and deletes the files that it wrote there) throws once
+  those deletes ended, and says whether they all worked (a file that a
+  read or a write still uses goes when that ends, and is counted apart):
+  when some files could not be deleted, its error has `incompleteClear`
+  (all) and their number, and the store tries again as above. Before, it
+  threw at once, saying that the files were deleted, also when some were
+  not.
+- When the store cannot remove some of the responses of authorized
+  requests at `clearAuthorized` (a store of your own whose `remove`
+  throws, or an `IndexedDbStore` whose database refuses), or the parts
+  of their interrupted downloads, or cannot list them, those responses
+  are no longer returned, and those parts no longer continued, while the
+  app runs. Their removal is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`, and `onError` gets one
+  `NetCacheStoreException` with `incompleteClear` and their number. When
+  more than 1,000 cannot be removed, or they cannot be listed, no stored
+  response of an authorized request is returned until a removal of all
+  of them worked (after more than 1,000, until a `clear` worked). A
+  `clear` whose store cannot be emptied keeps them in the same way, and
+  its caller gets the failure (`onError` gets it as well, once: see
+  Behaviour changes).
+  Before, a request of the next user for the same URL could get such a
+  response.
+- A request made while `clearAuthorized` or `clear` removed the stored
+  responses (from the call until that removal ended) could be answered
+  from them: the next user could get a response of the user who signed
+  out. Such a request now waits for that removal before it reads the
+  store, for `responseTimeout` + `idleTimeout` at most; after that time,
+  it reads nothing of the store (neither a stored response nor the part of
+  an interrupted download) and goes to the network. `peek` and `contains`
+  wait in the same way, and find nothing after that time; `entries` and
+  `storedHeaders` too (since 0.1.0, they gave the URLs and the stored
+  headers of the entries of the user who signed out during the call).
+- A sign-out with an `IndexedDbStore` reaches the other tabs of the site
+  that use its database. `clearAuthorized` reads the index of the
+  database again before it removes, so that it also removes what the
+  other tabs stored since this tab read the index (tabs that have closed
+  since too). And when it starts, the store tells the other open tabs
+  (with a `BroadcastChannel`): each signs out as well, so that it no
+  longer returns what it holds in memory of the user who signed out, and
+  its `updates` get a `cleared` change. At a `clear`, the other tabs
+  forget their copies of the index and what they hold in memory; what a
+  tab then cannot remove of what it still lists is not returned in that
+  tab, and its removal is tried again at its next `flush`, sign-out and
+  `close`. Before,
+  `clearAuthorized` removed only what this tab's copy of the index knew,
+  and another tab that stayed open answered from what it held in memory
+  until it signed out itself or was loaded again.
+- `close` waits for the `remove` and `removeWhere` calls in progress
+  before it closes the store, for its 5 seconds at most, also for those
+  called right before it in the same turn and not waited for (an app
+  that reads a response at a sign-out, for example a 401, and then
+  removes and closes without waiting): what they remove is removed, and
+  the store writes it when it closes. Before, `removeWhere` failed with
+  a `StateError` and removed nothing; so did `remove` while the body of a
+  response that was read was not stored yet (right after any response
+  was read), and otherwise it could leave some of the responses of its
+  URL. One that has not ended after those 5 seconds stops, and returns
+  what it removed, with a warning in the log.
+- Removals at the same time count each entry once: two `remove` calls
+  for a URL, two `removeWhere` calls, or one of them and
+  `clearAuthorized`, `trim` or the eviction that a write starts; `updates`
+  gets the change of that entry from the one that counts it (`evicted`
+  from `trim` and eviction). `remove` and `removeWhere` no longer count an entry
+  that the store could not remove, and send no change for a URL of which
+  they removed nothing. Before, both could count it, and a removal that
+  the store refused counted too.
+- An `IndexedDbStore` whose database refuses the removal of an entry
+  (also one that it removes to make room) keeps the entry, and throws.
+  Before, it no longer listed the entry while the database still had it,
+  so that later removals left it there for the next page load.
+- The deletion, in the background, of the files that no entry of a
+  `DiskStore` names (left by a crash or a failed delete), which starts
+  when the store opens, stops at a `clear` of the cache or of the store.
+  Before, it went on in the directories that the clear had emptied, and
+  `onError` got a `PathNotFoundException` when it found one of them
+  gone.
+- A `DiskStore` that another store took the directory from (and that
+  falls back to memory) deletes the headers file that an update wrote
+  as it fell back, also when the delete that the fallback started for
+  that file found none and returned after the update. Before, that file
+  could be left in the directory of the other store.
+- The values of the request headers that a response names in `Vary` (with
+  `Vary: Authorization` or `Vary: Cookie`, the credential itself) are no
+  longer kept: an entry keeps the SHA-256 hash of each, in the memory
+  layer and in every store. Before, a `DiskStore` without a `cipher`
+  wrote them to its index file as they were, and they stayed there after
+  the entry was removed (by `clearAuthorized` too) until the index was
+  written anew; an `IndexedDbStore` kept them in its records.
+- A `DiskStore` syncs its index file to the device at `flush`, at
+  `close` and at a sign-out (`clearAuthorized` and `clear` of the
+  cache), and a new index file before it takes the place of the index,
+  so that a sign-out stays after a power loss or a crash of the
+  operating system (the README says where it may not: macOS and iOS,
+  and an index file written anew shortly before). Before, the index
+  file was never synced. The flushes that the store starts by itself
+  after a change do not sync, and bodies are not synced.
+- A sign-out with a `DiskStore` that cannot delete the files of the
+  part of an interrupted download that it removes (of an authorized
+  request) is told: `clearAuthorized` gives `onError` an
+  `incompleteClear`, and tries again at the next `flush`, sign-out and
+  `close`, as for the stores that cannot remove a response; a `clear`
+  gives the `onError` of the store an `incompleteClear`. Before,
+  `clearAuthorized` told nothing, and a `clear` gave the `onError` of
+  the store an error without `incompleteClear`; the next start of the
+  app could continue that download, for the next user too.
+- A sign-out with a `DiskStore` that cannot delete the body files of the
+  responses that it removes is told: `clearAuthorized` gives `onError`
+  one `incompleteClear`, with their number (when the sign-out left
+  something else too, the report of that alone: the next start deletes
+  those files with the rest), and a `clear` gives the `onError` of the
+  store an `incompleteClear`. No entry names those
+  files, so none of them is returned; the store tries again to delete
+  them when the app calls `flush` and when it closes, and deletes them
+  when it opens next. The count that `clearAuthorized` returns is that
+  of the responses it removed, as before. Before, `clearAuthorized` told
+  nothing, and a `clear` gave the `onError` of the store an error
+  without `incompleteClear`.
+- A `DiskStore` deletes again, at `clearAuthorized` and `clear` of the
+  cache, the files of the parts of interrupted downloads that it removed
+  before (with `remove`, a `clear`, a response that took the place of a
+  part, or to make room) and could not delete then, of any request; while
+  some are left, the cache's `onError` gets an `incompleteClear`, and the
+  store tries again at the next of these calls and when it closes.
+  Before, such a sign-out told nothing, and the next start of the app
+  could continue that download, for the next user too.
+- A sign-out with a `DiskStore` whose removal is not written when the
+  app ends (the store could not write its index, or delete the files of
+  a part that it removed) is done again at the next start: the store
+  writes a file named `pending-clear` in its directory before the
+  removal, with its scope, and deletes it once the removal is written
+  and synced. A start that finds it removes that scope again (the
+  responses of authorized requests, or all of them after a `clear`)
+  before the store returns anything. When the file cannot be written,
+  `onError` gets an `incompleteClear`, and the call removes all the
+  same. Before, the next start could find those responses (and continue
+  those parts), for the next user too. Right after a power loss, the
+  file may be gone (see Signing out in the README).
+- Two responses for one URL that arrived in the same millisecond with
+  the same body, one of an authorized request and one without
+  credentials (or those of two users), are no longer taken for one
+  version: a cache gives each response that it stores, and each `put`, a
+  time of storing (`CacheInfo.storedAt`) that it gave no other one, in
+  whole milliseconds (a millisecond after the one before when several
+  arrive in the same millisecond, or while the clock stands still or
+  goes back). Before, a request that started after `clearAuthorized`
+  could get the response of the user who signed out: through the 304 of
+  a revalidation that had started before the call, or through a body
+  that the cache kept in memory for the other response; and with a
+  `DiskStore`, a 304 for the response without credentials could mark the
+  authorized one as one without credentials, which `clearAuthorized`
+  then left, also for the next start. Since 0.1.0.
+- A 304 for a response without credentials, which a request had read
+  before a 304 of an authorized request marked it, no longer takes the
+  mark off. Before, `clearAuthorized` then left the response, and with a
+  `DiskStore` the headers of the authorized 304 with it, for the next
+  user and the next start. Since 0.1.0.
+- A `flush` of a `DiskStore` that waited for another flush whose write
+  of the index failed (whoever had started it) writes the index anew
+  before it returns, or throws when it cannot. Like `close`, it also
+  flushes once more when something reached the store while it wrote.
+  Before, it returned without the index written and without the
+  failure: a `clearAuthorized` whose write waited so returned without
+  telling it, and an app killed before the store tried again by itself
+  found what was removed listed by `entries()` at its next start (none
+  of it was returned, and after a sign-out the file `pending-clear` had
+  that start remove it again).
+- While a `DiskStore` cannot write its index anew (after a full disk,
+  for example), a flush that the store started by itself before an
+  attempt failed leaves the next attempt to the interval after that
+  failure. Before, it made one more attempt at once, which writes the
+  whole index, and the interval doubled once more.
+- `clearAuthorized` deletes the files that `getFile` returned for
+  authorized requests (temporary files, and stored files that it
+  protects), and `clear` every file that it returned. A `getFile` of an
+  authorized request in progress at one of them throws
+  `NetCacheCancelledException`, and what it wrote is deleted before the
+  call returns. A file that cannot be deleted gives `onError` an
+  `incompleteClear`, and deleting it is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`. Before, those files stayed:
+  a temporary file until `release()`, until a later `getFile` deleted it
+  after `temporaryFileLifetime` (24 hours by default), or until a
+  `DiskStore` opened again, and a stored file until `release()` or the
+  end of `protectFor`; and a `getFile` in progress downloaded the body again
+  after the call, with the headers of the user who signed out. Since
+  0.1.0.
+- A sign-out (`clearAuthorized` or `clear`; of a shared cache, `clear`
+  alone) gives each `NetCacheProxy` of the cache a new token: from the
+  call on, it refuses with 403 the URLs that it made before, also those
+  made without headers, and `urlFor` makes them with the new token.
+  Before, the token stayed for the life of the proxy: whoever had an
+  earlier URL (the player of the user who signed out, or an app that saw
+  it) could still ask the proxy for any path of the origins registered
+  without headers, and get what the cache returns for it. Since 0.1.0.
+  The proxy also forgets then the lengths of the bodies that it served:
+  a range that the next user asked for at the same URL, up to the length
+  of the body of the user who signed out, was taken for the whole body,
+  and answered with the whole body of the next user. Since 0.1.0.
+- A `DiskStore` that discarded its index when it opened (one that is not
+  valid, for example) and could not delete the files of the parts of
+  interrupted downloads took those parts on, although it tried again to
+  delete their files at the next `flush` or `close`: a download continued
+  from one could fail. It no longer takes them on.
+- A second `close` of a `NetCache` or a `DiskStore` returned at once while
+  the first one was still closing the store: an app that waited for it,
+  and then opened the same directory (after another part of the app
+  closed the cache without waiting, for example), found the directory
+  still held, and the new store worked in memory or threw. A later call
+  now returns when the first one does, once the directory is released (see
+  Behaviour changes). Since 0.1.0. A `DiskStore` that opens a directory, or
+  deletes what earlier runs stored there (at a clear, when it could not open
+  it), while a store of the same isolate that took the directory is
+  closing it (from the start of the `close` of its `NetCache`, which
+  closes the store once its own work ended; also a `DiskStore` closed
+  while it still opens, and one that waited with it, took the directory
+  first, and is closing: each is waited for), also waits until that close
+  released it, 10 seconds at most in all (then it fails as before, as for
+  a store that keeps it open): before, it found the directory held at
+  once, also right after another part of the app started the close without
+  waiting.
+- On platforms other than Windows, a `DiskStore.close` called while a
+  `clear` that was not waited for moved the store to memory (it could not
+  lock the directory again) could return while the store still had its
+  lock file open there, or its index file while a write to it was in
+  progress. It now returns once the store closed both. Since 0.2.0.
+- The file of a response removed while a read used it (by a sign-out,
+  for example: a stored body, or the part of an earlier download that a
+  request continued) could stay after a `DiskStore.close` until the store
+  was opened next, when the read's stream had been cancelled (by the app,
+  or by the cache as it closed) and the read had not closed the file yet:
+  on Windows, where closing a file takes longer. After a `flush` or a
+  `clear`, it went a moment later. `flush`, `clear` and `close` now wait
+  for such reads to close their files, 1 second at most (see Behaviour
+  changes): the file is gone when they return. Past that, a warning goes
+  to the log; after a `flush` or a `clear`, the file goes when the read
+  ends; as the store closes, it is deleted all the same on platforms
+  other than Windows (unless something else still uses it), and stays
+  until the store is opened next on Windows. Since 0.1.0.
+- A read of a body (stored, or the part of an earlier download) whose
+  stream was cancelled while it waited for a file slot of a `DiskStore`
+  (all `maxOpenFiles` in use) kept its file until it had a slot: a
+  sign-out, a removal or a `clear` meanwhile left that file, which went
+  once a slot was free, or when the store was opened next. The read now
+  gives the file back at the cancel, also under the memory layer of the
+  cache, which passed a cancel on when the next chunk came (for bodies of
+  up to an eighth of `memoryMaxBytes`). The read of an encrypted body hears
+  of the cancel once it has bytes: its file still goes once it has a
+  slot, and `flush`, `clear` and `close` do not wait for it. Since 0.1.0.
+- A `DiskStore` whose `clear` could not empty its directories (a file in
+  use, as on Windows) left their files there until it was opened next,
+  for the files of authorized responses too: it now tries again to delete
+  them at each `flush`, at a sign-out and as it closes, as it does with
+  the files that it deletes one by one. Since 0.1.0.
+- A `DiskStore` whose path led to another directory while it was open (a
+  link on the way that leads elsewhere, or a change of the current
+  directory when the path is relative) went on in that one: its clears
+  left what it had stored in the directory that it opened, where a later
+  store found it. It now keeps its files, and those of
+  `transientDirectory`, in the directory that it resolved when it opened
+  (`resolvedPath`), and the paths that `getFile` returns start with that
+  path once it opened. When that path has U+FFFD, which Windows gives in
+  place of a name that it cannot read, the store uses its path as before
+  (see `DiskStore.directory`). Since 0.1.0.
+
+### New
+
+- `CacheStore.beforeClear`, which the cache calls at the start of
+  `clearAuthorized`, `clear` and a `removeWhere` with `forSignOut` (with
+  `CacheClearScope.all`), before it removes entries. It does nothing by
+  default. A store of your own that wraps another store has to pass it
+  on (see "A sign-out while the store works in memory" in the README).
+  A store written with `implements CacheStore` (instead of `extends`, as
+  the class asks) has to add it.
+- `CacheStore.clearsDone`, which the cache calls once the removals of
+  its `clearAuthorized` and `clear` calls, and of its `removeWhere` calls
+  with `forSignOut`, are written and none of them left anything: a
+  `DiskStore` deletes its file `pending-clear` then. It does nothing by
+  default. A store of your own that wraps another store has to pass it
+  on, as it does `beforeClear`: else that file stays until the next
+  start, which removes that scope again. A store written with
+  `implements CacheStore` has to add it.
+- `CacheStore.clearedElsewhere`: the sign-outs and clears that another
+  store of the same storage tells (an `IndexedDbStore` in another tab of
+  the site), at which the cache signs out as well. Empty by default. A
+  store of your own that wraps another store has to pass it on, as it
+  does `beforeClear`. A store written with `implements CacheStore` has to
+  add it.
+- `CloseAwareStore`, a type apart from `CacheStore` with one method,
+  `closeStarted`, which the cache calls on a store that is one when its
+  `close` starts, before it ends its own work and closes the store: a
+  `DiskStore` is one, and notes then that it is closing, so that another
+  `DiskStore` of the same isolate that opens the directory meanwhile waits
+  for its close (see Fixes). A store of your own that wraps a store that is
+  one implements it too and passes the call on: else another `DiskStore`
+  that opens the directory meanwhile waits only from the `close` of the
+  store behind it, and finds the directory held before that. A store that
+  implements `CacheStore` has nothing to add for it.
+- `DiskStore.resolvedPath`: the path of the directory as the store
+  resolved it when it opened (links, `.` and `..` resolved), or null
+  before that and when it could not make or resolve the directory. It does
+  not change afterwards, also when a link on the way leads elsewhere
+  later: the store keeps its files there, unless it has U+FFFD (see
+  Fixes). `NetImage` compares it with the directory of a new default
+  cache.
+- `NetCacheStoreException.incompleteClear` (and the constructor of the
+  same name): set on the error of a `clearAuthorized`, a `clear` or a
+  `removeWhere` with `forSignOut` that could not remove everything it
+  removes.
+- `put` and `putStream` take `authorized`: with `true`, the entry is
+  stored as the response of an authorized request, so that
+  `clearAuthorized` removes it, and `storeAuthorizedResponses` applies
+  to it (with `AuthorizedStorage.memoryOnly` it is kept in memory only;
+  with `AuthorizedStorage.none`, and in a shared cache, it is not stored,
+  and the `CacheInfo` returned says so with `NotStoredReason.authorized`).
+  A subclass of `NetCache` that overrides `put` or `putStream` has to add
+  the parameter.
+- `NetCache.open()`, which starts opening the store before the first
+  request (a `DiskStore` reads its index then), so that the first request
+  waits less for it, or not at all once it is done. Without it, the store
+  opens at the first call that uses it, as before.
+- `removeWhere` takes `forSignOut`: the removal is part of a sign-out,
+  that of what a layer over the cache stored itself for the user who signs
+  out (`NetImage.clearAuthorized` removes so what `NetImage.put` stored).
+  The cache has a `DiskStore` mark a removal of all before it (the file
+  `pending-clear`), and the removal is written before the call returns. A
+  `put` called before the call stores nothing that the test matches, also
+  when it ends after the call returned or after a `clear` (its `CacheInfo`
+  says `NotStoredReason.authorized`); a request that began before the call
+  is removed when its response is stored while the call removes, not when
+  it is stored later (while the call writes the store at its end, or after
+  it returned). When it cannot end (a `close` that does not wait longer
+  for it), or the store cannot list, read or remove the entries, `onError`
+  gets one `incompleteClear` with `CacheClearScope.all`, and the mark
+  stays until a `clear` works: the next start empties the store. When a
+  `DiskStore` cannot delete the files of an entry that the call removed
+  (marked authorized or not), `onError` gets one `incompleteClear` with
+  `CacheClearScope.all` at its end (unless a sign-out before it left
+  something, or another one runs: the mark then stays), and the next start
+  deletes them. What the test matches is not returned while the call runs
+  (but for such a response of a request, stored while the call writes the
+  store at its end), nor after it when it left something (on the web: in
+  this tab), unless the cache stored in its place a response whose request
+  or `put` began after the call started (such as that of the next user;
+  one stored under the id of an entry that the call is removing waits for
+  that removal, and is neither removed nor counted): the cache keeps the
+  test, and the removal is tried again at the next `flush`, sign-out
+  (`clearAuthorized`, `removeWhere` with `forSignOut`) and `close`, until
+  nothing that the test matches is left or a `clear` works. An
+  `IndexedDbStore` that works in memory tells the other tabs of the site a
+  clear of all at such a removal, as at a `clear`. A subclass of
+  `NetCache` that overrides `removeWhere` has to add the parameter.
+
+### Behaviour changes
+
+- `clearAuthorized` and `clear` delete files that `getFile` returned
+  (see Fixes), also one that the app still uses: copy a file that must
+  outlast the call before it. A `getFile` of an authorized
+  request in progress at the call throws `NetCacheCancelledException`
+  instead of returning a file.
+- From the call of `clearAuthorized` or `clear` on (of a shared cache,
+  `clear` alone), `NetCacheProxy` refuses the URLs that `urlFor` made
+  before the call, also those made without headers (see Fixes): a player
+  that still plays one, also media that needs no headers, gets 403 at
+  its next request (a seek, the next HLS segment, a reload of a live
+  playlist), also after a `clear` that only frees space. Make the URLs
+  anew with `urlFor` when the call has returned. The requests for URLs
+  made without headers that the proxy had accepted before the call go
+  on, and the URLs of the proxy in an HLS playlist that one of them gets
+  are refused.
+- An entry that `put` or `putStream` stores in place of one stored for
+  an authorized request keeps that mark, so that `clearAuthorized`
+  removes it: also when that response has `Vary` values, since the entry
+  of `put` has none and every GET request of the key gets it. Before, it
+  lost it, and stayed after a sign-out. To store one without the mark,
+  `remove` the key first. An entry with the mark is not stored when
+  `clearAuthorized` or `clear` runs while the call is in progress, as the
+  response of an authorized request is not; with
+  `AuthorizedStorage.memoryOnly` and a store other than a `MemoryStore`,
+  nor is one that took the mark only while the call ran (a response of
+  an authorized request for its key was stored meanwhile).
+- `clearAuthorized` with an `IndexedDbStore` reads the index of the
+  database again before it removes (see Fixes): with 1,000 entries, this
+  took 93 to 127 ms (in Chrome 158, compiled to JavaScript, on the Linux
+  VM of the README's Performance section with nothing else running), and
+  787 to 863 ms with 10,000, in slices.
+- During `clearAuthorized` and `clear`, requests, `peek`, `contains`,
+  `entries` and `storedHeaders` wait for the removal before they read the
+  store (see Fixes), for `responseTimeout` + `idleTimeout` at most: with a
+  store that takes long to remove (many entries, for example), they take
+  longer than before.
+- `storedHeaders` of an entry that holds only some of its headers returns
+  null when another version is stored in its place (it gave the headers
+  of that version), or when the cache does not return what is stored (a
+  response that a sign-out could not remove).
+- A `clear` that the store cannot empty still throws what the store
+  threw, and now gives `onError` that failure as well, once: as a
+  `NetCacheStoreException` whose `incompleteClear` is
+  `CacheClearScope.all` and whose `cause` is what the store threw (or as
+  it is, when the store threw such an exception). An app that watches
+  `incompleteClear` in `onError` learns of it there too. Before,
+  `onError` did not get it.
+- `DiskStore.removePartial` throws a `NetCacheStoreException` when a
+  file of the part cannot be deleted (see Fixes); the next call for the
+  key tries again to delete it. A call of the cache that drops a part
+  (a `remove`, or a download that replaces the part, for example) and
+  cannot delete its files then gives the `onError` of the cache that
+  error; before, the store only logged a warning.
+- `CacheEntry.varyValues` holds the hash of each value (see Fixes), as
+  base64url without padding; a header that the request did not send is
+  still null, and the mark of a response to a POST request is unchanged.
+  `CacheEntry.id` is made from the values, as before. A `DiskStore`
+  directory (index format 8 to 9) and an `IndexedDbStore` database
+  (format 2 to 3) of 0.1.0 or 0.2.0 are written anew with the hashes when
+  0.2.1 opens them, and the parts of interrupted downloads that those
+  versions kept are deleted (those downloads start again). When that
+  cannot be written, a `DiskStore` adds nothing to its index file and
+  tries again at each flush (and at `clearAuthorized` and `clear`, which
+  delete the file when it still cannot be written, and at a close after
+  them when they could not: the next start then begins empty), and an
+  `IndexedDbStore` works in memory until the next page load. The records
+  with the values that a tab of an earlier version, still open, writes
+  into a database of 0.2.1 are written anew with the hashes when a store
+  opens the database, and when it reads its index again before a sign-out.
+  A store of your own keeps the values that an earlier version gave it
+  until each entry is replaced or removed; such an entry no longer matches
+  a request. A `DiskStore` or an `IndexedDbStore` that an earlier version
+  opens after 0.2.1 starts empty.
+- `clearAuthorized` returns how many entries it removed: one that the
+  store could not remove is no longer counted. `clearAuthorizedKeys`
+  still returns the key of each entry, those too. The failures of those
+  removals reach `onError` in one error with `incompleteClear` (see
+  Fixes), instead of one error for each, together with a failure of
+  `CacheStore.beforeClear` in the same call. `flush` and `close` report
+  such an error too while those responses are still there; `entries()`,
+  `removeWhere` and `remove` leave them out.
+- `DiskStore.findIds` and `DiskStore.partialBodies` return none, instead
+  of throwing what opening threw, for a store without `fallbackToMemory`
+  that could not open its directory: it keeps nothing. So the
+  `incompleteClear` of a sign-out with such a store tells only what
+  `beforeClear` could not delete (the bodies and headers that it cannot
+  delete once the index file and the files that describe partial bodies
+  are gone go only to the `onError` of the store, without
+  `incompleteClear`; the cache's `onError` also gets what the store's
+  other operations throw), and the cache's `removeWhere` removes nothing
+  from it without an error.
+- `DiskStore.isDiskAvailable()` returns false, and no longer throws what
+  opening threw, for a store without `fallbackToMemory` that could not
+  open its directory. It still throws a `StateError` once the store is
+  closed.
+- A call of `close` on a `NetCache` or a `DiskStore` whose first call has
+  not ended waits for it (see Fixes), 10 seconds at most: then it logs a
+  warning and returns while the first one goes on. A call made from
+  within the first one, or from a timer or future that code it runs
+  started (a store that closes its cache when it closes, `onError`,
+  `onLog`), returns at once, as before. A listener of
+  `NetCache.updates` that awaits `close` inside an `await for` loop over
+  `updates`, while another call closes the cache, waits the 10 seconds:
+  the first call, which closes that stream, waits for that listener.
+- `DiskStore.flush`, `clear` and `close`, and with them `flush`,
+  `clearAuthorized`, `clear` and `close` of the cache, wait 1 second at
+  most for the reads of bodies whose streams were cancelled before their
+  end to close their files (see Fixes). A read that goes on is not
+  waited for, nor the read of an encrypted body that still waits for a
+  file slot. A `flush` waits for them once it has written and synced the
+  index, so that the wait does not hold back what an app that goes to
+  the background flushes.
+- A `DiskStore` does not open a directory that no store has used (it has
+  no `index` file) when it holds an `index` that is not a file, or when
+  one of the folders that the store empties there (`data`, `files`,
+  `headers`, `partial`, `tmp`) is not a folder, or holds a folder or a
+  file whose name is not of the forms of the store's files: its operations
+  throw a `NetCacheStoreException` that names the folder or the `index`
+  (with, when a folder holds what is not the store's, how many such items
+  there are and the name of one) and says to give the store a directory of
+  its own, or to empty that folder (or move away what is not a folder, or
+  the `index`), and nothing there is deleted (the store writes only its
+  lock file, `lock`, there; with `fallbackToMemory`, the store works in
+  memory). The files that a system writes in the folders that it shows
+  (`.DS_Store`, those whose names start with `._`, `Thumbs.db` and
+  `desktop.ini`) do not count: the store deletes them as it deletes the
+  other files there. A sign-out or a clear then deletes only the files of
+  the store's names there. Before, the store deleted what those folders
+  held, folders too, when it opened: an app that passed one of its own
+  directories lost its folders of these names. A directory that a store
+  has used opens as before, also one whose index file went and that holds
+  only files of the store (with the ids that `NetCache` gives, or with a
+  cipher).
+- `getFile` of a cache whose `DiskStore` could not open its directory
+  (its operations throw) writes its files where it does for a store that
+  works in memory, and no longer in the `files` folder of that directory,
+  whose files older than `temporaryFileLifetime` it deleted.
+
+### Changes
+
+- Requires `http` 1.7.0 or later. With 1.6.0, the client of `http` on
+  the VM, mobile and desktop gave a relative URL as that of a response
+  after a relative redirect: `NetCacheProxy` then left the URIs of an
+  HLS playlist reached that way as they were, so that the player fetched
+  its keys through the proxy, which stored them (keys are not meant to
+  pass through it). And a response that the cache cancelled before it
+  read its body (a `206` or `416` that does not continue a part, a
+  response whose readers all left as it arrived) kept its connection
+  open.
+- Requires `http_parser` 4.1.3 or later. Before 4.1.2, the parse of the
+  `Content-Type` of each response that the cache receives (stored or not,
+  also for `getFile`) could take seconds or longer for a crafted value.
+  Before 4.1.3, `post`, when it sets the charset of a `Content-Type` that
+  it was given, could send that header in a wrong form (with a quoted
+  value that holds a backslash, or an empty one).
+- A `DiskStore` opens in less time: it reads its index and the parts of
+  interrupted downloads while it writes its owner file, makes its
+  directories and deletes what earlier runs left, and it no longer deletes
+  and makes again its directories of temporary files when they are empty.
+  The steps that change the directory run in the same order as before,
+  each only once those before it succeeded, so an open that fails ends as
+  before, with the same error. Every step ends before the first read or
+  write of the store.
+- The log messages that say that a wait gave up ("did not wait longer
+  than", "did not stop within") give a limit under a second in
+  milliseconds. They said `0 s`.
+- A `beforeClear` of all that no `clear` of a `DiskStore` follows (that
+  of a `removeWhere` with `forSignOut`) lets the mark of the removal (the
+  file `pending-clear`) go at `clearsDone`, once the removal is written.
+  After a `clear` that failed, the mark stays until a clear empties the
+  store, as before.
+- A `DiskStore` tries again the deletes that failed (files in use, as on
+  Windows) up to 16 at a time at each `flush` and as it closes, as it
+  deletes in the background, and no longer one by one: on Windows, each
+  delete that fails waits for its retries, about 0.4 s, so a flush after
+  the removal of many such files took that long for each of them.
+- A `DiskStore` also tries again up to 16 of the deletes that failed
+  after each flush that it starts by itself (the next such flush tries the
+  others first), so that they no longer wait for a `flush` of the app or
+  the close; not that of the metadata file of an interrupted download,
+  whose name the part of a new download of the same response uses.
+  `close` waits for those in progress.
+- `trim`, also the automatic one, frees the cache's write lock between
+  its steps: the store of a response, `put`, `clear`, the sign-outs and
+  `close` wait for one step, not for the whole trim, and a write leaves
+  its eviction to a trim that is evicting. The `flush` of a `DiskStore`
+  waits for the deletes of the files removed before it, no longer also
+  for those that a trim removes meanwhile. With 50,000 entries not used
+  for `maxUnusedAge` in a `DiskStore` (a Linux VM with 4 vCPUs, AOT,
+  median of 4 runs), the store of a response waited 10 ms (3.2 s before),
+  and `clearAuthorized` returned after 53 ms (3.2 s before; 41 ms with no
+  trim running). The trim takes as long as before. The eviction that a
+  write starts when the store goes over its limits still runs to its end
+  before the next write (0.6 s for 5,000 of 50,000 entries).
+
 ## 0.2.0
 
 This version fixes cases in which a response of a user who had signed out

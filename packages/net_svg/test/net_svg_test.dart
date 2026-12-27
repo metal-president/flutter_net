@@ -323,6 +323,13 @@ void main() {
     expect(drawn, findsOneWidget);
     await completed(tester, NetImage.clearAuthorized());
     await load(tester);
+    // Fixed headers of before the sign-out load nothing; those of the next
+    // user load the image again.
+    expect(images.requests(url), 1);
+    await show(
+      tester,
+      const NetImage(url, headers: {'authorization': 'Bearer b'}),
+    );
     expect(images.requests(url), 2);
     await NetImage.evict(url);
     await load(tester);

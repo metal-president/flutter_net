@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -149,6 +150,19 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
   final UrlResolver? resolveUrl;
 
   /// Headers of the request.
+  ///
+  /// Unlike a `NetImage`, a provider used directly sends its fixed
+  /// headers with credentials also after `NetImage.clearAuthorized`, when
+  /// a listener resolves it again (a `DecorationImage` does when it is
+  /// painted): pass credentials with [headersBuilder], or make the
+  /// provider anew with the headers of the next user.
+  ///
+  /// Names that differ only in case name one header, which is sent once,
+  /// with the last value given. From this provider, the cache's
+  /// `isAuthorized` gets the headers with the names as they were given, in
+  /// a map that finds them in any case (as the cache gives it those of a
+  /// request) and that it cannot change; headers that give a name again in
+  /// another case count as credentials when they do with either value.
   final Map<String, String>? headers;
 
   /// Returns headers of the request, when the network is needed.
@@ -244,6 +258,57 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
     final key = keyFor(configuration);
     NetImageRegistry.addVariant(key);
     return SynchronousFuture<NetImageKey>(key);
+  }
+
+  /// Resolves [stream] through Flutter's `ImageCache` as usual, except
+  /// that a provider that may send credentials (it has a [headersBuilder],
+  /// or the [headers] of an authorized request) does not join a load in
+  /// progress whose [headersBuilder] returned none: headers are not part
+  /// of the key, and that load may end with a 401 or a 403 that is not
+  /// this provider's. Such a load is left to its listeners, and this
+  /// provider starts its own. A widget of the user who signed out that
+  /// loads again without credentials, and one of the next user that comes
+  /// meanwhile, are the case this is for.
+  ///
+  /// Shared as usual: a load whose builder has not returned yet, a load of
+  /// a provider without a builder, and an image that is loaded. While a
+  /// builder that returns no credentials loads, each provider of the image
+  /// with a builder that comes meanwhile starts a load of its own (the
+  /// cache sends one request for those whose headers are the same).
+  @override
+  void resolveStreamForKey(
+    ImageConfiguration configuration,
+    ImageStream stream,
+    NetImageKey key,
+    ImageErrorListener handleError,
+  ) {
+    final imageCache = PaintingBinding.instance.imageCache;
+    // Also a load that the ImageCache only tracks as live (with a
+    // maximumSize of 0, or after a clear of the cache).
+    final status = imageCache.statusForKey(key);
+    if (stream.completer == null && (status.pending || status.live)) {
+      final load = imageCache.putIfAbsent(
+        key,
+        () => throw StateError('not tracked'),
+        onError: (_, _) {},
+      );
+      if (load is NetImageStreamCompleter &&
+          !load._hasImage &&
+          (load._signOut?.withoutCredentials ?? false) &&
+          _maySendCredentials()) {
+        imageCache.evict(key);
+      }
+    }
+    super.resolveStreamForKey(configuration, stream, key, handleError);
+  }
+
+  /// Whether a request of this provider may send credentials: it has a
+  /// [headersBuilder], or the [headers] of an authorized request.
+  bool _maySendCredentials() {
+    if (headersBuilder != null) return true;
+    final headers = this.headers;
+    return headers != null &&
+        _isAuthorized(NetImageGlobals.cacheFor(cache, mode), headers);
   }
 
   @override
@@ -378,7 +443,15 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
         throw NetImageInvalidUrlException(url);
       }
       final cache = NetImageGlobals.cacheFor(this.cache, mode);
-      final headers = this.headers;
+      signOut.watch(cache);
+      // Read once, for every request of this load: a map that the app
+      // changes in place meanwhile is not read again by a later request
+      // of it (the download again of a stored body that could not be
+      // decoded).
+      final headers = switch (this.headers) {
+        null => null,
+        final given => Map.of(given),
+      };
       if (headers != null && _isAuthorized(cache, headers)) {
         signOut.authorized();
       }
@@ -418,6 +491,7 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
       for (var attempt = 0; ; attempt++) {
         final (bytes, info, contentType, responseUrl) = await _fetch(
           cache,
+          headers,
           requestUrl,
           key,
           policy,
@@ -549,14 +623,40 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
   }
 
   /// Whether [cache] takes a request with [headers] for an authorized one.
-  static bool _isAuthorized(NetCache cache, Map<String, String> headers) =>
-      cache.isAuthorized({
-        for (final MapEntry(:key, :value) in headers.entries)
-          key.toLowerCase(): value,
-      });
+  /// Its `isAuthorized` gets them with the names as they were given, in a
+  /// map that finds them in any case (as the cache gives it those of a
+  /// request), and that it cannot change. Names that differ only in case
+  /// name one header, which the request sends once, with the last value:
+  /// the headers count as those of an authorized request also when they do
+  /// with another of those names and values (each is asked in turn).
+  static bool _isAuthorized(NetCache cache, Map<String, String> headers) {
+    bool asks(Map<String, String> sent) =>
+        cache.isAuthorized(UnmodifiableMapView(sent));
+    final sent = _headerMap(headers);
+    if (asks(sent)) return true;
+    if (sent.length == headers.length) return false;
+    for (final MapEntry(:key, :value) in headers.entries) {
+      final one = _headerMap({key: value});
+      for (final MapEntry(key: name, value: given) in headers.entries) {
+        one.putIfAbsent(name, () => given);
+      }
+      if (asks(one)) return true;
+    }
+    return false;
+  }
+
+  /// [headers] in a map that finds the names in any case, as a request
+  /// keeps them: a name given again in another case keeps the first
+  /// spelling, with the last value.
+  static Map<String, String> _headerMap(Map<String, String> headers) =>
+      LinkedHashMap<String, String>(
+        equals: (a, b) => a.toLowerCase() == b.toLowerCase(),
+        hashCode: (name) => name.toLowerCase().hashCode,
+      )..addAll(headers);
 
   Future<(Uint8List, CacheInfo, String?, Uri?)> _fetch(
     NetCache cache,
+    Map<String, String>? headers,
     Uri? requestUrl,
     NetImageKey key,
     CachePolicy policy,
@@ -569,7 +669,6 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
       'GET',
       requestUrl ?? Uri(scheme: 'https', host: 'net-image.invalid'),
     );
-    final headers = this.headers;
     if (headers != null) request.headers.addAll(headers);
     final retries = maxRetries ?? NetImageGlobals.maxRetries;
     final builder = headersBuilder;
@@ -586,6 +685,8 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
               final built = await builder();
               if (_isAuthorized(cache, {...?headers, ...built})) {
                 signOut.authorized();
+              } else {
+                signOut.noteWithoutCredentials();
               }
               // Not sent for a user who signed out meanwhile.
               if (signOut.signedOut && !stop.isCompleted) stop.complete();
@@ -602,6 +703,20 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
     // sign-out (so that it does not return its key then).
     if (info.storedWithAuthorization ||
         info.notStoredReason == NotStoredReason.authorized) {
+      signOut.authorized();
+    } else if (info.source != CacheSource.network &&
+        !signOut.isAuthorized &&
+        !signOut.withoutCredentials &&
+        _maySendCredentials()) {
+      // A provider with a builder (fixed headers with credentials were
+      // noted before the request), answered from the cache with a
+      // response without the mark of an authorized request, whose builder
+      // told nothing (it was not asked, or it failed): what [NetImage.put]
+      // stored for the user, perhaps. It counts as an image of an
+      // authorized request, on the side of removing: a sign-out evicts its
+      // decoded image, tells its widgets, and removes what is stored under
+      // its key, also when it is a public image (one loaded before the
+      // user signed in, for example), which is then downloaded again.
       signOut.authorized();
     }
     if (signOut.signedOut) {
@@ -741,6 +856,10 @@ class NetImageProvider extends ImageProvider<NetImageKey> {
       info,
       cache,
       options: options,
+      // Not kept after a sign-out that came while it was read, even for a
+      // request without credentials: it can be what `NetImage.put` stored
+      // for the user who signed out, which the sign-out removed.
+      keep: !signOut.signOutSinceStart,
     );
   }
 
@@ -870,6 +989,14 @@ ui.TargetImageSize targetSize(int width, int height, NetImageKey key) {
 /// `ImageCache` or among the parsed images, at whatever moment the
 /// sign-out comes.
 ///
+/// A clear that `NetImage` does not make counts as such a sign-out once the
+/// cache has removed (its `cleared` change), for the steps of the load
+/// that come after that: a `clearAuthorized` or `clear` that the app calls
+/// on the cache of the load itself, and a sign-out or a clear of another
+/// tab, which a cache that `NetImage` watches follows, for the loads of
+/// every cache (see `NetImageRegistry.watchClears`). There is no sign-out
+/// in progress for a load to wait for.
+///
 /// | The load when the user signs out      | What happens                    |
 /// | ------------------------------------- | ------------------------------- |
 /// | 1. the headers are not built yet      | found authorized once they are  |
@@ -917,6 +1044,14 @@ ui.TargetImageSize targetSize(int width, int height, NetImageKey key) {
 /// completes. A `NetImage` does not show it: it loads again, as the
 /// widgets that `clearAuthorized` told do (see
 /// `NetImageRegistry.reloadAfterSignOut`).
+///
+/// A load of any request, with credentials or not, during which a
+/// sign-out starts or ends, or a clear of its cache ends, does not keep
+/// what it parsed among the parsed images, and an `ImageCache` that is
+/// switched off does not keep it to be joined ([signOutSinceStart]): it
+/// can be what `NetImage.put` stored for the user who signed out, which
+/// the sign-out removed, and the next loads would get it without a
+/// request.
 final class SignOutWatch {
   /// Starts to watch a load of the image with [cacheKey].
   SignOutWatch(this.cacheKey) : _startedAt = NetImageRegistry.signOuts;
@@ -936,10 +1071,45 @@ final class SignOutWatch {
   /// Whether the request was noted as authorized.
   bool get isAuthorized => _authorizedAt != null;
 
+  /// Whether the headers that the builder of the load returned, with its
+  /// fixed headers, are not those of an authorized request: its request
+  /// goes without credentials. A provider that may send credentials does
+  /// not join such a load (see `NetImageProvider.resolveStreamForKey`).
+  bool get withoutCredentials => _withoutCredentials;
+  var _withoutCredentials = false;
+
+  /// Notes that the builder of the load returned no credentials (see
+  /// [withoutCredentials]).
+  void noteWithoutCredentials() => _withoutCredentials = true;
+
   /// Whether the request is authorized and the user signed out since the
-  /// load started: the one test that every step of a load asks.
-  bool get signedOut =>
-      _authorizedAt != null && NetImageRegistry.signOuts != _startedAt;
+  /// load started ([signOutSinceStart]): the one test that every step of a
+  /// load asks.
+  bool get signedOut => _authorizedAt != null && signOutSinceStart;
+
+  /// Whether the user signed out since the load started (a call of
+  /// `NetImage.clearAuthorized` counts at its start and at its end), or a
+  /// clear of the cache of the load ended since [watch] (see
+  /// `NetImageRegistry.passedSince`), whatever the request: what the load
+  /// parsed is not kept for the next loads then, and no later load joins
+  /// it. The one place that tells it, for every load: [signedOut] asks it
+  /// for a load of an authorized request.
+  bool get signOutSinceStart =>
+      NetImageRegistry.passedSince(_startedAt, _clearsAtWatch, _cache);
+
+  /// The cache of the load, once [watch] noted it.
+  NetCache? _cache;
+
+  /// The count of the clears of the caches that `NetImage` watches when
+  /// [watch] noted the cache (see `NetImageRegistry.clears`).
+  var _clearsAtWatch = 0;
+
+  /// Notes the cache of the load: a clear of it that `NetImage` does not
+  /// make, and that ends from now on, ends the load as a sign-out does.
+  void watch(NetCache cache) {
+    _cache = cache;
+    _clearsAtWatch = NetImageRegistry.clears;
+  }
 }
 
 /// Ends a load whose image is for nobody (see [SignOutWatch]).
@@ -1046,8 +1216,15 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
   @override
   void setImage(ImageInfo image) {
     if (_signedOut) {
-      // The empty image, which comes once.
-      _giveEmptyImage(image);
+      // A frame that comes once the load ended for a sign-out (the empty
+      // image of [_endedBySignOut], or the first frame, decoded again for a
+      // listener that came back to a load that a handle kept, as no image
+      // was given) goes to nobody: the listeners get the empty image. (The
+      // completer keeps the image that it gave, and decodes no frame again
+      // then.)
+      final scale = image.scale;
+      image.dispose();
+      _giveEmptyImage(ImageInfo(image: _emptyImage(), scale: scale));
       return;
     }
     if (!_hasImage && (_signOut?.signedOut ?? false)) {
@@ -1059,6 +1236,7 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
       _giveEmptyImage(ImageInfo(image: _emptyImage(), scale: scale));
       return;
     }
+    final first = !_hasImage;
     _hasImage = true;
     final scale = rasterScale;
     if (scale != null && image.scale != scale) {
@@ -1071,6 +1249,15 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
       );
     } else {
       super.setImage(image);
+    }
+    // A load that a sign-out came during, which gives its image to its
+    // listeners (one without credentials: it can be what `NetImage.put`
+    // stored for the user who signed out), is not joined later: an
+    // `ImageCache` that is switched off tracks it as shown again here,
+    // though the sign-out emptied it (see [_giveEmptyImage]).
+    if (first && (_signOut?.signOutSinceStart ?? false)) {
+      final key = _key;
+      if (key != null) NetImageProvider._evictLoad(key, this);
     }
     // The widgets that show the parsed image hold their own uses now.
     _releaseParsed();
@@ -1120,11 +1307,18 @@ class NetImageStreamCompleter extends MultiFrameImageStreamCompleter {
     InformationCollector? informationCollector,
     bool silent = false,
   }) {
-    if (!_hasImage && !_signedOut && (_signOut?.signedOut ?? false)) {
-      // The user signed out, and the first frame then failed to decode:
-      // the load ends as it does when the frame comes (see setImage),
-      // with no error.
-      _endForSignOut();
+    if (!_hasImage && (_signedOut || (_signOut?.signedOut ?? false))) {
+      // The user signed out, and the first frame then failed to decode
+      // (also again, for a listener that came back): the load ends as it
+      // does when the frame comes (see setImage), with no error.
+      if (!_signedOut) _endForSignOut();
+      // Nobody waits for it now, and the stream may be disposed (on the
+      // web, a codec fails once its widget is gone): no image yet. A
+      // listener that comes back to it (as a handle kept it) gets the
+      // empty image, from the frame that is decoded again for it (see
+      // setImage). Nothing else tracks this load, so that a listener that
+      // comes for the key later starts a load of its own.
+      if (_listeners == 0) return;
       _giveEmptyImage(ImageInfo(image: _emptyImage(), scale: _key?.scale ?? 1));
       return;
     }

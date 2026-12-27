@@ -16,7 +16,9 @@ import 'package:net_cache/testing.dart';
 /// timer, whatever its size ([chunkedImage] sends the parts you ask for:
 /// keep each under 512 KB, or see Testing in the README). Decoding an
 /// image needs real time, which widget tests do not give by default: let
-/// it run with `tester.runAsync` (see the README).
+/// it run with `tester.runAsync` (see the README). A client given to
+/// `NetImage.configure`, or to a widget, answers its requests instead of
+/// [network]: leave it out in tests that use a fake.
 class FakeNetImage {
   /// Creates a fake. URLs without a response get 404.
   FakeNetImage() {

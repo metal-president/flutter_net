@@ -29,11 +29,18 @@ void main() {
   var counter = 0;
 
   setUp(() async {
-    root = await Directory.systemTemp.createTemp('net_cache_test');
+    // Resolved, as a DiskStore takes it for the paths of its files (on
+    // macOS the temporary directory is behind a link).
+    root = Directory(
+      (await Directory.systemTemp.createTemp('net_cache_test'))
+          .resolveSymbolicLinksSync(),
+    );
   });
 
   tearDown(() async {
     DiskStore.debugBeforeFileOperation = null;
+    DiskStore.debugBeforeLockRelease = null;
+    DiskStore.debugWaitsForClose = null;
     DiskStore.debugRetryOnAllPlatforms = false;
     DiskStore.debugRetryOnNoPlatform = false;
     try {
@@ -51,10 +58,12 @@ void main() {
     int maxBytes = 1 << 20,
     bool fallbackToMemory = false,
     List<Object>? errors,
+    StoreCipher? cipher,
   }) => DiskStore(
     directory ?? dir(),
     maxBytes: maxBytes,
     fallbackToMemory: fallbackToMemory,
+    cipher: cipher,
     flushDelay: Duration.zero,
     onError: errors == null ? null : (error, _) => errors.add(error),
   );
@@ -181,6 +190,11 @@ void main() {
   });
 
   test('leftover temporary files are removed when the store opens', () async {
+    // A directory that a store used (one that no store used, with files
+    // that are not of a store's names, is not opened).
+    final first = store();
+    await first.entries();
+    await first.close();
     final tmp = Directory('${dir().path}${Platform.pathSeparator}tmp');
     await tmp.create(recursive: true);
     final leftover = File('${tmp.path}${Platform.pathSeparator}x.part');
@@ -210,14 +224,80 @@ void main() {
   });
 
   test('body files without an entry are removed in the background', () async {
+    // A directory that a store used (see above).
+    final first = store();
+    await first.entries();
+    await first.close();
     await data().create(recursive: true);
     final orphan = File('${data().path}${Platform.pathSeparator}orphan.bin');
     await orphan.writeAsString('orphan');
     final s = store();
     await s.entries();
+    // In the background: a close stops it.
+    for (var i = 0; i < 200 && await orphan.exists(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
     await s.close();
     expect(await orphan.exists(), isFalse);
   });
+
+  // The deletion in the background of the files that no entry names, and
+  // what stops it.
+  for (final (stop, encrypted, run)
+      in <(String, bool, Future<void> Function(DiskStore))>[
+        ('a clear', false, (s) => s.clear()),
+        ('a clear, with a cipher', true, (s) => s.clear()),
+      ]) {
+    test('the deletion in the background of the files that no entry names '
+        'stops at $stop, and tells nothing', () async {
+      final sep = Platform.pathSeparator;
+      StoreCipher? cipher() => encrypted ? InsecureTestCipher() : null;
+      // Files of an earlier run that its index does not have (without an
+      // index, opening empties the directories).
+      final first = store(cipher: cipher());
+      await _storeTestEntry(first, 'body', DateTime.utc(2026));
+      await first.close();
+      for (var i = 0; i < 3; i++) {
+        File('${data().path}${sep}orphan$i-1').writeAsBytesSync([i]);
+      }
+      // Held at its first delete, until the clear has returned.
+      final reached = Completer<void>();
+      final held = Completer<void>();
+      // The files deleted once the clear has returned.
+      final deletedAfter = <String>[];
+      DiskStore.debugBeforeFileOperation = (operation, path) async {
+        if (operation != 'delete') return;
+        if (held.isCompleted) deletedAfter.add(path);
+        if (!path.contains('orphan') || reached.isCompleted) return;
+        reached.complete();
+        await held.future;
+      };
+      final errors = <Object>[];
+      final s = store(errors: errors, cipher: cipher());
+      addTearDown(s.close);
+      // Before the close above, which would wait for the held delete,
+      // also when the test fails before it lets it go on.
+      addTearDown(() {
+        if (!held.isCompleted) held.complete();
+      });
+      await s.entries();
+      await reached.future;
+      await run(s);
+      // Named by no entry, and there once the clear has returned: the
+      // deletion, which began before the clear, does not reach it (the
+      // next start deletes it). Before, it went on into the directories
+      // that the clear had emptied, and could find one of them gone while
+      // the clear made it again (an error to onError then).
+      final late = File('${headersDir().path}${sep}late-1')
+        ..writeAsStringSync('late');
+      held.complete();
+      await s.close();
+      DiskStore.debugBeforeFileOperation = null;
+      expect(deletedAfter, isEmpty);
+      expect(late.existsSync(), isTrue);
+      expect(errors, isEmpty);
+    });
+  }
 
   group('a damaged index', () {
     Future<void> storeTwo() async {
@@ -749,6 +829,26 @@ void main() {
     expect(h.requests, 2);
     expect((await h.get()).cacheInfo.source, CacheSource.cache);
   });
+
+  // Not synced to the device: after a power loss, the file of headers of
+  // an entry can be empty, or end early.
+  for (final (name, keep) in [('empty', 0), ('cut off', 1)]) {
+    test('a headers file that is $name drops the entry and downloads '
+        'once', () async {
+      final h = harness(store());
+      h.respond(200, body: 'x', headers: cacheable);
+      await h.get();
+      await h.cache.flush();
+      await for (final item in headersDir().list()) {
+        if (item is! File) continue;
+        final bytes = await item.readAsBytes();
+        await item.writeAsBytes(bytes.sublist(0, keep * bytes.length ~/ 2));
+      }
+      expect((await h.get()).cacheInfo.source, CacheSource.network);
+      expect(h.requests, 2);
+      expect((await h.get()).cacheInfo.source, CacheSource.cache);
+    });
+  }
 
   test('writes during a compaction are kept', () async {
     DiskStore.compactionSlack = 0;
@@ -1500,6 +1600,10 @@ void main() {
       onLog: (record) => logs.add(record.message),
     );
     addTearDown(s.close);
+    // Stops the deletion of the files that no entry names, which the
+    // store starts when it opens, so that it deletes none of the files of
+    // another store below (a slow machine may still be listing then).
+    await s.clear();
     await _storeTestEntry(s, 'one', DateTime.utc(2026));
     await s.flush();
     // The file is there and cannot be read: a directory has its name. A
@@ -1554,6 +1658,11 @@ void main() {
       logLevel: LogLevel.none,
     );
     addTearDown(s.close);
+    // The store deletes, in the background from its opening, the files
+    // that no entry names, and a clear stops that: stopped here, so that
+    // it deletes none of the files of the other store below (a slow
+    // machine may still be listing the directories then).
+    await s.clear();
     await _storeTestEntry(s, 'one', DateTime.utc(2026));
     await s.flush();
     final versionBefore = (await dataFiles()).single;
@@ -2190,17 +2299,29 @@ void main() {
       return copy;
     }
 
-    /// The same, taken at once: nothing else runs while the files are
+    /// The same, taken at once: no code of the app runs while the files are
     /// copied, as when the app is killed in this very moment.
     Directory killedAtOnce() {
       final copy = dir('killed${counter++}');
-      for (final item in dir().listSync(recursive: true).whereType<File>()) {
-        if (_isLockFile(item)) continue;
-        final target = File(
-          '${copy.path}${item.path.substring(dir().path.length)}',
-        );
-        target.parent.createSync(recursive: true);
-        item.copySync(target.path);
+      final copied = <String>{};
+      var gone = true;
+      while (gone) {
+        gone = false;
+        for (final item in dir().listSync(recursive: true).whereType<File>()) {
+          final name = item.path.substring(dir().path.length);
+          if (_isLockFile(item) || copied.contains(name)) continue;
+          final target = File('${copy.path}$name');
+          target.parent.createSync(recursive: true);
+          try {
+            item.copySync(target.path);
+            copied.add(name);
+          } on PathNotFoundException {
+            // A delete or a rename that the store started before ended
+            // meanwhile: the file is gone, or has its new name, which the
+            // next listing finds.
+            gone = true;
+          }
+        }
       }
       return copy;
     }
@@ -2369,8 +2490,9 @@ void main() {
         final body = response.stream.toBytes();
         source.add(Uint8List(100000));
         final watch = Stopwatch()..start();
+        // The sink may write the chunk in parts.
         while ((files('tmp').isEmpty ||
-                files('tmp').single.lengthSync() == 0) &&
+                files('tmp').single.lengthSync() < 100000) &&
             watch.elapsed < const Duration(seconds: 5)) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
         }
@@ -2485,13 +2607,8 @@ void main() {
     ]) {
       test('the part that a continued download of an authorized request '
           'reads stays after clearAuthorized until $ending', () async {
-        // Not on Windows (it does not apply): where closing a file takes
-        // longer, the cache can be closed before the read that it stopped
-        // has closed the file, which then stays until the store is opened
-        // next (the last ending).
-        if (ending.startsWith('the cache is closed') && _skippedOnWindows()) {
-          return;
-        }
+        // Also on Windows, where closing a file takes longer: the close
+        // waits for the read that it stopped to close the file.
         const mb = 1 << 20;
         const headers = {
           'cache-control': 'max-age=3600',
@@ -2559,6 +2676,10 @@ void main() {
         await cache.clearAuthorized();
         // Only the part, which the reader still reads.
         expect(responseFiles(), [contains('${6 * mb} B')]);
+        // As where closing a file takes longer (Windows).
+        DiskStore.debugBeforeReadClose = (_) =>
+            Future<void>.delayed(const Duration(milliseconds: 300));
+        addTearDown(() => DiskStore.debugBeforeReadClose = null);
 
         switch (ending) {
           case 'its reader read it':
@@ -2584,17 +2705,9 @@ void main() {
             expect(responseFiles(killed), isEmpty);
             return;
         }
+        // When its reader left: the flush waits for the read that used the
+        // file to close it, which takes a moment, longer on Windows.
         await cache.flush();
-        if (ending == 'its reader left') {
-          // The file goes once the read that used it has closed it, which
-          // a flush does not wait for: a moment later where closing a
-          // file takes longer.
-          final leaving = Stopwatch()..start();
-          while (responseFiles().isNotEmpty &&
-              leaving.elapsed < const Duration(seconds: 10)) {
-            await Future<void>.delayed(const Duration(milliseconds: 5));
-          }
-        }
         expect(responseFiles(), isEmpty);
         expect(await cache.count(), 0);
       });
@@ -2788,8 +2901,12 @@ void main() {
         store: lazy(),
         client: client,
         memoryMaxBytes: 0,
-        responseTimeout: const Duration(milliseconds: 100),
-        idleTimeout: const Duration(milliseconds: 100),
+        // One second each: the flush below waits for the response that the
+        // remove gave up on for at most responseTimeout + idleTimeout. With
+        // 100 ms each, a slower runner (Windows on CI) had not yet made its
+        // files ready and discarded them when the flush returned.
+        responseTimeout: const Duration(seconds: 1),
+        idleTimeout: const Duration(seconds: 1),
         logLevel: LogLevel.debug,
         onLog: logs.add,
       );
@@ -3063,22 +3180,46 @@ void main() {
 
       /// What the next start of an app that ends now finds. (Not for a
       /// test of [_watched]: its hook would keep each operation twice.)
-      NetCache nextStart() {
+      /// [withoutMark]: without the mark of a removal that the store had
+      /// not written (`pending-clear`), for what the index file holds.
+      NetCache nextStart({bool withoutMark = false}) {
         final hook = DiskStore.debugBeforeFileOperation;
         _fileOperationHook = null;
         final killed = killedAtOnce();
+        if (withoutMark) {
+          final mark = File(
+            '${killed.path}${Platform.pathSeparator}pending-clear',
+          );
+          if (mark.existsSync()) mark.deleteSync();
+        }
         _fileOperationHook = hook;
         return open(killed);
       }
 
+      /// How many file operations the hook of [refuse] refused.
+      var refusals = 0;
+
       /// Refuses the file operations that [refused] says.
       void refuse(bool Function(String operation, String path) refused) {
+        refusals = 0;
         _fileOperationHook = (operation, path) async {
           if (refused(operation, path)) {
+            refusals++;
             throw FileSystemException('Operation not permitted', path);
           }
         };
         addTearDown(() => _fileOperationHook = null);
+      }
+
+      /// Waits until [done], for 10 s at most (for a slow runner).
+      Future<void> waitUntil(bool Function() done, String what) async {
+        final watch = Stopwatch()..start();
+        while (!done()) {
+          if (watch.elapsed > const Duration(seconds: 10)) {
+            fail('No $what after 10 s; refused $refusals; errors: $errors');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
       }
 
       bool isIndex(String path) => path
@@ -3135,10 +3276,10 @@ void main() {
         final token = File(owner).readAsStringSync();
         File(owner).deleteSync();
         Directory(owner).createSync();
-        // The store could not be emptied: the caller is told, and nobody
-        // else (onError).
+        // The store could not be emptied: the caller is told, and onError
+        // gets the same failure once.
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        expect(errors, isEmpty);
+        expect(errors, [_clearFailed]);
         expect(changes.map((c) => (c.type, c.scope)), [
           (CacheChangeType.cleared, CacheClearScope.authorized),
         ]);
@@ -3393,8 +3534,9 @@ void main() {
               : null;
           refuse(deletesAndIndex);
           await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-          // The caller has the failure of the clear: onError gets nothing.
-          expect(errors, isEmpty);
+          // The caller has the failure of the clear, and onError gets it
+          // once: the files are told in the log of the store alone.
+          expect(errors, [_clearFailed]);
           // The body that is being read goes when the read ends.
           final count = reading ? 7 : 8;
           final warning = logs.singleWhere(
@@ -3495,9 +3637,11 @@ void main() {
         final before = index().readAsBytesSync();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        // The caller has the failure: nothing else was told (the files
-        // that could not be deleted are told by a clear that returns).
-        expect(errors, isEmpty);
+        // The caller has the failure, and onError gets it once: nothing
+        // else was told (the files that could not be deleted are told by
+        // a clear that returns).
+        expect(errors, [_clearFailed]);
+        errors.clear();
         // Stored while the index cannot be replaced: two responses, each
         // followed by a flush that the app asks for, which fails and
         // says so.
@@ -3530,9 +3674,13 @@ void main() {
         );
         // They are served in this run.
         expect(await forB(cache, meanwhile), [200, 200]);
-        // An app that ends now finds the responses from before the clear
-        // again: nothing could be written.
-        expect(await forB(nextStart()), everyElement(200));
+        // An app that ends now does not find the responses from before
+        // the clear: nothing could be written but the mark of the clear,
+        // and the next start removes everything again (what was stored
+        // meanwhile too).
+        final killed = nextStart();
+        expect(await forB(killed), everyElement(504));
+        expect(await forB(killed, meanwhile), [504, 504]);
         // The file operations work again: the next flush writes the
         // index as it is in memory.
         _fileOperationHook = null;
@@ -3551,7 +3699,8 @@ void main() {
         await cache.getBytes(last);
         await cache.flush();
         _fileOperationHook = null;
-        expect(operations, ['append']);
+        // And syncs it: a flush that the app calls.
+        expect(operations, ['append', 'sync']);
         expect(await forB(nextStart(), [...meanwhile, last]), [200, 200, 200]);
       });
 
@@ -3921,7 +4070,8 @@ void main() {
         await cache.getBytes(since);
         await cache.flush();
         _fileOperationHook = null;
-        expect(operations, ['append']);
+        // And syncs it: a flush that the app calls.
+        expect(operations, ['append', 'sync']);
         final next = nextStart();
         expect(await forB(next), everyElement(504));
         expect(await forB(next, [since]), [200]);
@@ -3951,13 +4101,19 @@ void main() {
         await cache.flush();
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
-        // Each change of the store starts a flush, which fails.
-        for (var i = 0; i < 3; i++) {
-          await cache.getBytes(Uri.parse('https://example.com/m$i'));
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
         bool aboutTheIndex(Object error) =>
             error is NetCacheStoreException && error.message.contains('index');
+        // Each change of the store, and the attempts of the store itself
+        // (1 ms apart at first, then twice as long each time), fail: at
+        // least one after each change (waited for, for a slow runner).
+        for (var i = 0; i < 3; i++) {
+          final before = refusals;
+          await cache.getBytes(Uri.parse('https://example.com/m$i'));
+          await waitUntil(() => refusals > before, 'refused write after $i');
+        }
+        await waitUntil(() => errors.any(aboutTheIndex), 'error of the index');
+        // (Time for a failure that would be told again.)
+        await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(errors.where(aboutTheIndex), hasLength(1));
         // Once the file operations work again, the store writes it (at
         // its next attempt: the intervals have grown meanwhile).
@@ -3972,6 +4128,12 @@ void main() {
         }
         // (The store's own flush of what was stored last.)
         await Future<void>.delayed(const Duration(milliseconds: 100));
+        // No flush of the app since the clear that failed: an app that
+        // ends now finds the mark of that clear at its next start, which
+        // removes everything again.
+        expect(await nextStart().count(), 0);
+        // A flush of the app finds the clear written, and the mark goes.
+        await cache.flush();
         final next = nextStart();
         expect(await forB(next), everyElement(504));
         expect(await next.count(), 4);
@@ -3991,9 +4153,15 @@ void main() {
         refuse(deletesAndIndex);
         await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
         await cache.getBytes(Uri.parse('https://example.com/m'));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
         bool aboutTheIndex(Object error) =>
             error is NetCacheStoreException && error.message.contains('index');
+        // The store's own attempt after that change fails (later on a
+        // machine whose file operations are slow).
+        final watch = Stopwatch()..start();
+        while (errors.where(aboutTheIndex).isEmpty &&
+            watch.elapsed < const Duration(seconds: 5)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
         expect(errors.where(aboutTheIndex), hasLength(1));
         await cache.close();
         expect(errors.where(aboutTheIndex), hasLength(1));
@@ -4071,18 +4239,21 @@ void main() {
             expect(await cache.clearAuthorized(), 3);
             expect(store.debugIndexOpenForAppend, isFalse);
             _fileOperationHook = null;
-            // An app that ends here still finds them at its next start
-            // (see the dartdoc of NetCache.clearAuthorized): neither the
-            // index nor the files could be changed.
-            expect(await forB(nextStart()), everyElement(200));
+            // Neither the index nor the files could be changed: an app
+            // that ends here does not find them at its next start all the
+            // same, which finds the mark of the sign-out and removes them
+            // again (see the dartdoc of NetCache.clearAuthorized).
+            expect(await forB(nextStart()), everyElement(504));
             if (change == 'stores a response') {
               await cache.getBytes(Uri.parse('https://example.com/since'));
             } else {
               expect(await forB(cache, [public]), [200]);
             }
             // No flush, close or sign-out of the app: the store's own.
+            // (The mark stays until one of those: without it, the index
+            // file alone.)
             await writtenAnew(store);
-            final next = nextStart();
+            final next = nextStart(withoutMark: true);
             expect(await forB(next), everyElement(504));
             expect(await forB(next, [public]), [200]);
           });
@@ -4117,11 +4288,12 @@ void main() {
           expect(operations.where((o) => o == 'append'), hasLength(1));
           expect(index().readAsBytesSync(), before);
           expect(disk.debugIndexOpenForAppend, isFalse);
-          // Once it can: written anew, then added to.
+          // Once it can: written anew (synced, then put in place), then
+          // added to.
           refused = (operation, path) => false;
           operations.clear();
           await cache.flush();
-          expect(operations.first, 'rename');
+          expect(operations.take(2), ['sync', 'rename']);
           expect(disk.debugIndexOpenForAppend, isTrue);
           final next = nextStart();
           expect(await forB(next, [first, second, public]), [200, 200, 200]);
@@ -4132,19 +4304,27 @@ void main() {
             'write that failed, and then once that the index cannot be '
             'written', () async {
           _withoutRetries();
+          // (Its attempts would come a second apart at least.)
+          shortestRetry(const Duration(milliseconds: 1));
           final cache = await flushingByItself();
           refuse(
             (operation, path) =>
                 operation == 'append' ||
                 (operation == 'rename' && isIndex(path)),
           );
-          for (var i = 0; i < 4; i++) {
-            await cache.getBytes(Uri.parse('https://example.com/m$i'));
-            await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
           bool again(Object error) =>
               error is NetCacheStoreException &&
               error.message.contains('could not be written again');
+          // The attempts of the store itself to write the index fail: at
+          // least one after each change (waited for, for a slow runner).
+          for (var i = 0; i < 4; i++) {
+            final before = refusals;
+            await cache.getBytes(Uri.parse('https://example.com/m$i'));
+            await waitUntil(() => refusals > before, 'refused write after $i');
+          }
+          await waitUntil(() => errors.any(again), 'error of the index');
+          // (Time for a failure that would be told again.)
+          await Future<void>.delayed(const Duration(milliseconds: 50));
           expect(errors.first, isA<FileSystemException>());
           expect(errors.skip(1), [predicate(again)]);
           expect(
@@ -4198,15 +4378,36 @@ void main() {
           expect(await next.count(), here);
         });
 
-        /// The index file cannot be opened to add to it, once.
-        void refuseOpeningOnce() {
-          var refused = false;
+        /// The index file cannot be opened to add to it, [times] times.
+        void refuseOpening({int times = 1}) {
+          var refused = 0;
           DiskStore.debugBeforeIndexOpens = () async {
-            if (refused) return;
-            refused = true;
+            if (refused >= times) return;
+            refused++;
             throw FileSystemException('Too many open files', index().path);
           };
           addTearDown(() => DiskStore.debugBeforeIndexOpens = null);
+        }
+
+        /// The index file cannot be opened to add to it, once.
+        void refuseOpeningOnce() => refuseOpening();
+
+        /// The index file cannot be opened to add to it after the
+        /// compaction of a flush of the app, nor when that flush writes it
+        /// anew (once more, see DiskStore.flush): the flush throws, and
+        /// the index stays marked.
+        Future<void> flushThatLeavesItMarked(DiskStore store) async {
+          refuseOpening(times: 2);
+          await expectLater(
+            store.flush(),
+            throwsA(
+              isA<NetCacheStoreException>().having(
+                (e) => e.message,
+                'message',
+                contains('could not be written again'),
+              ),
+            ),
+          );
         }
 
         test('an index file that could not be opened again to add to it, '
@@ -4225,8 +4426,7 @@ void main() {
           for (var i = 0; i < 30; i++) {
             await cache.remove('https://example.com/n$i');
           }
-          refuseOpeningOnce();
-          await disk.flush();
+          await flushThatLeavesItMarked(disk);
           expect(errors, [isA<FileSystemException>()]);
           expect(disk.debugIndexOpenForAppend, isFalse);
           errors.clear();
@@ -4243,7 +4443,8 @@ void main() {
           final since = Uri.parse('https://example.com/since');
           await cache.getBytes(since);
           await cache.flush();
-          expect(errors, isEmpty);
+          // The files of A that could not be deleted are told once.
+          expect(errors, [_bodiesLeft]);
           final next = nextStart();
           expect(await forB(next), everyElement(504));
           expect(await forB(next, [public, since]), [200, 200]);
@@ -4297,9 +4498,11 @@ void main() {
           'index could be written, the store flushes at once again',
           () async {
             _withoutRetries();
-            shortestRetry(const Duration(milliseconds: 100));
+            // Intervals from 200 ms up to 1.6 s: the checks at the end
+            // tell an interval of 1.6 s left from before from none.
+            shortestRetry(const Duration(milliseconds: 200));
             final limit = DiskStore.debugIndexRetryLimit;
-            DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 800);
+            DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 1600);
             addTearDown(() => DiskStore.debugIndexRetryLimit = limit);
             final cache = open(dir(), lazily: false);
             final store = disk;
@@ -4308,6 +4511,8 @@ void main() {
             final clock = Stopwatch()..start();
             var attempts = <int>[];
             var appendFails = true;
+            var failedAt = 0;
+            var succeededAt = 0;
             var writable = false;
             var changedDuringSuccess = false;
             Future<void>? during;
@@ -4316,6 +4521,7 @@ void main() {
             _fileOperationHook = (operation, path) async {
               if (operation == 'append' && appendFails) {
                 appendFails = false;
+                failedAt = clock.elapsedMilliseconds;
                 throw FileSystemException('No space left on device', path);
               }
               if (operation != 'rename' || !isIndex(path)) return;
@@ -4327,6 +4533,7 @@ void main() {
                 // The attempt that works: the store changes during it, and
                 // the flush of that change must not wait the long interval.
                 changedDuringSuccess = true;
+                succeededAt = clock.elapsedMilliseconds;
                 final change = during = cache.put(
                   'https://example.com/during',
                   [1],
@@ -4341,16 +4548,21 @@ void main() {
               final watch = Stopwatch()..start();
               while (!done() && watch.elapsed < const Duration(seconds: 8)) {
                 await cache.getBytes(Uri.parse('https://example.com/c${n++}'));
+                // Until its body is stored: the put in the hook waits for
+                // every body that is not stored yet, and bodies left to
+                // store one after another took it past its limit of 2 s on
+                // a Windows runner.
+                await cache.count();
                 await Future<void>.delayed(const Duration(milliseconds: 5));
               }
               expect(done(), isTrue);
             }
 
             await changesUntil(() => attempts.length >= 4);
-            // Not at each change (every 5 ms): after 100, 200 and 400 ms.
-            expect(attempts[1] - attempts[0], greaterThanOrEqualTo(95));
-            expect(attempts[2] - attempts[1], greaterThanOrEqualTo(190));
-            expect(attempts[3] - attempts[2], greaterThanOrEqualTo(380));
+            // Not at each change (every few ms): after 200, 400 and 800 ms.
+            expect(attempts[1] - attempts[0], greaterThanOrEqualTo(190));
+            expect(attempts[2] - attempts[1], greaterThanOrEqualTo(380));
+            expect(attempts[3] - attempts[2], greaterThanOrEqualTo(760));
             writable = true;
             await changesUntil(() => store.debugIndexOpenForAppend);
             expect(changedDuringSuccess, isTrue);
@@ -4360,10 +4572,109 @@ void main() {
             attempts = [];
             appendFails = true;
             writable = false;
-            final again = Stopwatch()..start();
             await changesUntil(() => attempts.isNotEmpty);
-            // (An interval left from before would be 800 ms.)
-            expect(again.elapsedMilliseconds, lessThan(400));
+            // An interval of 1.6 s left from before would come between
+            // the attempt that worked and the write that failed (the change
+            // made during that attempt sets the store's next flush, which
+            // makes that write), and between that write and the next
+            // attempt (the flush that it sets, at the write or just
+            // before). Without one, each comes at once, and what they take
+            // is the writes of the store, behind the changes in progress.
+            // (On a Windows runner, 1 s passed from the start of the change
+            // whose write failed to the attempt.) A margin below 1.6 s, for
+            // a flush set just before the write that failed.
+            expect(failedAt - succeededAt, lessThan(1500));
+            expect(attempts.first - failedAt, lessThan(1500));
+          },
+        );
+
+        _watched(
+          'a flush of the store itself that started before an attempt to '
+          'write the index anew failed makes no attempt at once: the next '
+          'attempt comes after the interval',
+          () async {
+            // Not on Windows: the store reads no owner file there, which
+            // is where this test holds that flush.
+            if (_skippedOnWindows()) return;
+            _withoutRetries();
+            // (The interval that the next attempt waits for; this test
+            // waits for no time of its own.)
+            const interval = Duration(milliseconds: 300);
+            shortestRetry(interval);
+            final ownerHeld = Completer<void>();
+            final ownerRead = Completer<void>();
+            addTearDown(() {
+              if (!ownerRead.isCompleted) ownerRead.complete();
+            });
+            var holdOwner = false;
+            await IOOverrides.runZoned(
+              () async {
+                final cache = open(dir(), lazily: false);
+                final store = disk;
+                await cache.getBytes(public);
+                await cache.flush();
+                final clock = Stopwatch()..start();
+                final attempts = <int>[];
+                var appendFails = true;
+                Future<void>? change;
+                addTearDown(() => printOnFailure(_told(store, errors)));
+                _fileOperationHook = (operation, path) async {
+                  if (operation == 'append' && appendFails) {
+                    appendFails = false;
+                    throw FileSystemException('No space left on device', path);
+                  }
+                  if (operation != 'rename' || !isIndex(path)) return;
+                  attempts.add(clock.elapsedMilliseconds);
+                  if (attempts.length == 1) {
+                    // A change during the attempt: the flush that it
+                    // starts (at once) waits in the check of the owner
+                    // file until this attempt has failed.
+                    holdOwner = true;
+                    change = cache.put('https://example.com/during', [
+                      1,
+                    ], freshFor: const Duration(hours: 1));
+                    await _withinHook(ownerHeld.future, store, errors);
+                  }
+                  throw FileSystemException('No space left on device', path);
+                };
+                addTearDown(() => _fileOperationHook = null);
+                // The write that fails, then a change: the store's own
+                // flush makes the first attempt.
+                await cache.getBytes(Uri.parse('https://example.com/a'));
+                await cache.getBytes(Uri.parse('https://example.com/b'));
+                Future<void> until(bool Function() done) async {
+                  final watch = Stopwatch()..start();
+                  while (!done() &&
+                      watch.elapsed < const Duration(seconds: 5)) {
+                    await Future<void>.delayed(Duration.zero);
+                  }
+                  expect(done(), isTrue);
+                }
+
+                // The first attempt failed (the store told it).
+                await until(
+                  () => errors.any(
+                    (e) =>
+                        e is NetCacheStoreException &&
+                        e.message.contains('could not be written again'),
+                  ),
+                );
+                expect(attempts, hasLength(1));
+                holdOwner = false;
+                ownerRead.complete();
+                await _ended(change);
+                await until(() => attempts.length >= 2);
+                expect(
+                  attempts[1] - attempts[0],
+                  greaterThanOrEqualTo(interval.inMilliseconds - 5),
+                );
+              },
+              createFile: (path) {
+                final file = Zone.root.run(() => File(path));
+                if (!holdOwner || !path.endsWith('owner')) return file;
+                return _OwnerReadWaits(file, ownerHeld, ownerRead.future);
+              },
+            );
           },
         );
 
@@ -4440,7 +4751,10 @@ void main() {
           for (final signOut in [false, true]) {
             final cache = open(
               dir('waits$signOut'),
-              flushDelay: const Duration(milliseconds: 500),
+              // With a sign-out, an interval long enough that a slow
+              // runner does not come near its end before the sign-out
+              // returns.
+              flushDelay: Duration(milliseconds: signOut ? 2500 : 500),
             );
             final store = disk;
             for (final url in urls) {
@@ -4473,8 +4787,13 @@ void main() {
             if (signOut) {
               await cache.clearAuthorized();
               expect(store.debugIndexOpenForAppend, isTrue);
-              // (The interval would end after 1000 ms.)
-              expect(watch.elapsedMilliseconds, lessThan(700));
+              // (The interval ends 5000 ms after the refused rename.)
+              expect(
+                sinceRefused.elapsedMilliseconds,
+                lessThan(3500),
+                reason:
+                    'since the clear threw: ${watch.elapsedMilliseconds} ms',
+              );
             } else {
               // Twice the usual 500 ms after the attempt that failed.
               while (!store.debugIndexOpenForAppend &&
@@ -4571,8 +4890,10 @@ void main() {
           addTearDown(() => _fileOperationHook = null);
           final watch = Stopwatch()..start();
           var n = 0;
+          // Up to 20 s for the 4 attempts: a slow runner (Windows) took 3.4 s
+          // to the first one.
           while (attempts.length < 4 &&
-              watch.elapsed < const Duration(seconds: 8)) {
+              watch.elapsed < const Duration(seconds: 20)) {
             await cache.getBytes(Uri.parse('https://example.com/c${n++}'));
             await Future<void>.delayed(const Duration(milliseconds: 5));
           }
@@ -4643,9 +4964,8 @@ void main() {
               } else {
                 // A compaction, after which the file cannot be opened.
                 DiskStore.compactionSlack = -100;
-                refuseOpeningOnce();
                 await cache.getBytes(Uri.parse('https://example.com/m0'));
-                await disk.flush();
+                await flushThatLeavesItMarked(disk);
                 DiskStore.compactionSlack = slack;
               }
               expect(disk.debugIndexOpenForAppend, isFalse);
@@ -4952,8 +5272,16 @@ void main() {
           ], freshFor: const Duration(hours: 1));
           errors.clear();
           await cache.flush();
-          // After 25, 50, 100 and 200 ms: four attempts, and no fifth.
-          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          // After 25, 50, 100 and 200 ms: four attempts (waited for up to
+          // 10 s, for a slow runner), and no fifth: a real-time wait of
+          // five times the longest interval, in which a store that went on
+          // trying would make one.
+          final waited = Stopwatch()..start();
+          while (attempts.length < 4 &&
+              waited.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(4));
           expect(attempts[1] - attempts[0], greaterThanOrEqualTo(45));
           expect(attempts[2] - attempts[1], greaterThanOrEqualTo(95));
@@ -4967,9 +5295,21 @@ void main() {
           await cache.put('https://example.com/c1', [
             1,
           ], freshFor: const Duration(hours: 1));
-          await Future<void>.delayed(const Duration(milliseconds: 900));
+          // The attempt after the longest interval (waited for up to 10 s,
+          // for a slow runner), and none after it: a real-time wait of five
+          // times the longest interval, in which a store that went on
+          // trying would make one.
+          waited.reset();
+          while (attempts.length < 5 &&
+              waited.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(5));
           expect(attempts[4] - changed, greaterThanOrEqualTo(190));
+          // Not much later than the longest interval (a loose bound, for a
+          // slow runner).
+          expect(attempts[4] - changed, lessThan(2000));
           expect(errors, hasLength(2));
         });
 
@@ -5018,7 +5358,10 @@ void main() {
               'the app started failed, the store tries again by itself, '
               'with no change of the store', () async {
             _withoutRetries();
-            shortestRetry(const Duration(milliseconds: 20));
+            // Longer than the call of the app takes on a slow or loaded
+            // machine: the attempt right after the failed write is that
+            // of the call, and the next one is the store's own.
+            shortestRetry(const Duration(seconds: 1));
             final cache = open(
               dir(),
               flushDelay: const Duration(milliseconds: 20),
@@ -5026,7 +5369,7 @@ void main() {
             await cache.getBytes(public);
             await cache.flush();
             // No flush of the store itself is waiting.
-            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(disk.debugFlushScheduled, isFalse);
             var attempts = 0;
             var appendFails = true;
             _fileOperationHook = (operation, path) async {
@@ -5054,7 +5397,12 @@ void main() {
               await cache.clearAuthorized();
             }
             expect(attempts, 1);
-            await Future<void>.delayed(const Duration(milliseconds: 300));
+            // The next attempt, waited for up to 10 s (for a slow runner).
+            final waited = Stopwatch()..start();
+            while (attempts < 2 &&
+                waited.elapsed < const Duration(seconds: 10)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
             expect(attempts, greaterThan(1));
           });
         }
@@ -5084,10 +5432,19 @@ void main() {
             1,
           ], freshFor: const Duration(hours: 1));
           await cache.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          // The store's own attempts, after 20 ms and more: the first one
+          // (an attempt syncs the new index before it puts it in place,
+          // which can take longer than its interval).
+          final watch = Stopwatch()..start();
+          while (attempts == 0 && watch.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
           expect(attempts, greaterThan(0));
           await cache.close();
           final atClose = attempts;
+          // (A fixed time, in which nothing is to happen: longer than the
+          // next three intervals would take without the close, 40, 80
+          // and 160 ms.)
           await Future<void>.delayed(const Duration(milliseconds: 300));
           expect(attempts, atClose);
         });
@@ -5123,8 +5480,9 @@ void main() {
           writable = true;
           operations.clear();
           await cache.flush();
-          // The new index file has it all: no record is added after it.
-          expect(operations, ['rename']);
+          // The new index file has it all (synced, then put in place): no
+          // record is added after it.
+          expect(operations, ['sync', 'rename']);
           final next = nextStart();
           expect(await forB(next, stored), everyElement(200));
           expect(await next.count(), 4 + stored.length);
@@ -5230,7 +5588,8 @@ void main() {
             if (operation == 'append' && appends++ == 0) {
               // The records are being added to the index file, and the
               // compaction starts after them: what is stored and removed
-              // now waits for the next flush.
+              // now waits, and the flush adds it after the compaction (see
+              // DiskStore.flush).
               for (final url in late) {
                 await cache.getBytes(url);
               }
@@ -5244,10 +5603,12 @@ void main() {
           };
           addTearDown(() => _fileOperationHook = null);
           await disk.flush();
+          // The flush writes once more what reached the store while it
+          // wrote (see DiskStore.flush), and does not compact again.
           expect(refused, 1);
           expect(disk.debugIndexOpenForAppend, isTrue);
           // The index file is the one from before: the records that
-          // waited are added to it.
+          // waited were added to it.
           await disk.flush();
           final here = await cache.count();
           final next = nextStart();
@@ -5408,8 +5769,7 @@ void main() {
           // No flush of the store itself is waiting.
           await Future<void>.delayed(const Duration(milliseconds: 100));
           DiskStore.compactionSlack = -100;
-          refuseOpeningOnce();
-          await store.flush();
+          await flushThatLeavesItMarked(store);
           DiskStore.compactionSlack = slack;
           expect(store.debugIndexOpenForAppend, isFalse);
           await writtenAnew(store);
@@ -5563,7 +5923,9 @@ void main() {
           await store.flush();
           DiskStore.compactionSlack = slack;
           expect(inProgress, isTrue);
-          expect(store.debugIndexOpenForAppend, isFalse);
+          // The flush wrote the index anew once more, after the file was
+          // marked (see DiskStore.flush).
+          expect(store.debugIndexOpenForAppend, isTrue);
           final ids = {for (final entry in await listing!) entry.id};
           expect(ids.intersection(removed), isEmpty);
           expect(ids, hasLength(count - removed.length));
@@ -5749,18 +6111,20 @@ void main() {
               await settled();
               expect(timersAndWrites(), (2, 2));
               // A flush of the app takes over the one that waits. What is
-              // stored during it is written by a flush of the store.
+              // stored during it, it writes too, once more (see
+              // DiskStore.flush): the flush of the store that it started
+              // finds nothing to write.
               await store.touch('id1', DateTime.utc(2030));
               during = () => _putSmallEntries(store, 1);
               await store.flush();
-              expect(timersAndWrites(), (4, 3));
+              expect(timersAndWrites(), (4, 4));
               await settled();
               expect(timersAndWrites(), (4, 4));
               // The same with a read alone during it.
               await store.touch('id1', DateTime.utc(2031));
               during = () => store.touch('id2', DateTime.utc(2031));
               await store.flush();
-              expect(timersAndWrites(), (6, 5));
+              expect(timersAndWrites(), (6, 6));
               await settled();
               expect(timersAndWrites(), (6, 6));
               // With nothing during it: no flush of the store afterwards.
@@ -6079,10 +6443,9 @@ void main() {
           });
         }
 
-        test('no compaction starts while the index cannot be relied on: a '
-            'flush that waited for the index while the write of another '
-            'failed starts none, and a sign-out afterwards leaves nothing '
-            'for the next start', () async {
+        test('a flush that waited for the index while the write of another '
+            'failed writes it anew, and a sign-out between two steps of that '
+            'write leaves nothing for the next start', () async {
           final slack = DiskStore.compactionSlack;
           addTearDown(() => DiskStore.compactionSlack = slack);
           final cache = await withResponsesOfA();
@@ -6103,37 +6466,98 @@ void main() {
             DiskStore.debugBeforeIndexAppend = null;
             // A second flush starts while the first one writes, and waits
             // for the index. Then the write fails.
+            final waits = Completer<void>();
+            DiskStore.debugFlushWaitsForIndexLock = () async {
+              DiskStore.debugFlushWaitsForIndexLock = null;
+              waits.complete();
+            };
             second = store.flush();
-            await Future<void>.delayed(const Duration(milliseconds: 50));
+            await waits.future;
             throw FileSystemException('No space left on device', path);
           };
-          addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
+          addTearDown(() {
+            DiskStore.debugBeforeIndexAppend = null;
+            DiskStore.debugFlushWaitsForIndexLock = null;
+          });
           var steps = 0;
-          int? signedOut;
+          Future<int>? signedOut;
           DiskStore.debugBetweenCompactionSteps = () async {
             if (steps++ > 0) return;
-            // (A compaction that the second flush started would be here,
-            // between two steps, when the user signs out: the flush of
-            // the sign-out writes the index anew, and the compaction
-            // would put the entries of before in its place.)
+            // The second flush writes the index anew. The user signs out
+            // between two of its steps: the flush of the sign-out waits
+            // for that write, and adds the removal to the index after it.
             DiskStore.compactionSlack = slack;
-            signedOut = await cache.clearAuthorized();
+            signedOut = cache.clearAuthorized();
           };
           addTearDown(() => DiskStore.debugBetweenCompactionSteps = null);
           // Many records for the entries: a flush would compact.
           DiskStore.compactionSlack = -100000;
           await expectLater(store.flush(), throwsA(isA<FileSystemException>()));
           await second;
-          // No compaction has started.
+          expect(steps, greaterThan(0));
+          expect(store.debugIndexOpenForAppend, isTrue);
+          DiskStore.debugBetweenCompactionSteps = null;
+          DiskStore.compactionSlack = slack;
+          expect(await signedOut, 3);
+          expect(await forB(cache), everyElement(504));
+          expect(await forB(nextStart(withoutMark: true)), everyElement(504));
+        });
+
+        test('no compaction starts while the index cannot be relied on: a '
+            'flush that the store started by itself, and that waited for the '
+            'index while the write of another failed, starts none', () async {
+          final slack = DiskStore.compactionSlack;
+          addTearDown(() => DiskStore.compactionSlack = slack);
+          // (The flush that the store starts once the index is marked
+          // comes after flushDelay: after the checks below.)
+          final cache = open(dir(), flushDelay: const Duration(seconds: 1));
+          final store = disk;
+          for (var i = 0; i < 600; i++) {
+            await cache.getBytes(Uri.parse('https://example.com/n$i'));
+          }
+          await cache.count();
+          await cache.flush();
+          // Something waits to be written.
+          await cache.getBytes(Uri.parse('https://example.com/more'));
+          await cache.count();
+          final read = (await store.entries()).first.id;
+          DiskStore.debugBeforeIndexAppend = (path) async {
+            DiskStore.debugBeforeIndexAppend = null;
+            // A read while the flush of the app writes: the store starts
+            // a flush for it, which waits for the index. Then the write
+            // fails.
+            final waits = Completer<void>();
+            DiskStore.debugFlushWaitsForIndexLock = () async {
+              DiskStore.debugFlushWaitsForIndexLock = null;
+              waits.complete();
+            };
+            await store.touch(read, DateTime.utc(2030));
+            await waits.future;
+            throw FileSystemException('No space left on device', path);
+          };
+          var steps = 0;
+          DiskStore.debugBetweenCompactionSteps = () async => steps++;
+          addTearDown(() {
+            DiskStore.debugBeforeIndexAppend = null;
+            DiskStore.debugFlushWaitsForIndexLock = null;
+            DiskStore.debugBetweenCompactionSteps = null;
+          });
+          // Many records for the entries: a flush would compact.
+          DiskStore.compactionSlack = -100000;
+          await expectLater(store.flush(), throwsA(isA<FileSystemException>()));
+          // The flush of the store has the index lock after the failure,
+          // and ends without touching a file: a few turns.
+          await pumpEventQueue();
+          // That flush started no compaction (it would have put the
+          // entries of this moment in place of the index written anew
+          // later), and the index stays marked.
           expect(steps, 0);
           expect(store.debugIndexOpenForAppend, isFalse);
           DiskStore.debugBetweenCompactionSteps = null;
           DiskStore.compactionSlack = slack;
-          signedOut ??= await cache.clearAuthorized();
-          expect(signedOut, 3);
+          await cache.flush();
           expect(store.debugIndexOpenForAppend, isTrue);
-          expect(await forB(cache), everyElement(504));
-          expect(await forB(nextStart()), everyElement(504));
+          expect(await nextStart().count(), 601);
         });
 
         test('an index that is written anew and cannot be opened again to '
@@ -6176,7 +6600,9 @@ void main() {
             expect(timers.where((timer) => timer.$1.isActive), isEmpty);
             // A change: one more attempt, after the longest interval.
             await store.remove('id1');
-            await Future<void>.delayed(const Duration(milliseconds: 701));
+            // (Longer than needed: a slow runner, and no attempt comes
+            // after the one that followed the longest interval.)
+            await Future<void>.delayed(const Duration(milliseconds: 3000));
             expect(ofTheStore(), [25, 25, 50, 100, 200, 200]);
             expect(placed, 5);
             // Each of these files is whole: what a next start finds.
@@ -6270,12 +6696,23 @@ void main() {
             };
             addTearDown(() => DiskStore.debugBeforeIndexOpens = null);
             DiskStore.compactionSlack = -100000;
-            await store.flush();
+            // A change: the flush that the store starts for it compacts.
+            // (Not a flush of the app, which would write the index anew at
+            // once: see DiskStore.flush.)
+            await store.touch('id1', DateTime.utc(2030));
+            final watch = Stopwatch()..start();
+            while (!refused && watch.elapsed < const Duration(seconds: 5)) {
+              await Future<void>.delayed(const Duration(milliseconds: 1));
+            }
             DiskStore.compactionSlack = slack;
             expect(refused, isTrue);
+            // The hook throws after the read that it awaits: the store
+            // marks the index once that failure reaches it, a turn later.
+            await Future<void>.delayed(Duration.zero);
             expect(store.debugIndexOpenForAppend, isFalse);
-            // The one flush that the read started: not started again.
-            expect(ofTheStore(), [25]);
+            // The flush of the change, and the one flush that the read
+            // started: not started again.
+            expect(ofTheStore(), [25, 25]);
             await writtenAnew(store);
             await store.close();
           });
@@ -6621,14 +7058,14 @@ void main() {
             await cache.flush();
             expect(DiskStore.debugAppendOnly, isNull);
             expect(errors, hasLength(1));
-            // Later: only the deletes fail, and the sign-out has nothing to
-            // tell.
+            // Later: only the deletes fail, and the sign-out tells only
+            // that the files of A are left.
             errors.clear();
             refuse(
               (operation, path) => operation == 'delete' && !isIndex(path),
             );
             expect(await cache.clearAuthorized(), 3);
-            expect(errors, isEmpty);
+            expect(errors, [_bodiesLeft]);
             final next = nextStart();
             expect(await forB(next), everyElement(504));
             expect(await forB(next, [public]), [200]);
@@ -6786,6 +7223,44 @@ void main() {
     final t0 = DateTime.utc(2026);
 
     tearDown(() => DiskStore.compactionSlack = 1000);
+
+    test('a close during the release of the directory returns once the '
+        'lock file is closed: a store of this isolate opened then uses the '
+        'disk', () async {
+      final s = store(errors: []);
+      addTearDown(s.close);
+      expect(await s.entries(), isEmpty);
+      final release = Completer<void>();
+      var releases = 0;
+      DiskStore.debugBeforeLockRelease = () {
+        releases++;
+        return release.future;
+      };
+      unawaited(s.debugTakenByAnotherStore());
+      for (var i = 0; i < 500 && releases == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(releases, 1);
+      var closed = false;
+      final closing = s.close().then((_) => closed = true);
+      // Time enough for the close to end, if it did not wait. In real
+      // time, because the close works with real files, which a fake clock
+      // does not move on. A slow machine cannot make this fail: a close
+      // that waits has not ended however long this takes; a wait that is
+      // too short only lets a close that does not wait pass.
+      await Future.any([
+        closing,
+        Future<void>.delayed(const Duration(milliseconds: 200)),
+      ]);
+      expect(closed, isFalse);
+      release.complete();
+      await closing;
+      expect(releases, 1);
+      DiskStore.debugBeforeLockRelease = null;
+      final next = store();
+      addTearDown(next.close);
+      expect(await next.isDiskAvailable(), isTrue);
+    });
 
     test('the store no longer writes to the index', () async {
       final s = DiskStore(
@@ -7050,15 +7525,16 @@ void main() {
           for (var i = 0; i < turns; i++) {
             await Future<void>.delayed(Duration.zero);
           }
-          unawaited(s.debugTakenByAnotherStore());
+          final taking = s.debugTakenByAnotherStore();
           await flushing;
           await s.close();
+          await taking;
           expect(entryFiles(directory), isEmpty, reason: 'after $turns turns');
-          // Not on Windows, where the folder is left to the tear-down: the
-          // call of debugTakenByAnotherStore above is not waited for, and
-          // may still be closing the lock file, with which Windows does not
-          // delete the folder (seen there once).
-          if (!Platform.isWindows) await directory.delete(recursive: true);
+          // Also on Windows, once the call of debugTakenByAnotherStore
+          // above is waited for: it closes the files of the store there
+          // (the lock file and the index file), which Windows does not
+          // delete while they are open.
+          await directory.delete(recursive: true);
         }
       });
 
@@ -7279,6 +7755,51 @@ void main() {
       await s.close();
       expect(headersDir().listSync(), isEmpty);
       expect(await dataFiles(), isEmpty);
+    });
+
+    test('an update whose headers file is written again while the delete '
+        'of that file returns leaves no file', () async {
+      // The delete that the fallback starts finds no file yet, and comes
+      // back once the update has written the headers file and asked for
+      // its delete again: that delete is still done.
+      final s = store();
+      addTearDown(s.close);
+      await _storeTestEntry(s, 'body', t0);
+      final entry = (await s.entries()).single;
+      final headers = '${headersDir().path}${Platform.pathSeparator}';
+      final deleted = Completer<void>();
+      final returns = Completer<void>();
+      addTearDown(() {
+        if (!returns.isCompleted) returns.complete();
+      });
+      var holding = false;
+      await IOOverrides.runZoned(
+        () async {
+          DiskStore.debugBeforeFileOperation = (operation, path) async {
+            if (operation == 'rename' && path.endsWith('.headers')) {
+              DiskStore.debugBeforeFileOperation = null;
+              holding = true;
+              await s.debugTakenByAnotherStore();
+              await deleted.future;
+            }
+          };
+          await s
+              .update(entry.copyWith(headers: {'etag': '"2"'}))
+              .catchError(
+                (Object _) {},
+                test: (e) => e is NetCacheStoreException,
+              );
+          holding = false;
+          returns.complete();
+          await s.close();
+        },
+        createFile: (path) {
+          final file = Zone.root.run(() => File(path));
+          if (!holding || !path.startsWith(headers)) return file;
+          return _DeleteReturnsLater(file, deleted, returns.future);
+        },
+      );
+      expect(headersDir().listSync(), isEmpty);
     });
   });
 
@@ -7701,6 +8222,620 @@ void main() {
       );
     });
 
+    group('a store of this isolate whose close started', () {
+      /// Holds the release of the directory of the store that closes until
+      /// the returned completer completes.
+      Completer<void> holdRelease() {
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () => release.future;
+        return release;
+      }
+
+      test('a store that opens its directory meanwhile waits for the close '
+          'to end, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        final release = holdRelease();
+        final closing = first.close();
+        final second = store();
+        addTearDown(second.close);
+        var opened = false;
+        final entries = second.entries().whenComplete(() => opened = true);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(opened, isFalse);
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        expect(await entries, isEmpty);
+        expect(await second.isDiskAvailable(), isTrue);
+      });
+
+      test(
+        'one whose close started while it was still opening: a store '
+        'that opens the directory once it opened waits for the close too',
+        () async {
+          final first = store();
+          final release = holdRelease();
+          final opening = first.entries();
+          final closing = first.close();
+          await opening.then((_) {}, onError: (Object _) {});
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          final second = store();
+          addTearDown(second.close);
+          final entries = second.entries();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          DiskStore.debugBeforeLockRelease = null;
+          release.complete();
+          await closing;
+          expect(await entries, isEmpty);
+          expect(await second.isDiskAvailable(), isTrue);
+        },
+      );
+
+      test('a store that could not open the directory deletes what is there '
+          'at a clear once the close ends', () async {
+        final first = harness(store());
+        first.respond(200, body: 'of A', headers: cacheable);
+        await first.get();
+        final errors = <Object>[];
+        final second = Harness(
+          store: store(fallbackToMemory: true, errors: errors),
+        );
+        addTearDown(second.close);
+        await second.cache.count();
+        expect(errors, [isA<NetCacheStoreLockedException>()]);
+        // The cache closes its store once its own work ended: the clear
+        // starts once the store's close reached the release of the lock.
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (!reached.isCompleted) reached.complete();
+          return release.future;
+        };
+        final closing = first.close();
+        await reached.future;
+        final clear = second.cache.clear();
+        await pumpEventQueue();
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        await clear;
+        expect(errors, hasLength(1));
+        // Before the second one closes, which would try again.
+        final next = store();
+        addTearDown(next.close);
+        expect(await next.entries(), isEmpty);
+      });
+
+      for (final (name, make) in <(String, Harness Function(DiskStore))>[
+        ('a cache', harness),
+        (
+          'a cache with a memory layer',
+          (s) {
+            final h = Harness(store: s, memoryMaxBytes: 1 << 20);
+            addTearDown(h.close);
+            return h;
+          },
+        ),
+        (
+          'a cache that keeps authorized responses in memory only',
+          (s) {
+            final h = Harness(
+              store: s,
+              memoryMaxBytes: 1 << 20,
+              storeAuthorizedResponses: AuthorizedStorage.memoryOnly,
+            );
+            addTearDown(h.close);
+            return h;
+          },
+        ),
+      ]) {
+        for (final busy in [
+          '',
+          ' while it downloads',
+          ' right after a get',
+          ' while it opens',
+        ]) {
+          test('a store that opens the directory right after the close of '
+              '$name there was called$busy waits for it, and uses the '
+              'disk', () async {
+            final first = make(store());
+            first.respond(200, body: 'of A', headers: cacheable);
+            // The first get opens the store.
+            final opening = first.get().then((_) {}, onError: (Object _) {});
+            if (busy != ' while it opens') await opening;
+            StreamController<List<int>>? body;
+            Future<void>? pending;
+            if (busy == ' while it downloads') {
+              body = StreamController<List<int>>();
+              first.serve(
+                (_) => FakeResponse(
+                  200,
+                  body: body!.stream,
+                  headers: {'date': httpDate(first.clock.now()), ...cacheable},
+                ),
+                '$url/big',
+              );
+              pending = first
+                  .get(path: '$url/big')
+                  .then((_) {}, onError: (Object _) {});
+              body.add(List.filled(64 * 1024, 1));
+              await untilWriting();
+            } else if (busy == ' right after a get') {
+              first.respond(
+                200,
+                body: 'x' * 100000,
+                headers: cacheable,
+                path: '$url/c',
+              );
+              // Stopped by the close, or stored before it.
+              pending = first
+                  .get(path: '$url/c')
+                  .then((_) {}, onError: (Object _) {});
+            }
+            final closing = first.close();
+            if (busy == ' while it opens') {
+              // The first store took the directory (else the second one
+              // could take it first, and the test would show nothing).
+              final lock = File('${dir().path}/lock');
+              while (!lock.existsSync()) {
+                await Future<void>.delayed(const Duration(milliseconds: 1));
+              }
+            }
+            final errors = <Object>[];
+            final second = store(fallbackToMemory: true, errors: errors);
+            addTearDown(second.close);
+            final available = second.isDiskAvailable();
+            // Not awaited: the download that the close stopped no longer
+            // reads it.
+            body?.close().ignore();
+            await pending;
+            await opening;
+            await closing;
+            expect(await available, isTrue);
+            expect(errors, isEmpty);
+          });
+        }
+      }
+
+      test('a store that could not open the directory deletes what is there '
+          'at a clear right after the close of the cache there was '
+          'called', () async {
+        final first = harness(store());
+        first.respond(200, body: 'of A', headers: cacheable);
+        await first.get();
+        final errors = <Object>[];
+        final second = Harness(
+          store: store(fallbackToMemory: true, errors: errors),
+        );
+        addTearDown(second.close);
+        await second.cache.count();
+        expect(errors, [isA<NetCacheStoreLockedException>()]);
+        final closing = first.close();
+        await second.cache.clear();
+        await closing;
+        expect(errors, hasLength(1));
+        expect(second.errors, isEmpty);
+        // Before the second one closes, which would try again.
+        final next = store();
+        addTearDown(next.close);
+        expect(await next.entries(), isEmpty);
+      });
+
+      /// Holds the release of the directory of the next store that closes,
+      /// until the returned completer completes; [reached] completes once
+      /// that store got there. Stores that close later release theirs as
+      /// usual.
+      ({Completer<void> reached, Completer<void> release}) holdNextRelease() {
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (reached.isCompleted) return Future<void>.value();
+          reached.complete();
+          return release.future;
+        };
+        addTearDown(() {
+          DiskStore.debugBeforeLockRelease = null;
+          if (!release.isCompleted) release.complete();
+        });
+        return (reached: reached, release: release);
+      }
+
+      test('a store that opens the directory while the store that waited '
+          'with it for a close took it, and started to close, waits for that '
+          'close too, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        final held = holdNextRelease();
+        final closingFirst = first.close();
+        await held.reached.future;
+        // The second store waits for the first one, and starts to close
+        // meanwhile (as its cache would).
+        final second = store();
+        final opening = second.entries().then((_) {}, onError: (Object _) {});
+        final errors = <Object>[];
+        final third = store(fallbackToMemory: true, errors: errors);
+        addTearDown(third.close);
+        final available = third.isDiskAvailable();
+        // Both wait for the first one now.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        second.closeStarted();
+        final closingSecond = second.close();
+        held.release.complete();
+        await closingFirst;
+        await opening;
+        await closingSecond;
+        expect(await available, isTrue);
+        expect(errors, isEmpty);
+      });
+
+      test(
+        'a store that could not open the directory deletes what is there '
+        'at a clear, while the store that waited with it for a close took '
+        'the directory and started to close: once that close ended',
+        () async {
+          final first = harness(store());
+          first.respond(200, body: 'of A', headers: cacheable);
+          await first.get();
+          final errors = <Object>[];
+          final sweeping = Harness(
+            store: store(fallbackToMemory: true, errors: errors),
+          );
+          addTearDown(sweeping.close);
+          await sweeping.cache.count();
+          expect(errors, [isA<NetCacheStoreLockedException>()]);
+          final held = holdNextRelease();
+          final closingFirst = first.close();
+          await held.reached.future;
+          final secondErrors = <Object>[];
+          final second = store(fallbackToMemory: true, errors: secondErrors);
+          final opening = second.entries().then((_) {}, onError: (Object _) {});
+          await pumpEventQueue();
+          final clear = sweeping.cache.clear();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          second.closeStarted();
+          final closingSecond = second.close();
+          held.release.complete();
+          await closingFirst;
+          await opening;
+          await closingSecond;
+          await clear;
+          // Neither found the directory held by the other.
+          expect(secondErrors, isEmpty);
+          expect(errors, hasLength(1));
+          expect(sweeping.errors, isEmpty);
+          // Before the sweeping one closes, which would try again.
+          final next = store();
+          addTearDown(next.close);
+          expect(await next.entries(), isEmpty);
+        },
+      );
+
+      for (final sweep in [false, true]) {
+        test(
+          sweep
+              ? 'a store that could not open the directory deletes what is '
+                    'there at a clear while one that is closed itself is still '
+                    'opening it: once that close ended'
+              : 'a store that opens the directory while one that is closed '
+                    'itself is still opening it waits for that close, and uses '
+                    'the disk',
+          () async {
+            final before = harness(store());
+            before.respond(200, body: 'of A', headers: cacheable);
+            await before.get();
+            await before.close();
+            final errors = <Object>[];
+            Harness? sweeping;
+            if (sweep) {
+              final holder = store();
+              await holder.entries();
+              sweeping = Harness(
+                store: store(fallbackToMemory: true, errors: errors),
+              );
+              addTearDown(sweeping.close);
+              await sweeping.cache.count();
+              expect(errors, [isA<NetCacheStoreLockedException>()]);
+              await holder.close();
+            }
+            // Something for the open to remove: its turn holds the open,
+            // once it took the directory.
+            File(
+              '${dir().path}${Platform.pathSeparator}tmp'
+              '${Platform.pathSeparator}left',
+            ).writeAsStringSync('x');
+            final reached = Completer<void>();
+            final release = Completer<void>();
+            DiskStore.debugBeforeFileOperation = (operation, path) {
+              if (operation != 'delete' || !path.endsWith('tmp')) {
+                return Future<void>.value();
+              }
+              if (!reached.isCompleted) reached.complete();
+              return release.future;
+            };
+            addTearDown(() {
+              DiskStore.debugBeforeFileOperation = null;
+              if (!release.isCompleted) release.complete();
+            });
+            final first = store();
+            final opening = first.entries().then(
+              (_) {},
+              onError: (Object _) {},
+            );
+            // The app closes the store itself, while it opens.
+            final closing = first.close();
+            await reached.future;
+            DiskStore.debugBeforeFileOperation = null;
+            if (sweep) {
+              final clear = sweeping!.cache.clear();
+              await pumpEventQueue();
+              release.complete();
+              await opening;
+              await closing;
+              await clear;
+              expect(errors, hasLength(1));
+              expect(sweeping.errors, isEmpty);
+              final next = store();
+              addTearDown(next.close);
+              expect(await next.entries(), isEmpty);
+            } else {
+              final second = store(fallbackToMemory: true, errors: errors);
+              addTearDown(second.close);
+              final available = second.isDiskAvailable();
+              await pumpEventQueue();
+              release.complete();
+              await opening;
+              await closing;
+              expect(await available, isTrue);
+              expect(errors, isEmpty);
+            }
+          },
+        );
+      }
+
+      test('the directory closed and opened again twice in a row: each store '
+          'that opens it waits for the close of the one before, and uses the '
+          'disk', () async {
+        var current = store();
+        await current.entries();
+        for (var i = 0; i < 2; i++) {
+          final release = holdRelease();
+          addTearDown(() {
+            if (!release.isCompleted) release.complete();
+          });
+          final closing = current.close();
+          final errors = <Object>[];
+          final next = store(fallbackToMemory: true, errors: errors);
+          addTearDown(next.close);
+          final available = next.isDiskAvailable();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          DiskStore.debugBeforeLockRelease = null;
+          release.complete();
+          await closing;
+          expect(await available, isTrue, reason: 'store ${i + 2}');
+          expect(errors, isEmpty, reason: 'store ${i + 2}');
+          current = next;
+        }
+      });
+
+      group('reached through another path', () {
+        final sep = Platform.pathSeparator;
+        String real() => dir().path;
+        String link() => '${root.path}${sep}link';
+        String dots() => '${root.path}${sep}other$sep..${sep}cache';
+
+        setUp(() async {
+          await dir().create(recursive: true);
+          await Directory('${root.path}${sep}other').create();
+          if (!Platform.isWindows) await Link(link()).create(dir().path);
+        });
+
+        for (final sweep in [false, true]) {
+          for (final (name, closingAt, openingAt, linked)
+              in <(String, String Function(), String Function(), bool)>[
+                ('the closing one through a link', link, real, true),
+                ('the other one through a link', real, link, true),
+                ('the closing one through a path with ..', dots, real, false),
+                ('the other one through a path with ..', real, dots, false),
+              ]) {
+            test(
+              sweep
+                  ? 'a store that could not open the directory deletes what '
+                        'is there at a clear once the close of the store '
+                        'there ended, $name'
+                  : 'a store that opens the directory waits for the close of '
+                        'the store there, and uses the disk, $name',
+              () async {
+                if (linked && _skippedOnWindows()) return;
+                final first = harness(store(directory: Directory(closingAt())));
+                first.respond(200, body: 'of A', headers: cacheable);
+                await first.get();
+                final errors = <Object>[];
+                Harness? sweeping;
+                if (sweep) {
+                  sweeping = Harness(
+                    store: store(
+                      directory: Directory(openingAt()),
+                      fallbackToMemory: true,
+                      errors: errors,
+                    ),
+                  );
+                  addTearDown(sweeping.close);
+                  await sweeping.cache.count();
+                  expect(errors, [isA<NetCacheStoreLockedException>()]);
+                }
+                final release = holdRelease();
+                addTearDown(() {
+                  if (!release.isCompleted) release.complete();
+                });
+                final closing = first.close();
+                if (sweep) {
+                  final clear = sweeping!.cache.clear();
+                  await Future<void>.delayed(const Duration(milliseconds: 20));
+                  DiskStore.debugBeforeLockRelease = null;
+                  release.complete();
+                  await closing;
+                  await clear;
+                  expect(errors, hasLength(1));
+                  expect(sweeping.errors, isEmpty);
+                  final next = store();
+                  addTearDown(next.close);
+                  expect(await next.entries(), isEmpty);
+                } else {
+                  final second = store(
+                    directory: Directory(openingAt()),
+                    fallbackToMemory: true,
+                    errors: errors,
+                  );
+                  addTearDown(second.close);
+                  final available = second.isDiskAvailable();
+                  await Future<void>.delayed(const Duration(milliseconds: 20));
+                  DiskStore.debugBeforeLockRelease = null;
+                  release.complete();
+                  await closing;
+                  expect(await available, isTrue);
+                  expect(errors, isEmpty);
+                }
+              },
+            );
+          }
+        }
+      });
+
+      test('a deletion of what earlier runs left that waits for the close '
+          'before a store that opens does takes the directory first, and '
+          'the store that opens waits for it, and uses the disk', () async {
+        final first = store();
+        await first.entries();
+        // A cache whose store could not use the directory: its clear
+        // deletes what earlier runs left there once it can.
+        final storeErrors = <Object>[];
+        final cacheErrors = <Object>[];
+        final sweeping = NetCache(
+          store: store(fallbackToMemory: true, errors: storeErrors),
+          memoryMaxBytes: 0,
+          logLevel: LogLevel.none,
+          onError: (error, _) => cacheErrors.add(error),
+        );
+        addTearDown(sweeping.close);
+        await sweeping.count();
+        expect(storeErrors, [isA<NetCacheStoreLockedException>()]);
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        DiskStore.debugBeforeLockRelease = () {
+          if (!reached.isCompleted) reached.complete();
+          return release.future;
+        };
+        final closing = first.close();
+        await reached.future;
+        final sweepWaits = Completer<void>();
+        DiskStore.debugWaitsForClose = () {
+          if (!sweepWaits.isCompleted) sweepWaits.complete();
+        };
+        final clear = sweeping.clear();
+        await sweepWaits.future;
+        final errors = <Object>[];
+        final second = store(fallbackToMemory: true, errors: errors);
+        addTearDown(second.close);
+        final available = second.isDiskAvailable();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+        await clear;
+        expect(cacheErrors, isEmpty);
+        expect(await available, isTrue);
+        expect(errors, isEmpty);
+      });
+
+      test('the 10 seconds count in all: after a close that ends in 6 '
+          'seconds, the store that waits waits for the close of a store that '
+          'took the directory meanwhile only for what is left of them, then '
+          'is locked out', () async {
+        final first = store();
+        await first.entries();
+        DiskStore.debugBeforeLockRelease = () =>
+            Future<void>.delayed(const Duration(seconds: 6));
+        final closingFirst = first.close();
+        final second = store();
+        final secondOpen = second.entries().then<void>(
+          (_) {},
+          onError: (Object _) {},
+        );
+        // The second store waits for the close before the third does, and
+        // takes the directory first.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final third = store();
+        addTearDown(third.close);
+        final watch = Stopwatch()..start();
+        final thirdOpen = expectLater(
+          third.entries(),
+          throwsA(isA<NetCacheStoreLockedException>()),
+        );
+        // Closed while it waits: once it takes the directory, it is closing
+        // (6 seconds again).
+        final closingSecond = second.close();
+        await thirdOpen;
+        expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 9)));
+        await closingFirst;
+        await secondOpen;
+        await closingSecond;
+      }, timeout: const Timeout(Duration(seconds: 60)));
+
+      test('one that does not end in 10 seconds leaves the directory to it: '
+          'the store that waits is locked out, as by an open one', () async {
+        final first = store();
+        await first.entries();
+        final release = holdRelease();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        final closing = first.close();
+        final second = store();
+        addTearDown(second.close);
+        final watch = Stopwatch()..start();
+        await expectLater(
+          second.entries(),
+          throwsA(isA<NetCacheStoreLockedException>()),
+        );
+        expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 9)));
+        DiskStore.debugBeforeLockRelease = null;
+        release.complete();
+        await closing;
+      }, timeout: const Timeout(Duration(seconds: 60)));
+    });
+
+    test('resolvedPath is null before the store opens, then the path that it '
+        'resolved when it opened, also once a link on the way leads '
+        'elsewhere and after the close', () async {
+      final sep = Platform.pathSeparator;
+      final target = Directory('${root.path}${sep}target')..createSync();
+      final other = Directory('${root.path}${sep}other')..createSync();
+      final useLink = !Platform.isWindows;
+      final link = Link('${root.path}${sep}alias');
+      if (useLink) link.createSync(target.path);
+      final s = store(directory: useLink ? Directory(link.path) : target);
+      expect(s.resolvedPath, isNull);
+      await s.entries();
+      final resolved = target.resolveSymbolicLinksSync();
+      expect(s.resolvedPath, resolved);
+      if (useLink) link.updateSync(other.path);
+      expect(s.resolvedPath, resolved);
+      await s.close();
+      expect(s.resolvedPath, resolved);
+    });
+
+    test('resolvedPath is set also when the store cannot use the directory, '
+        'as another store holds it', () async {
+      final first = store();
+      addTearDown(first.close);
+      await first.entries();
+      final second = store(fallbackToMemory: true);
+      addTearDown(second.close);
+      expect(await second.isDiskAvailable(), isFalse);
+      expect(second.resolvedPath, dir().resolveSymbolicLinksSync());
+    });
+
     test('the directory can be used again after close', () async {
       final first = store();
       await first.entries();
@@ -7738,14 +8873,16 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
     );
 
-    test('without fallbackToMemory, isDiskAvailable throws', () async {
+    test('without fallbackToMemory, isDiskAvailable returns false, and the '
+        'operations throw', () async {
       final first = store();
       addTearDown(first.close);
       await first.entries();
       final second = store();
       addTearDown(second.close);
+      expect(await second.isDiskAvailable(), isFalse);
       await expectLater(
-        second.isDiskAvailable(),
+        second.entries(),
         throwsA(isA<NetCacheStoreLockedException>()),
       );
     });
@@ -7765,6 +8902,445 @@ void main() {
       expect(errors, [isA<NetCacheStoreLockedException>()]);
       expect((await h.get()).body, 'memory');
       expect(h.requests, 1);
+    });
+  });
+
+  // The relative path whose current directory changed is tested in
+  // net_image: the current directory belongs to the process, which runs
+  // the other test files at the same time here.
+  group('a link on the way that leads elsewhere once the store opened: '
+      'the store goes on in the directory that it opened', () {
+    final sep = Platform.pathSeparator;
+    const ofA = {'authorization': 'Bearer A'};
+    Uri url(String name) => Uri.parse('https://example.com/$name');
+
+    /// The store of the cache opened last.
+    late DiskStore disk;
+
+    /// A cache over a store of [directory]: its client answers with the
+    /// credentials of the request.
+    NetCache open(Directory directory) {
+      final cache = NetCache(
+        store: disk = DiskStore(
+          directory,
+          maxBytes: 1 << 20,
+          flushDelay: Duration.zero,
+        ),
+        client: MockClient(
+          (request) async => http.Response(
+            'of ${request.headers['authorization'] ?? 'nobody'}',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(cache.close);
+      return cache;
+    }
+
+    /// Whether the cache of a next start on [directory] gives what it
+    /// stored for user A at one of [names], to a request of user A or B.
+    Future<bool> servesA(Directory directory, List<String> names) async {
+      final next = NetCache(
+        store: DiskStore(directory, maxBytes: 1 << 20),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+      );
+      try {
+        for (final name in names) {
+          for (final user in ['A', 'B']) {
+            final response = await next.get(
+              url(name),
+              headers: {'authorization': 'Bearer $user'},
+              policy: CachePolicy.cacheOnly,
+            );
+            if (response.body == 'of Bearer A') return true;
+          }
+        }
+        return false;
+      } finally {
+        await next.close();
+      }
+    }
+
+    for (final method in ['clearAuthorized', 'clear']) {
+      for (final writes in [0, 1, 2]) {
+        test('$method, after $writes writes since: it leaves nothing of the '
+            'user in either directory, and wrote nothing in the other '
+            'one', () async {
+          if (Platform.isWindows) return;
+          final a = Directory('${root.path}${sep}a')..createSync();
+          final b = Directory('${root.path}${sep}b')..createSync();
+          final link = Link('${root.path}${sep}alias')..createSync(a.path);
+          final cache = open(Directory(link.path));
+          await cache.getBytes(url('a0'), headers: ofA);
+          await cache.flush();
+          link.updateSync(b.path);
+          for (var i = 0; i < writes; i++) {
+            await cache.getBytes(url('w$i'), headers: ofA);
+            await cache.flush();
+          }
+          await (method == 'clearAuthorized'
+              ? cache.clearAuthorized()
+              : cache.clear());
+          await cache.close();
+          final inB = b.listSync();
+          final names = ['a0', for (var i = 0; i < writes; i++) 'w$i'];
+          expect(await servesA(a, names), isFalse);
+          expect(inB, isEmpty);
+        });
+      }
+    }
+
+    test('a link that leads elsewhere, then back: the store wrote nothing in '
+        'the other directory, and a cache there finds nothing of the '
+        'user', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'), headers: ofA);
+      await cache.flush();
+      link.updateSync(b.path);
+      for (var i = 0; i < 2; i++) {
+        await cache.getBytes(url('w$i'), headers: ofA);
+        await cache.flush();
+      }
+      link.updateSync(a.path);
+      await cache.getBytes(url('w2'), headers: ofA);
+      await cache.flush();
+      await cache.clearAuthorized();
+      await cache.close();
+      final inB = b.listSync();
+      const names = ['a0', 'w0', 'w1', 'w2'];
+      expect(await servesA(b, names), isFalse);
+      expect(await servesA(a, names), isFalse);
+      expect(inB, isEmpty);
+    });
+
+    for (final to in ['another directory', 'nowhere']) {
+      test('a store that could not open the directory, as another held it, '
+          'whose link leads to $to now: a sign-out deletes what earlier runs '
+          'stored in the directory that it resolved then', () async {
+        if (Platform.isWindows) return;
+        final a = Directory('${root.path}${sep}a')..createSync();
+        final b = Directory('${root.path}${sep}b');
+        if (to == 'another directory') b.createSync();
+        final link = Link('${root.path}${sep}alias')..createSync(a.path);
+        final earlier = open(a);
+        await earlier.getBytes(url('a0'), headers: ofA);
+        await earlier.close();
+        // The file of a new index that an earlier run left, and one of
+        // another in the other directory.
+        File('${a.path}${sep}index.1a.tmp').writeAsStringSync('');
+        if (to == 'another directory') {
+          File('${b.path}${sep}index.2b.tmp').writeAsStringSync('');
+        }
+        final holder = DiskStore(a, maxBytes: 1 << 20);
+        addTearDown(holder.close);
+        await holder.entries();
+        final errors = <Object>[];
+        final cache = NetCache(
+          store: disk = DiskStore(
+            Directory(link.path),
+            maxBytes: 1 << 20,
+            fallbackToMemory: true,
+            logLevel: LogLevel.none,
+          ),
+          client: MockClient((request) async => http.Response('', 500)),
+          logLevel: LogLevel.none,
+          onError: (error, _) => errors.add(error),
+        );
+        addTearDown(cache.close);
+        expect(await disk.isDiskAvailable(), isFalse);
+        expect(disk.resolvedPath, a.resolveSymbolicLinksSync());
+        link.updateSync(b.path);
+        // The sign-out waits for the close of the one that holds it.
+        var waits = 0;
+        DiskStore.debugWaitsForClose = () => waits++;
+        final closing = holder.close();
+        await cache.clearAuthorized();
+        await closing;
+        expect(waits, 1);
+        expect(errors, isEmpty);
+        String name(FileSystemEntity item) => item.path.split(sep).last;
+        expect(a.listSync().map(name), everyElement(isIn(['lock', 'owner'])));
+        expect(
+          [if (b.existsSync()) ...b.listSync().map(name)],
+          [if (to == 'another directory') 'index.2b.tmp'],
+        );
+        expect(await servesA(a, ['a0']), isFalse);
+      });
+    }
+
+    test('a resolved path with U+FFFD (as Windows gives for a name that it '
+        'cannot read): the store keeps its files where its path leads, which '
+        'the resolved path may not lead to', () async {
+      if (Platform.isWindows) return;
+      final named = Directory('${root.path}${sep}a\u{FFFD}b')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(named.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'));
+      await cache.flush();
+      expect(disk.resolvedPath, named.resolveSymbolicLinksSync());
+      expect(disk.transientDirectory.path, '${link.path}${sep}files');
+      link.updateSync(b.path);
+      for (var i = 0; i < 2; i++) {
+        await cache.getBytes(url('w$i'));
+        await cache.flush();
+      }
+      await cache.close();
+      expect(b.listSync(), isNotEmpty);
+    });
+
+    test('a store that could not open a directory whose resolved path has '
+        'U+FFFD, whose link leads now to a directory that another store of '
+        'the isolate holds: a sign-out deletes nothing there, and tells that '
+        'it could not delete what earlier runs stored', () async {
+      if (Platform.isWindows) return;
+      final named = Directory('${root.path}${sep}a\u{FFFD}b')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(named.path);
+      final holder = DiskStore(named, maxBytes: 1 << 20);
+      addTearDown(holder.close);
+      await holder.entries();
+      final errors = <Object>[];
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 1 << 20,
+          fallbackToMemory: true,
+          logLevel: LogLevel.none,
+        ),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+        onError: (error, _) => errors.add(error),
+      );
+      addTearDown(cache.close);
+      expect(await disk.isDiskAvailable(), isFalse);
+      await holder.close();
+      link.updateSync(b.path);
+      final other = NetCache(
+        store: DiskStore(b, maxBytes: 1 << 20, flushDelay: Duration.zero),
+        client: MockClient(
+          (request) async => http.Response(
+            'stored',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(other.close);
+      await other.getBytes(url('b0'));
+      await other.flush();
+      await cache.clearAuthorized();
+      final response = await other.get(
+        url('b0'),
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.body, 'stored');
+      expect(
+        errors,
+        contains(
+          isA<NetCacheStoreException>()
+              .having(
+                (error) => error.incompleteClear,
+                'incompleteClear',
+                isNotNull,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                contains('in ${link.path} is in use'),
+              ),
+        ),
+      );
+    });
+
+    test('a store that could not open the directory, as another held it, '
+        'whose resolved directory is a link now to a directory that another '
+        'store of the isolate holds: a sign-out deletes nothing there, and '
+        'tells that it could not delete what earlier runs stored', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final holder = DiskStore(a, maxBytes: 1 << 20);
+      addTearDown(holder.close);
+      await holder.entries();
+      final errors = <Object>[];
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 1 << 20,
+          fallbackToMemory: true,
+          logLevel: LogLevel.none,
+        ),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+        onError: (error, _) => errors.add(error),
+      );
+      addTearDown(cache.close);
+      expect(await disk.isDiskAvailable(), isFalse);
+      expect(disk.resolvedPath, a.resolveSymbolicLinksSync());
+      await holder.close();
+      a.renameSync('${root.path}${sep}a-before');
+      Link(a.path).createSync(b.path);
+      final other = NetCache(
+        store: DiskStore(b, maxBytes: 1 << 20, flushDelay: Duration.zero),
+        client: MockClient(
+          (request) async => http.Response(
+            'stored',
+            200,
+            headers: {'cache-control': 'max-age=3600'},
+          ),
+        ),
+        memoryMaxBytes: 0,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(other.close);
+      await other.getBytes(url('b0'));
+      await other.flush();
+      await cache.clearAuthorized();
+      final response = await other.get(
+        url('b0'),
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.body, 'stored');
+      expect(
+        errors,
+        contains(
+          isA<NetCacheStoreException>()
+              .having(
+                (error) => error.incompleteClear,
+                'incompleteClear',
+                isNotNull,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                contains('${link.path} (resolved: ${a.path}) is in use'),
+              ),
+        ),
+      );
+    });
+
+    test('what it stores since is found where it opened, and nowhere '
+        'else', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      final cache = open(Directory(link.path));
+      await cache.getBytes(url('a0'));
+      await cache.flush();
+      link.updateSync(b.path);
+      await cache.getBytes(url('w0'));
+      await cache.flush();
+      expect(
+        disk.transientDirectory.path,
+        '${a.resolveSymbolicLinksSync()}${sep}files',
+      );
+      await cache.close();
+      expect(b.listSync(), isEmpty);
+      final next = NetCache(
+        store: DiskStore(a, maxBytes: 1 << 20),
+        client: MockClient((request) async => http.Response('', 500)),
+        logLevel: LogLevel.none,
+      );
+      addTearDown(next.close);
+      for (final name in ['a0', 'w0']) {
+        final response = await next.get(
+          url(name),
+          policy: CachePolicy.cacheOnly,
+        );
+        expect(response.body, 'of nobody');
+      }
+    });
+
+    test('a body cut off, and a sign-out whose index cannot be written, '
+        'once the link leads elsewhere: the part of the body and the mark of '
+        'the sign-out are in the directory that it opened', () async {
+      if (Platform.isWindows) return;
+      final a = Directory('${root.path}${sep}a')..createSync();
+      final b = Directory('${root.path}${sep}b')..createSync();
+      final link = Link('${root.path}${sep}alias')..createSync(a.path);
+      var refused = false;
+      Future<void> refuse(String operation, String path) async {
+        final name = path.split(sep).last;
+        if (refused &&
+            (operation == 'append' && name == 'index' ||
+                operation == 'rename' && name.startsWith('index.'))) {
+          throw FileSystemException('Refused by the test', path);
+        }
+      }
+
+      DiskStore.debugRetryOnNoPlatform = true;
+      DiskStore.debugBeforeFileOperation = refuse;
+      DiskStore.debugBeforeIndexAppend = (path) => refuse('append', path);
+      addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
+      const length = 2000;
+      var cut = true;
+      final cache = NetCache(
+        store: disk = DiskStore(
+          Directory(link.path),
+          maxBytes: 16 << 20,
+          flushDelay: const Duration(hours: 1),
+          logLevel: LogLevel.none,
+        ),
+        memoryMaxBytes: 0,
+        retry: RetryOptions.none,
+        resume: const ResumeOptions(minBytes: 1),
+        logLevel: LogLevel.none,
+        client: MockClient.streaming((request, _) async {
+          final body = utf8.encode('A' * length);
+          final headers = {
+            'cache-control': 'max-age=600',
+            'etag': '"v1"',
+            'accept-ranges': 'bytes',
+          };
+          if (request.url.path == '/part' && cut) {
+            cut = false;
+            return http.StreamedResponse(
+              () async* {
+                yield body.sublist(0, length ~/ 2);
+                throw http.ClientException('Connection reset');
+              }(),
+              200,
+              contentLength: length,
+              headers: headers,
+              request: request,
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(body),
+            200,
+            contentLength: length,
+            headers: headers,
+            request: request,
+          );
+        }),
+      );
+      addTearDown(cache.close);
+      await cache.getBytes(url('a0'), headers: ofA);
+      await cache.flush();
+      link.updateSync(b.path);
+      await expectLater(
+        cache.get(url('part'), headers: ofA),
+        throwsA(isA<NetCacheNetworkException>()),
+      );
+      // The store keeps the part once the request failed.
+      await cache.flush();
+      expect(Directory('${a.path}${sep}partial').listSync(), isNotEmpty);
+      refused = true;
+      await cache.clearAuthorized();
+      expect(File('${a.path}${sep}pending-clear').existsSync(), isTrue);
+      expect(b.listSync(), isEmpty);
     });
   });
 
@@ -9559,6 +11135,10 @@ void main() {
       final errors = <Object>[];
       final s = store(errors: errors);
       addTearDown(s.close);
+      // Stops the deletion of the files that no entry names, which the
+      // store starts when it opens, so that it deletes none of the files
+      // that the other process writes below.
+      await s.clear();
       CacheEntry entryOf(
         String id,
         String body, {
@@ -9717,6 +11297,9 @@ void main() {
         serveParts(h, path);
       }
       await h.get(path: '$url/1');
+      // Stored first: the store moves the body into data once the response
+      // ended, which could meet the delete of data below.
+      await h.cache.flush();
       // The lock file stays, the file that tells it is this store's goes.
       await File('${dir().path}/owner').delete();
       await data().delete(recursive: true);
@@ -11016,6 +12599,24 @@ String _told(DiskStore store, List<Object> told) {
       '${told.length} times, ${kinds.length} kinds: ${lines.join(' | ')}';
 }
 
+/// What onError gets for a clear that the store could not empty: the
+/// failure that the clear throws, as an incomplete clear of all.
+final _clearFailed = isA<NetCacheStoreException>()
+    .having(
+      (error) => error.incompleteClear,
+      'incompleteClear',
+      CacheClearScope.all,
+    )
+    .having((error) => error.cause, 'cause', isA<FileSystemException>());
+
+/// The one error that a sign-out whose deletes of body files fail gives:
+/// the next start deletes those files.
+final _bodiesLeft = isA<NetCacheStoreException>().having(
+  (error) => error.incompleteClear,
+  'incompleteClear',
+  CacheClearScope.authorized,
+);
+
 /// For a test that counts the attempts of a file operation or the time
 /// between them, or whose hook expects a file operation at one moment: no
 /// file operation is tried again, on Windows either. (There the store
@@ -11170,3 +12771,63 @@ Future<void> _recordingTimers(
     },
   ),
 );
+
+/// A file whose first delete deletes at once, completes [deleted], and
+/// returns (or throws) only when [returns] completes. Every other use of
+/// the file is not supported.
+final class _DeleteReturnsLater implements File {
+  _DeleteReturnsLater(this._file, this.deleted, this.returns);
+
+  final File _file;
+  final Completer<void> deleted;
+  final Future<void> returns;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Uri get uri => _file.uri;
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async {
+    if (deleted.isCompleted) return _file.delete();
+    deleted.complete();
+    try {
+      await _file.delete();
+    } finally {
+      await returns;
+    }
+    return this;
+  }
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
+}
+
+/// An owner file whose reads wait for [read]: [held] completes when one
+/// starts.
+final class _OwnerReadWaits implements File {
+  _OwnerReadWaits(this._file, this.held, this.read);
+
+  final File _file;
+  final Completer<void> held;
+  final Future<void> read;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Uri get uri => _file.uri;
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) async {
+    if (!held.isCompleted) held.complete();
+    await read;
+    return _file.readAsString(encoding: encoding);
+  }
+
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName} in this test');
+}

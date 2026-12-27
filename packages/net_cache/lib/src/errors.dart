@@ -143,15 +143,51 @@ final class NetCacheStoreCorruptedException implements NetCacheException {
 
 /// Reading or writing the store failed. The request still got its response
 /// from the network; the response was not stored.
+///
+/// With [incompleteClear], a `NetCache.clearAuthorized`, a
+/// `NetCache.clear` or a `NetCache.removeWhere` with `forSignOut` could
+/// not remove everything that it removes.
 final class NetCacheStoreException implements NetCacheException {
   /// Creates a store error.
-  NetCacheStoreException(this.message, [this.cause]);
+  NetCacheStoreException(this.message, [this.cause]) : incompleteClear = null;
+
+  /// Creates the error of a removal of [incompleteClear] that could not
+  /// remove everything (see [incompleteClear]).
+  NetCacheStoreException.incompleteClear(
+    this.message,
+    CacheClearScope this.incompleteClear, [
+    this.cause,
+  ]);
 
   @override
   final String message;
 
   /// The underlying error.
   final Object? cause;
+
+  /// Set when a `NetCache.clearAuthorized` ([CacheClearScope.authorized])
+  /// or a `NetCache.clear` ([CacheClearScope.all]) could not remove
+  /// everything that it removes: the store may still keep responses of
+  /// that scope (of a user who signed out), for the next start of the app
+  /// at least. A `NetCache.clearAuthorized` returns all the same; a
+  /// `NetCache.clear` whose store cannot be emptied throws as well (see
+  /// `NetCache.clear`). What is left is tried again at a later
+  /// `NetCache.flush`, `NetCache.clearAuthorized` or `NetCache.clear`, or
+  /// when the store closes (which of them depends on what was left: see
+  /// `NetCache.clearAuthorized`).
+  /// Also set, with [CacheClearScope.authorized], on the error that
+  /// `NetCache.flush` and `NetCache.close` report while responses that a
+  /// sign-out could not remove are still there (see
+  /// `NetCache.clearAuthorized`). Set, with [CacheClearScope.all], on the
+  /// errors of a `NetCache.removeWhere` with `forSignOut` (a removal for a
+  /// sign-out, which removes only what its test matches): when the store
+  /// could not mark the removal, or could not list, read or remove what
+  /// the test was to be given, and when `NetCache.close` did not wait
+  /// longer for it; and on the error that `NetCache.flush`,
+  /// `NetCache.clearAuthorized` and `NetCache.close` report while what
+  /// such a removal could not remove is still there (see
+  /// `NetCache.removeWhere`). Null for the other failures of the store.
+  final CacheClearScope? incompleteClear;
 
   @override
   String toString() =>

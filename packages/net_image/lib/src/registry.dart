@@ -26,6 +26,12 @@ abstract interface class NetImageClient {
   /// The cache metadata of the image shown, or null while none is shown.
   CacheInfo? get shownInfo;
 
+  /// The cache metadata of the thumbnail shown, or null.
+  CacheInfo? get shownThumbnailInfo;
+
+  /// The cache metadata of the image of before that is still shown, or null.
+  CacheInfo? get shownPreviousInfo;
+
   /// Whether loading failed.
   bool get hasError;
 
@@ -54,14 +60,62 @@ abstract final class NetImageRegistry {
 
   static final _authorized = <String>{};
 
-  /// Records that the image with [cacheKey] was loaded with an authorized
-  /// request, so that `NetImage.clearAuthorized` evicts its variants.
+  /// The keys of images that count for the next sign-out without `cache`
+  /// (see [requestedWithCredentials]).
+  static final _requestedWithCredentials = <String>{};
+
+  /// Records that the image with [cacheKey] counts as one of an authorized
+  /// request (loaded with one, or got from the cache by a provider that
+  /// may send credentials), so that `NetImage.clearAuthorized` evicts its
+  /// variants, and removes what is stored under it without the mark (see
+  /// [requestedWithCredentials]).
   static void markAuthorized(String cacheKey) {
+    _requestedWithCredentials.add(cacheKey);
     if (_authorized.add(cacheKey)) _maybePrune();
   }
 
+  /// Records that the image with [cacheKey] was requested with credentials
+  /// without being decoded (`NetImage.prefetch`): `NetImage.clearAuthorized`
+  /// removes what `NetImage.put` stored under it.
+  static void markRequestedWithCredentials(String cacheKey) {
+    _requestedWithCredentials.add(cacheKey);
+  }
+
+  /// The keys of the images that were requested with credentials, or
+  /// answered with the response of such a request, or got from the cache
+  /// by a provider that may send credentials, since the last sign-out
+  /// without `cache` (since the app started, before the first one): a
+  /// sign-out removes what is stored under them without the mark of an
+  /// authorized request (what `NetImage.put` stored). Unlike the keys that
+  /// [takeAuthorized] returns, they are not forgotten when nothing of
+  /// their image is decoded or shown any more, nor by a sign-out with
+  /// `cache`, which removes them from that cache only (see
+  /// [forgetRequestedWithCredentials]).
+  static Set<String> get requestedWithCredentials => {
+    ..._requestedWithCredentials,
+  };
+
+  /// Whether [cacheKey] is one of [requestedWithCredentials]: what
+  /// `NetImage.put` stores under it is marked as the response of an
+  /// authorized request.
+  static bool isRequestedWithCredentials(String cacheKey) =>
+      _requestedWithCredentials.contains(cacheKey);
+
+  /// Forgets [keys] from [requestedWithCredentials]: a sign-out without
+  /// `cache` removed what was stored under them from every cache that it
+  /// asked. A key recorded since that sign-out read them is kept.
+  static void forgetRequestedWithCredentials(Iterable<String> keys) {
+    _requestedWithCredentials.removeAll(keys);
+  }
+
+  /// The set behind [requestedWithCredentials], for tests.
+  @visibleForTesting
+  static Set<String> get debugRequestedWithCredentials =>
+      _requestedWithCredentials;
+
   /// Notes that the user signed out (`NetImage.clearAuthorized`), and
-  /// returns and forgets the keys recorded by [markAuthorized].
+  /// returns and forgets the keys recorded by [markAuthorized] (those of
+  /// [requestedWithCredentials] are kept).
   static Set<String> takeAuthorized() {
     _signOuts++;
     final keys = {..._authorized};
@@ -154,6 +208,120 @@ abstract final class NetImageRegistry {
     }, debugLabel: 'NetImage.reloadAfterSignOut');
     // The callback runs with a frame: one is asked for.
     binding.ensureVisualUpdate();
+  }
+
+  static var _clears = 0;
+
+  /// The number in [clears] of the last clear of each cache that
+  /// [watchClears] saw end.
+  static final _lastClearOf = Expando<int>();
+
+  /// How many clears (`cleared` changes) [watchClears] saw end so far, of
+  /// all the caches that it watches, and how many clears another tab told
+  /// of: each one has the next number. Those of `NetImage.clearAuthorized`
+  /// and `NetImage.clearAll` count too: what was noted before them has
+  /// passed by the sign-out already.
+  static int get clears => _clears;
+
+  /// Whether [watchClears] saw a clear of [cache] end after [clears] was
+  /// the count of all of them.
+  static bool clearedSince(NetCache cache, int clears) =>
+      (_lastClearOf[cache] ?? 0) > clears;
+
+  /// The number in [clears] of the last clear that another tab of the site
+  /// made of a cache that [watchClears] watches (a sign-out or a clear
+  /// there), counted when the tab tells it and again when the cache has
+  /// removed: it counts as a sign-out (see [passedSince]).
+  static var _lastClearElsewhere = 0;
+
+  /// The caches that another tab told of a clear that they have not ended
+  /// yet (see [watchClears]).
+  static final _clearElsewhereAhead = Expando<bool>();
+
+  /// Whether the user signed out (a sign-out started or ended) since
+  /// [signOuts] was the count of [NetImageRegistry.signOuts] (also in
+  /// another tab of the site, which cleared a cache that [watchClears]
+  /// watches since [clears] was the count of [NetImageRegistry.clears]), or
+  /// a clear of [cache] that [watchClears] saw ended since then: the one
+  /// test of what was noted before, for a load (see `SignOutWatch`) and for
+  /// the fixed headers of a widget. A cache that it does not watch tells
+  /// nothing of its clears.
+  static bool passedSince(int signOuts, int clears, NetCache? cache) =>
+      _signOuts != signOuts ||
+      _lastClearElsewhere > clears ||
+      (cache != null && clearedSince(cache, clears));
+
+  /// The caches whose clears [watchClears] watches.
+  static final _watchedClears = Expando<bool>();
+
+  /// Watches the clears of [cache]: each one advances [clears] (see
+  /// [clearedSince]). For one that no `NetImage.clearAuthorized` or
+  /// `NetImage.clearAll` makes (a `clearAuthorized` or `clear` that the app
+  /// calls on the cache itself, and a sign-out or a clear that another tab
+  /// of the site makes, which the cache follows: with an `IndexedDbStore`,
+  /// see `CacheStore.clearedElsewhere`), once the cache has removed, what
+  /// is decoded goes as at a sign-out: Flutter's
+  /// `ImageCache` is emptied, and the widgets that show an image of the
+  /// cache stored for an authorized request (also a thumbnail, or the image
+  /// of before that a widget keeps while it loads again or after that load
+  /// failed; after a clear: every image of the cache) show it no more, and
+  /// load again after the next frame. A load of an authorized request
+  /// through the cache that started before ends as at a sign-out: its image
+  /// goes to nobody, and is not kept (see `SignOutWatch`).
+  ///
+  /// A clear that another tab made counts as a sign-out (see
+  /// [passedSince]) for what was noted before the tab told it, and for
+  /// what was noted before the cache has removed: the user may have signed
+  /// out there.
+  static void watchClears(NetCache cache) {
+    if (_watchedClears[cache] ?? false) return;
+    _watchedClears[cache] = true;
+    try {
+      // Told before the cache removes what the other tab removed: counted
+      // now, as a sign-out counts from its start, and again with the
+      // change of that removal, which follows.
+      cache.store.clearedElsewhere.listen((scope) {
+        _lastClearElsewhere = ++_clears;
+        // A shared cache removes nothing at a sign-out: no change follows.
+        if (scope == CacheClearScope.authorized && cache.shared) return;
+        _clearElsewhereAhead[cache] = true;
+      }, onError: (Object _) {});
+    } on StateError {
+      // A store of the app's own whose stream takes one listener only:
+      // its clears count as clears of the cache.
+    }
+    cache.updates.listen((change) {
+      if (change.type != CacheChangeType.cleared) return;
+      final number = ++_clears;
+      _lastClearOf[cache] = number;
+      if (_clearElsewhereAhead[cache] ?? false) {
+        _clearElsewhereAhead[cache] = false;
+        _lastClearElsewhere = number;
+      }
+      _clearedOutside(cache, change.scope);
+    }, onError: (Object _) {});
+  }
+
+  static void _clearedOutside(NetCache cache, CacheClearScope? scope) {
+    // `NetImage.clearAuthorized` and `NetImage.clearAll` forget what is
+    // decoded themselves.
+    if (signingOut) return;
+    // (Null where no binding exists: nothing is decoded or shown there.)
+    final imageCache = imageCacheOrNull;
+    if (imageCache == null) return;
+    imageCache
+      ..clear()
+      ..clearLiveImages();
+    final all = scope != CacheClearScope.authorized;
+    for (final client in allClients) {
+      if (!identical(client.imageCache, cache)) continue;
+      if (all ||
+          (client.shownInfo?.storedWithAuthorization ?? false) ||
+          (client.shownThumbnailInfo?.storedWithAuthorization ?? false) ||
+          (client.shownPreviousInfo?.storedWithAuthorization ?? false)) {
+        client.signedOut();
+      }
+    }
   }
 
   /// Records a key that may be in the `ImageCache`: when a provider
@@ -276,6 +444,23 @@ abstract final class NetImageRegistry {
     }
   }
 
+  /// The keys among [keys] that something is recorded, parsed or shown
+  /// under, or that a widget shows beside its image: those that a sign-out
+  /// has something to forget of (see `NetImage.clearAuthorized`). Not the
+  /// others, which may be many (the keys of every image requested with
+  /// credentials since the last sign-out).
+  static Set<String> trackedAmong(Set<String> keys) => {
+    for (final key in _variants.keys)
+      if (keys.contains(key)) key,
+    for (final key in _clients.keys)
+      if (keys.contains(key)) key,
+    for (final key in ParsedImageCache.cacheKeys)
+      if (keys.contains(key)) key,
+    for (final client in allClients)
+      for (final key in client.otherKeys)
+        if (keys.contains(key)) key,
+  };
+
   /// The displayed images of [cacheKey].
   static List<NetImageClient> clientsOf(String cacheKey) =>
       (_clients[cacheKey] ?? const <NetImageClient>{}).toList();
@@ -351,6 +536,8 @@ abstract final class NetImageRegistry {
     _pruneAt = _minPruneAt;
     _variants.clear();
     _clients.clear();
+    _authorized.clear();
+    _requestedWithCredentials.clear();
     for (final sub in _subscriptions.values) {
       unawaited(sub.cancel());
     }

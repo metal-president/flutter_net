@@ -7,13 +7,13 @@
 // parts to join, which `bin/compare.dart` reads.
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'benchmarks.dart';
+import 'json_parts.dart';
 
 void main() {
   runApp(const BenchmarkApp());
@@ -76,13 +76,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
   /// Prints the results as JSON, in numbered parts: Android cuts a line
   /// of the log after about 1000 characters.
   void _printJson() {
-    const size = 800;
-    final json = _json();
-    final parts = (json.length + size - 1) ~/ size;
-    for (var i = 0; i < parts; i++) {
-      final end = min(json.length, (i + 1) * size);
-      debugPrint('JSON ${i + 1}/$parts ${json.substring(i * size, end)}');
-    }
+    jsonParts(_json()).forEach(debugPrint);
   }
 
   String _json() => jsonEncode({

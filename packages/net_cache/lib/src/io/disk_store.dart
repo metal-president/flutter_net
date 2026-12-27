@@ -11,6 +11,7 @@ import 'package:meta/meta.dart';
 
 import '../byte_range.dart';
 import '../cache_entry.dart';
+import '../cache_info.dart';
 import '../digest.dart';
 import '../entry_binding.dart';
 import '../errors.dart';
@@ -27,7 +28,17 @@ import 'replaced_files.dart';
 part 'disk_index.dart';
 
 const _formatName = 'net_cache.disk';
-const _formatVersion = 8;
+const _formatVersion = 9;
+
+/// The version of the index files of net_cache 0.1.0 and 0.2.0, which the
+/// store reads and writes anew as [_formatVersion] when it opens: the same
+/// records, with the Vary values themselves in place of their hashes.
+const _formatVersionBefore = 8;
+
+/// The version of the metadata of a part of a download that the store
+/// keeps (see [DiskStore._readPartials]): that of net_cache 0.1.0 and
+/// 0.2.0 has none, and holds the Vary values themselves.
+const _partialFormatVersion = 1;
 // Bodies are read in chunks that grow from 64 KB to 1 MB: the first bytes
 // arrive soon, and a large body needs few reads.
 const _firstReadChunk = 64 * 1024;
@@ -54,11 +65,13 @@ const _maxReadChunk = 1024 * 1024;
 /// itself: first after [flushDelay], then at intervals that double, of 1
 /// second at least and 60 seconds at most, and after that when the store
 /// changes next. [flush] and [close] (and a sign-out of the cache) try at
-/// once; an attempt of theirs that fails widens the interval too, and
-/// the store goes on from there. The store flushes again by itself in
-/// the same way after a flush that could not tell whose the directory is
-/// (its owner file could not be read), while something waits to be
-/// written. Once these flushes of the store itself have ended, the next
+/// once, also a [flush] that waited for another flush whose write failed;
+/// an attempt of theirs that fails widens the interval too, and the store
+/// goes on from there. Like [close], a [flush] flushes once more when
+/// something reached the store while it wrote. The store flushes again by
+/// itself in the same way after a flush that could not tell whose the
+/// directory is (its owner file could not be read), while something waits
+/// to be written. Once these flushes of the store itself have ended, the next
 /// change is flushed after the longest interval, once; a flush that
 /// worked makes the interval [flushDelay] again. A program does not end
 /// while such a flush waits (about two minutes in all; with a
@@ -73,19 +86,37 @@ const _maxReadChunk = 1024 * 1024;
 ///
 /// Only one store at a time may use a directory: the store takes a file lock,
 /// and operations fail with [NetCacheStoreLockedException] when another process
-/// holds it or another store of the same isolate uses the directory. The lock
-/// is per process on Android, iOS, macOS and Linux, so give each isolate its
-/// own directory. With [fallbackToMemory], a store that cannot use its
-/// directory keeps working in memory instead.
+/// holds it or another store of the same isolate uses the directory. A store
+/// of the same isolate whose [close] started (from the start of the close
+/// of its cache: see [closeStarted]) is waited for once it took the directory,
+/// until it released it (10 seconds at most in all): one that had not taken it
+/// yet is not. The lock is per process on Android, iOS, macOS and Linux, so
+/// give each isolate its own directory. With [fallbackToMemory], a store that
+/// cannot use its directory keeps working in memory instead.
 ///
 /// The store reads its index on first use, asynchronously.
+///
+/// Before a removal of the cache (a sign-out or a clear, see
+/// [beforeClear]), the store writes a file named `pending-clear` in its
+/// directory, with the scope of the removal, and deletes it once that is
+/// written: a store that finds it when it opens (an earlier run ended
+/// before) removes that scope again before it returns anything.
 ///
 /// With a [cipher], the store encrypts the bodies, the response headers
 /// and the records of its index, and names its files with an HMAC of their
 /// ids (see [StoreCipher]).
-final class DiskStore extends CacheStore {
+final class DiskStore extends CacheStore implements CloseAwareStore {
   /// Creates a store in [directory], which is created if needed and should be
-  /// used by nothing else.
+  /// used by nothing else. A directory that no store has used (it has no
+  /// `index` file) cannot be used when it holds an `index` that is not a file,
+  /// or when one of the folders that the store empties when it opens (`data`,
+  /// `files`, `headers`, `partial`, `tmp`) is not a folder, or holds a folder
+  /// or a file whose name is not of the forms of the store's files (with the
+  /// ids that `NetCache` gives, or with a [cipher]): the store deletes nothing
+  /// there (it writes only its lock file, `lock`), and the open fails with a
+  /// [NetCacheStoreException] (see [fallbackToMemory]). At a sign-out or a
+  /// clear of the cache, it deletes only the files of the store's names there
+  /// (see [beforeClear]).
   ///
   /// - [maxBytes]: the most bytes of bodies kept on disk.
   /// - [maxEntries]: the most entries, or null for no limit.
@@ -101,20 +132,28 @@ final class DiskStore extends CacheStore {
   ///   used (locked by another instance, not writable), with a warning in the
   ///   log and a call to [onError]. False by default: the operations throw the
   ///   error (such as [NetCacheStoreLockedException]) instead, so that the
-  ///   problem is not hidden. [isDiskAvailable] tells which happened. A
-  ///   store whose directory was deleted while it runs, and that finds the
-  ///   directory locked by a store of another process when it makes it
+  ///   problem is not hidden (except [findIds] and [partialBodies], which
+  ///   return none: such a store keeps nothing, so that the cache's
+  ///   `removeWhere` removes nothing from it, without an error).
+  ///   [isDiskAvailable] tells which happened.
+  ///   Either way, a store that could not open its directory deletes what
+  ///   earlier runs stored there at a sign-out or a clear of the cache,
+  ///   when it can take the directory then (see [beforeClear]; in a
+  ///   directory that no store used, only the files of the store's names).
+  ///   A store whose directory was deleted while it runs, and that finds
+  ///   the directory locked by a store of another process when it makes it
   ///   again (or cannot write its owner file there, or cannot lock it
   ///   again for a [clear]), works in memory whatever this setting (on
   ///   Android, iOS, macOS and Linux). When it does so, it deletes the
   ///   files it wrote in the directory, by their names, and no other file:
   ///   those of its entries (of authorized responses too), the bodies of
-  ///   its partial bodies and the temporary files of its writers. It
-  ///   tries each delete once: a file that cannot be deleted is logged (a
-  ///   warning), and stays. The small metadata file of a partial body,
-  ///   whose name is fixed, stays until a store opens the directory again
-  ///   (it holds the URL with its query, the response headers and whether
-  ///   the request was authorized, and no body).
+  ///   its partial bodies and the temporary files of its writers. A file
+  ///   that cannot be deleted then is logged (a warning), and tried again
+  ///   at each [flush], at a sign-out or a clear of the cache (see
+  ///   [beforeClear]) and when the store closes. The small metadata file
+  ///   of a partial body, whose name is fixed, stays until a store opens
+  ///   the directory again (it holds the URL with its query, the response
+  ///   headers and whether the request was authorized, and no body).
   /// - [flushDelay]: how long metadata changes may wait before they are written
   ///   (1 second). [flush] writes them at once.
   /// - [onError]: called for errors of background work, such as a failed index
@@ -154,6 +193,16 @@ final class DiskStore extends CacheStore {
   static Future<void> Function(String operation, String path)?
   debugBeforeFileOperation;
 
+  /// Called when a store releases its directory, before it closes the
+  /// lock file, for tests: the release waits for the future it returns.
+  @visibleForTesting
+  static Future<void> Function()? debugBeforeLockRelease;
+
+  /// Called when a store of this isolate starts to wait for the close of
+  /// another one of this isolate that holds its directory, for tests.
+  @visibleForTesting
+  static void Function()? debugWaitsForClose;
+
   /// What the store holds now (file slots, files in use, writers), to tell
   /// why something waits. For tests.
   @visibleForTesting
@@ -161,11 +210,18 @@ final class DiskStore extends CacheStore {
       'free file slots ${_files._permits} of $maxOpenFiles, '
       '${_files._waiters.length} waiting, files in use $_pins, '
       'deletes left for later $_deferredDeletes, '
-      'partial writers $_partialWriters, committing $_committing';
+      'partial writers $_partialWriters, committing $_committing, '
+      'slot requests of reads ${_slotRequests.length}';
 
   /// How many body files reads opened (or tried to). For tests.
   @visibleForTesting
   static int debugFilesOpened = 0;
+
+  /// Called by a read of a body file (or of a partial body) with the path
+  /// of the file, before it closes the file and gives it back, for tests:
+  /// the read waits for the future it returns.
+  @visibleForTesting
+  static Future<void> Function(String path)? debugBeforeReadClose;
 
   /// How many files reads use now (see [debugState]). For tests.
   @visibleForTesting
@@ -182,6 +238,12 @@ final class DiskStore extends CacheStore {
   @internal
   @visibleForTesting
   bool get debugIndexOpenForAppend => _journal != null;
+
+  /// Whether the store is to flush by itself (see [flushDelay]). For
+  /// tests.
+  @internal
+  @visibleForTesting
+  bool get debugFlushScheduled => _flushTimer != null;
 
   /// How many scans pin the index of the entries now (a listing, a
   /// compaction of the index file): while there is one, the index is not
@@ -209,7 +271,36 @@ final class DiskStore extends CacheStore {
   static bool debugRetryOnNoPlatform = false;
 
   /// The directory of the store.
+  ///
+  /// When it opens, the store resolves this path ([resolvedPath]), and from
+  /// then on it makes the path of each file from the resolved one: a link on
+  /// the way to the directory that leads elsewhere later, or a change of the
+  /// current directory when the path is relative, does not move the store.
+  /// Before that, and when it could not make or resolve the directory, it makes
+  /// them from this path; so it does too when the resolved path has U+FFFD
+  /// (which Windows gives in place of a name that it cannot read), and such a
+  /// change then moves it. The names on the way (also those of the current
+  /// directory, when the path is relative) are to be UTF-8: with another name,
+  /// the store can wait for ever to open (and its clears and its close with
+  /// it), and a replacement of a cache over the store in `net_image` can stop
+  /// the isolate; so can, during a sign-out there with a cache that is closed
+  /// meanwhile, a cache that `net_image` is given, makes or first uses, when
+  /// the store is that of the closed one or of the new one.
   final Directory directory;
+
+  /// The path of [directory] as the store resolved it when it opened
+  /// (absolute, with links, `.` and `..` resolved; also when it could not
+  /// use the directory then, as another store held it), or null until it
+  /// has resolved it (before its first operation, for example) and when it
+  /// could not make or resolve the directory. Once set, it does not change:
+  /// also when a link on the way leads elsewhere later, and once the store
+  /// is closed. The store keeps its files there, unless it has U+FFFD (see
+  /// [directory]).
+  String? get resolvedPath => _resolvedPath;
+  String? _resolvedPath;
+
+  /// [resolvedPath] once set, unless it has U+FFFD (see [_root]).
+  String? _resolvedRoot;
 
   /// The most body files open at once.
   final int maxOpenFiles;
@@ -248,10 +339,143 @@ final class DiskStore extends CacheStore {
   RandomAccessFile? _lockHandle;
   String? _canonicalPath;
 
+  /// Whether the store could not open its directory: it works in memory
+  /// since it opened, or (without [fallbackToMemory]) its operations throw
+  /// what opening threw. [beforeClear] then deletes what earlier runs
+  /// stored there.
+  bool _directoryNotOpened = false;
+
+  /// The widest scope of a [beforeClear] that could not delete all that it
+  /// deletes, which [close] tries again; null when none is owed.
+  CacheClearScope? _clearOwed;
+
+  /// The widest scope of a [beforeClear] that could neither write anew nor
+  /// delete the index file of the version before (see
+  /// [_dropIndexOfVersionBefore]), which [close] tries to delete again;
+  /// null when none is owed.
+  CacheClearScope? _indexDropOwed;
+
+  /// The file that marks a removal of the cache that is not written yet
+  /// (see [beforeClear]): it holds the scope of that removal, and the next
+  /// start removes that scope again while it is there.
+  File get _markFile => File(_path('pending-clear'));
+
+  /// The scope that [_markFile] holds; null when there is none.
+  CacheClearScope? _marked;
+
+  /// Whether [_markFile] may go once the index is written and synced, and
+  /// no file of a partial body waits to be deleted again (see
+  /// [clearsDone]). A [beforeClear] unsets it.
+  bool _markMayGo = false;
+
+  /// The write or the delete of [_markFile] in progress: one at a time.
+  Future<void> _markWork = Future.value();
+
+  /// Whether a [clear] started, and the store has not emptied its entries
+  /// since (it failed): [_markFile] stays until it has. Not a [beforeClear]
+  /// of all alone: a removal of the cache for a sign-out (a `removeWhere`
+  /// with `forSignOut`) marks a removal of all too, and removes entries
+  /// one by one.
+  bool _clearPending = false;
+
+  /// The files of the entries of authorized requests that the store
+  /// dropped since a [beforeClear] and has not deleted yet (of all entries
+  /// after a [beforeClear] of all: a removal for a sign-out removes those
+  /// that it matched one by one, marked authorized or not), until
+  /// [clearsDone] tells of those that it could not delete; null when no
+  /// [beforeClear] came since.
+  Set<String>? _removedFiles;
+
+  /// The widest scope of the [beforeClear] calls since [_removedFiles]
+  /// began: that of what [clearsDone] tells (authorized again once a clear
+  /// emptied the entries).
+  CacheClearScope? _removedScope;
+
+  /// The deletion of [_sweepDirectory] in progress, if any.
+  Future<void>? _sweeping;
+
   /// The directories of the stores open in this isolate.
   static final _openDirectories = <String>{};
+
+  /// The deletions of [beforeClear] in progress in this isolate, by
+  /// directory: a store that opens a directory waits for its deletion.
+  static final _sweeps = <String, Completer<void>>{};
+
+  /// The directories of the stores of this isolate that are closing (their
+  /// [close], or that of their cache, started: see [closeStarted]), until
+  /// they release them: a store that opens one of them, or deletes what is
+  /// there ([_sweepDirectory]), waits for that first (see [_holderOf]).
+  static final _closingDirectories = <String, Completer<void>>{};
+
+  /// The mark of this store in [_closingDirectories], if any.
+  Completer<void>? _closingMark;
+
+  /// Whether the cache of this store started to close (see
+  /// [closeStarted]).
+  bool _cacheClosing = false;
+
+  /// Notes that the cache of this store started to close: a store of this
+  /// isolate that opens the directory from now on waits for the close of
+  /// this one, also while the cache still ends its own work before it calls
+  /// [close]. A store that is still opening notes it once it opened.
+  @override
+  void closeStarted() {
+    _cacheClosing = true;
+    _markClosing();
+  }
+
+  /// Notes that this store is closing (its [close], or that of its cache,
+  /// started), while it holds its directory (see [_closingDirectories]).
+  void _markClosing() {
+    final canonical = _canonicalPath;
+    if (canonical == null || _closingMark != null) return;
+    _closingMark = _closingDirectories[canonical] ??= Completer<void>();
+  }
+
+  /// Ends the mark of [_markClosing]: the directory was released, or the
+  /// close ended.
+  void _endClosingMark() {
+    final mark = _closingMark;
+    if (mark == null) return;
+    _closingMark = null;
+    _closingDirectories.removeWhere((_, closing) => identical(closing, mark));
+    if (!mark.isCompleted) mark.complete();
+  }
+
+  /// What a store of this isolate that takes [canonical] waits for first,
+  /// or null when there is nothing: the release by a store that is closing
+  /// it (see [_closingDirectories]), until [waited] reached 10 seconds (a
+  /// directory that such a store still holds then is one that another
+  /// store has: see [NetCacheStoreLockedException]); and, with [sweeps], a
+  /// deletion of [_sweepDirectory] there. The caller asks again after each
+  /// wait, and takes the directory in the same turn once there is nothing:
+  /// another store that waited too may have taken it meanwhile, and started
+  /// to close.
+  static Future<void>? _holderOf(
+    String canonical,
+    Stopwatch waited, {
+    required bool sweeps,
+  }) {
+    final closing = _closingDirectories[canonical];
+    final left = const Duration(seconds: 10) - waited.elapsed;
+    if (closing != null && left > Duration.zero) {
+      debugWaitsForClose?.call();
+      return closing.future.timeout(left, onTimeout: () {});
+    }
+    return sweeps ? _sweeps[canonical]?.future : null;
+  }
+
   RandomAccessFile? _journal;
   final _journalLock = _Lock();
+
+  /// Whether records were added to the index file since it was last
+  /// synced (see [_sync]), or put in place, or are being added. A flush
+  /// that the app calls ([flush], which a sign-out of the cache calls) and
+  /// [close] sync it then, once they added what waits: the removals of a
+  /// sign-out stay after a power loss. The flushes that the store starts
+  /// by itself do not: a sync for each response stored would make storing
+  /// slower.
+  bool _indexUnsynced = false;
   final _pendingRecords = <Uint8List>[];
   final _pendingTouches = <String, int>{};
   Timer? _flushTimer;
@@ -332,20 +556,43 @@ final class DiskStore extends CacheStore {
   /// then); see [isDiskAvailable].
   bool get isUsingMemoryFallback => _fallback != null;
 
-  /// Opens the store if needed, and returns whether it uses its directory
-  /// (false when it fell back to memory, see [fallbackToMemory]). Throws
-  /// what opening threw when the store does not fall back.
+  /// Whether the store opened its directory and still uses it, as far as
+  /// is known now: `getFile` writes its files in [transientDirectory] then
+  /// (not in a directory that the store could not open, which may be
+  /// another store's, or the app's).
+  @internal
+  bool get usesItsDirectory => !_directoryNotOpened && _fallback == null;
+
+  /// Opens the store if needed, and returns whether it uses its directory:
+  /// false when it could not open it (it works in memory, see
+  /// [fallbackToMemory], or, without that, its operations throw what
+  /// opening threw), and when it left it while it ran. Throws only a
+  /// [StateError], once the store is closed.
   Future<bool> isDiskAvailable() async {
-    await _ensureReady();
+    _checkOpen();
+    try {
+      await _ensureReady();
+    } on Object {
+      // Opening failed, and the store does not fall back to memory.
+      return false;
+    }
     return _fallback == null;
   }
 
   /// A directory for files that are not cache entries (for example
-  /// downloads that may not be stored). Emptied when the store opens.
+  /// downloads that may not be stored), in the directory where the store
+  /// keeps its files (see [directory]). Emptied when the store opens.
   Directory get transientDirectory => Directory(_path('files'));
 
-  String _path(String name) =>
-      '${directory.path}${Platform.pathSeparator}$name';
+  /// The path where the store keeps its files: the one that it resolved
+  /// when it opened, so that a link on the way, or the current directory,
+  /// that changes later does not move it (see [directory]). The path of
+  /// [directory] before that, when it could not make or resolve it, and
+  /// when the resolved path has U+FFFD, which Windows gives in place of a
+  /// name that it cannot read: that path may lead nowhere.
+  String get _root => _resolvedRoot ?? directory.path;
+
+  String _path(String name) => '$_root${Platform.pathSeparator}$name';
 
   String _dataPath(String fileName) =>
       '${_path('data')}${Platform.pathSeparator}$fileName';
@@ -603,21 +850,37 @@ final class DiskStore extends CacheStore {
   /// Works in memory from now on: a store of another process took the
   /// directory, or this one cannot record that the directory is its own.
   /// A write to the index file that is in progress (it holds the index
-  /// lock) still ends, into the file that this store had open; nothing
-  /// new is written after it.
+  /// lock) writes nothing once it comes to its bytes (see [_append]), unless
+  /// it began to write them before; nothing is written after it. [close]
+  /// waits until the index file is closed and the directory released.
   Future<void> _takenByAnotherStore(Object error, StackTrace stack) async {
     _fallBackToMemory(error, stack);
-    await _journalLock.run(() async {
-      await _journal?.close();
-      _journal = null;
-    });
-    await _releaseLock();
+    // Close waits for this and is not told its failure, which goes to the
+    // caller, as before.
+    final given = Completer<void>();
+    final before = _givingUp;
+    _givingUp = before == null
+        ? given.future
+        : before.then((_) => given.future);
+    try {
+      await _journalLock.run(() async {
+        await _journal?.close();
+        _journal = null;
+      });
+      await _releaseLock();
+    } finally {
+      given.complete();
+    }
   }
+
+  /// What [_takenByAnotherStore] still does (it closes the index file and
+  /// releases the directory), which [close] waits for. Never fails.
+  Future<void>? _givingUp;
 
   /// Does what the store does when it finds that a store of another
   /// process took its directory. For tests; not from a
   /// [debugBeforeFileOperation] hook of an operation under the index lock
-  /// (as in a clear), which it would wait for.
+  /// (as in a clear), which it, and a close, would wait for.
   @visibleForTesting
   Future<void> debugTakenByAnotherStore() => _takenByAnotherStore(
     NetCacheStoreLockedException(directory.path),
@@ -683,9 +946,10 @@ final class DiskStore extends CacheStore {
   /// The rule for the file `lock`: on Android, iOS, macOS and Linux a file
   /// lock belongs to the process, and closing any handle of the file in
   /// the process releases it, silently. So the file is opened only where
-  /// the lock is taken ([_open], [_restoreLock]), its handles are closed
-  /// only where the lock is given up ([_releaseLock]; or at once, for a
-  /// handle that did not get the lock), and nothing else opens it: not to
+  /// the lock is taken ([_open], [_restoreLock], [_sweepDirectory]), its
+  /// handles are closed only where the lock is given up ([_releaseLock],
+  /// the end of [_sweepDirectory]; or at once, for a handle that did not
+  /// get the lock), and nothing else opens it: not to
   /// read it, to take its length or to copy it. Who owns the directory is
   /// read from the file `owner` instead, and the code that lists and
   /// deletes files works in the directories below (`data`, `headers`,
@@ -705,11 +969,26 @@ final class DiskStore extends CacheStore {
     try {
       await directory.create(recursive: true);
       final canonical = await directory.resolveSymbolicLinks();
+      _resolvedPath = canonical;
+      if (!canonical.contains('\u{FFFD}')) _resolvedRoot = canonical;
+      // A store of this isolate that is closing holds it until it closed;
+      // a store that deletes what earlier runs stored there (one that
+      // could not open the directory) holds it for that time only.
+      final waited = Stopwatch()..start();
+      for (
+        Future<void>? holder;
+        (holder = _holderOf(canonical, waited, sweeps: true)) != null;
+      ) {
+        await holder;
+      }
       // File locks do not exclude a second store in the same process.
       if (!_openDirectories.add(canonical)) {
         throw NetCacheStoreLockedException(directory.path);
       }
       _canonicalPath = canonical;
+      // It, or its cache, started to close while it opened (see
+      // closeStarted).
+      if (_cacheClosing || _closing) _markClosing();
       final lockFile = File(_path('lock'));
       final handle = await lockFile.open(mode: FileMode.append);
       try {
@@ -719,18 +998,70 @@ final class DiskStore extends CacheStore {
         throw NetCacheStoreLockedException(directory.path, e);
       }
       _lockHandle = handle;
-      await _writeLockToken();
-      await Directory(_path('data')).create(recursive: true);
-      await Directory(_path('headers')).create(recursive: true);
-      await _emptyDirectory(Directory(_path('tmp')));
-      await _emptyDirectory(transientDirectory);
-      await _deleteIndexFilesOfEarlierRuns();
-      await _load();
-      await _loadPartials();
-      _journal = await _openIndexToAppend();
+      // A directory that no store used: not one whose folders hold what
+      // is not a store's, which an open would delete (see _foreignFolder).
+      if (!await _hasIndexFile()) {
+        if (await _foreignFolder() case (final what, final fix)?) {
+          throw NetCacheStoreException(
+            'The directory ${directory.path} has no index of a disk cache, '
+            'and $what: the store does not use the directory. Nothing there '
+            'was deleted. Give the store a directory of its own, or $fix',
+          );
+        }
+      }
+      // The index and the parts of interrupted downloads are read while
+      // the stages below run, and before the index is taken: reads only.
+      // What changes the directory runs as before, one stage after the
+      // other from the owner file on, so that an open that fails ends as
+      // before: with the error of the same stage, and nothing changed by
+      // the stages after it.
+      final readingIndex = _readIndex();
+      final readingPartials = _readPartials();
+      try {
+        await _writeLockToken();
+        await Directory(_path('data')).create(recursive: true);
+        await Directory(_path('headers')).create(recursive: true);
+        await _emptyLeftovers(Directory(_path('tmp')));
+        await _emptyLeftovers(transientDirectory);
+        await _deleteIndexFilesOfEarlierRuns();
+      } on Object {
+        // The lock is released once the reads have ended.
+        await readingIndex;
+        await readingPartials;
+        rethrow;
+      }
+      final partials = await readingPartials;
+      // _load comes after the deletion of the index files of earlier runs
+      // (a new index that it writes has a name of theirs), and once the
+      // parts are read: its reset deletes their files and forgets them.
+      final discarded = await _load(await readingIndex);
+      await _loadPartials(partials, discarded: discarded);
+      final clearedAgain = await _clearAgainIfMarked();
+      // Not an index file that cannot be relied on, or one of the version
+      // before (see _rewriteIndexOfVersionBefore): the next flush writes
+      // it anew, and opens it.
+      if (!_indexStale && _journal == null) {
+        _journal = await _openIndexToAppend();
+      }
+      if (clearedAgain case (final scope, final records)?) {
+        await _writeClearedAgain(scope, records);
+      }
       _background = _removeOrphans();
+      // Only once the store is open: a flush that started while it opened
+      // could write the index of a directory that the store then did not
+      // open (see _rewriteIndexOfVersionBefore).
+      if (_indexStale) _scheduleFlush();
     } on Object catch (error, stack) {
+      _flushTimer?.cancel();
+      _flushTimer = null;
+      _directoryNotOpened = true;
       await _releaseLock();
+      // What the reads took is not used: every operation throws, or the
+      // store works in memory.
+      _entries.clear();
+      _partials.clear();
+      _partialFiles.clear();
+      _partialBytes = 0;
       if (!fallbackToMemory) rethrow;
       final hint = error is NetCacheStoreLockedException && Platform.isWindows
           ? ' On Windows, a hot restart can leave the lock held by the old '
@@ -861,6 +1192,105 @@ final class DiskStore extends CacheStore {
     }
   }
 
+  /// After a fallback to memory: the file at [path] is deleted, and no
+  /// longer this store's to delete (a store that took the directory may
+  /// write one of that name), unless this store wrote it again while the
+  /// delete ran and asked for its delete again (see [_deleteOwn]).
+  void _deletedOwn(String path) {
+    if (_deleteQueue.contains(path) || _deferredDeletes.contains(path)) {
+      return;
+    }
+    _ownFiles?.remove(path);
+  }
+
+  /// The folders that the store empties when it opens, and the forms of
+  /// the names of the files that it keeps in each: those of the versions
+  /// of entries ([_versionName], with an extension in `data`), of partial
+  /// bodies and their metadata, of the files being written in `tmp`, and of
+  /// the files of `getFile` in `files` (the [transientDirectory]). The ids
+  /// in the names are those that `NetCache` gives (64 hex digits), or
+  /// HMACs of the ids with a cipher: a store used directly with other ids
+  /// has files of other names.
+  static final _ownNames = {
+    'data': RegExp(r'^[0-9a-f]{64}-[0-9a-z]+(?:\.[0-9A-Za-z]+)?$'),
+    'headers': RegExp(r'^[0-9a-f]{64}-[0-9a-z]+$'),
+    'partial': RegExp(r'^[0-9a-f]{64}(?:-[0-9a-z]+\.body|\.json(?:\.tmp)?)$'),
+    'tmp': RegExp(
+      r'^(?:[0-9]+-[0-9a-f]+\.part|[0-9a-f]{64}-[0-9a-z]+\.[0-9a-f]+\.headers)$',
+    ),
+    'files': RegExp(
+      r'^(?:[0-9a-f]{64}|[0-9a-f]{32})-[0-9a-z]+-[0-9a-z]+'
+      // With `.part` while it is being written.
+      r'(?:\.[0-9A-Za-z]+)?(?:\.part)?$',
+    ),
+  };
+
+  /// Whether the directory has an index file: a store used it. (Not a
+  /// folder of that name.)
+  Future<bool> _hasIndexFile() async =>
+      await FileSystemEntity.type(_path('index'), followLinks: false) ==
+      FileSystemEntityType.file;
+
+  /// What is wrong with an "index" that is not a file, or with the first of
+  /// the folders that the store empties when it opens ([_ownNames]) that
+  /// is not a folder, or that holds a folder or a file whose name is not
+  /// of the forms of the store's files (nor of those that a system writes
+  /// in the folders that it shows, see
+  /// [_isSystemFile]), with how many of them it holds and the name of one,
+  /// and what the app can do about it; null when there is none. A
+  /// directory that no store used (it has no index file) and has one is
+  /// not opened, and a sign-out deletes only the store's files there (see
+  /// [_deleteStoredFiles]): it may be a directory of the app, whose own
+  /// folders have these names. In one that a store used, the folders are
+  /// the store's.
+  Future<(String what, String fix)?> _foreignFolder() async {
+    // Called when no index file is there: an "index" that is not a file
+    // (a folder of the app, for example) is not the store's either.
+    if (await FileSystemEntity.type(_path('index'), followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return ('"index" in it is not a file', 'move "index" away');
+    }
+    for (final MapEntry(key: name, value: form) in _ownNames.entries) {
+      final path = _path(name);
+      final type = await FileSystemEntity.type(path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type != FileSystemEntityType.directory) {
+        return ('"$name" in it is not a folder', 'move "$name" away');
+      }
+      String? first;
+      var count = 0;
+      await for (final item in Directory(path).list(followLinks: false)) {
+        final itemName = item.path.substring(path.length + 1);
+        if (item is File &&
+            (form.hasMatch(itemName) || _isSystemFile(itemName))) {
+          continue;
+        }
+        first ??= itemName;
+        count++;
+      }
+      if (first != null) {
+        final items = count == 1 ? '1 item that is' : '$count items that are';
+        return (
+          'its folder "$name" holds $items not the cache\'s (such as '
+              '"$first")',
+          'empty the folder "$name"',
+        );
+      }
+    }
+    return null;
+  }
+
+  /// Whether [name] is that of a file that a system writes in the folders
+  /// that it shows (macOS: `.DS_Store`, and those whose names start with
+  /// `._`; Windows: `Thumbs.db`, `desktop.ini`): such a file does not make
+  /// a folder of the store another's (see [_foreignFolder]), and goes as
+  /// the other files there do.
+  static bool _isSystemFile(String name) =>
+      name == '.DS_Store' ||
+      name == 'Thumbs.db' ||
+      name == 'desktop.ini' ||
+      name.startsWith('._');
+
   /// Whether [path] is of a file whose name another store uses as well:
   /// the metadata file of a partial body (a body file may end in `.json`
   /// too, and is this store's own).
@@ -868,30 +1298,48 @@ final class DiskStore extends CacheStore {
       path.startsWith('${_path('partial')}${Platform.pathSeparator}') &&
       (path.endsWith('.json') || path.endsWith('.json.tmp'));
 
-  Future<void> _releaseLock() async {
-    for (final former in _formerLockHandles) {
+  /// Releases the directory: closes the lock file. Calls that come while
+  /// a release is in progress wait for it.
+  Future<void> _releaseLock() =>
+      _releasing ??= _releaseLockOnce().whenComplete(() => _releasing = null);
+
+  /// The release of the directory in progress (see [_releaseLock]).
+  Future<void>? _releasing;
+
+  Future<void> _releaseLockOnce() async {
+    final formers = [..._formerLockHandles];
+    _formerLockHandles.clear();
+    for (final former in formers) {
       try {
         await former.close();
       } on Object {
         // Ignore: the handle is being discarded.
       }
     }
-    _formerLockHandles.clear();
     final canonical = _canonicalPath;
     _canonicalPath = null;
-    if (canonical != null) _openDirectories.remove(canonical);
     final handle = _lockHandle;
     _lockHandle = null;
-    if (handle == null) return;
     try {
-      await handle.unlock();
-    } on Object {
-      // Closing releases the lock as well.
-    }
-    try {
-      await handle.close();
-    } on Object {
-      // Ignore: the handle is being discarded.
+      if (handle == null) return;
+      final hook = debugBeforeLockRelease;
+      if (hook != null) await hook();
+      try {
+        await handle.unlock();
+      } on Object {
+        // Closing releases the lock as well.
+      }
+      try {
+        await handle.close();
+      } on Object {
+        // Ignore: the handle is being discarded.
+      }
+    } finally {
+      // Only once the handle is closed: a store of this isolate that
+      // opened the directory while it was closing would have its lock
+      // released by that close (a lock belongs to the process).
+      if (canonical != null) _openDirectories.remove(canonical);
+      _endClosingMark();
     }
   }
 
@@ -908,6 +1356,17 @@ final class DiskStore extends CacheStore {
     }
     await dir.create(recursive: true);
     return emptied;
+  }
+
+  /// Empties [dir] of what earlier runs left there ([_emptyDirectory]):
+  /// nothing to do when it is there and empty, as it mostly is.
+  Future<void> _emptyLeftovers(Directory dir) async {
+    try {
+      if (await dir.list().isEmpty) return;
+    } on FileSystemException {
+      // Missing, or not a directory: as below.
+    }
+    await _emptyDirectory(dir);
   }
 
   /// How many files a clear could not delete: those in the directories of
@@ -933,17 +1392,26 @@ final class DiskStore extends CacheStore {
   /// number and no name (a clear goes on and returns, since no entry
   /// names them any more).
   Future<void> _reportLeftAfterClear(List<Directory> left) async {
-    final count = await _countLeftAfterClear(left);
+    await _retryLaterLeftByClear(left);
+    final count = await _countLeftAfterClear(const []);
     // Nothing is left.
     if (count == 0) return;
-    final error = NetCacheStoreException(
-      'After a clear, $count files of the disk cache in ${directory.path} '
-      'could not be deleted. No entry names them any more. Those that '
-      'are not parts of interrupted downloads are deleted when the store '
-      'is opened next. The store tries again to delete the parts of '
-      'interrupted downloads when the app calls flush, at a sign-out and '
-      'when it closes; while one is left, the next start of the app may '
-      'continue that download',
+    final message =
+        'After a clear, $count files of the disk cache in ${directory.path} '
+        'could not be deleted. No entry names them any more. The store '
+        'tries again to delete them when the app calls flush, at a '
+        'sign-out, when it closes, and up to 16 at a time at the flushes '
+        'that it starts by itself (not the metadata file of a part). Those '
+        'that are not parts of interrupted downloads and are still there '
+        'are deleted when the store is opened next; while a part is left, '
+        'the next start of the app may continue that download';
+    // Not complete: a part that is left may be continued, for the next
+    // user too; the files that no entry names are not returned, and stay
+    // on the disk until a delete tried again works, at the latest until
+    // the next start.
+    final error = NetCacheStoreException.incompleteClear(
+      message,
+      CacheClearScope.all,
     );
     logMessage(
       enabled: logLevel,
@@ -954,6 +1422,33 @@ final class DiskStore extends CacheStore {
       time: DateTime.now(),
     );
     _report(error, StackTrace.current);
+  }
+
+  /// Puts the files that a clear left in the directories of [left], which
+  /// it could not empty, with the deletes to try again (see
+  /// [_retryPendingDeletes]): once the empty index is written, no entry
+  /// names them, and they are deleted while the store runs, and not just
+  /// when it is opened next. Not a file that an entry names, nor one of a
+  /// version being stored: a clear that waited for its directory to be
+  /// restored can empty it after a later clear ended, and the versions
+  /// stored meanwhile are indexed.
+  Future<void> _retryLaterLeftByClear(List<Directory> left) async {
+    for (final dir in left) {
+      final data = dir.path == _path('data');
+      try {
+        await for (final item in dir.list()) {
+          if (item is! File) continue;
+          final name = item.uri.pathSegments.last;
+          if (_isCommitting(item.path) ||
+              (data ? _isBodyFile(name) : _isHeadersFile(name))) {
+            continue;
+          }
+          _pendingDeletes.add(item.path);
+        }
+      } on FileSystemException {
+        // Not listed: deleted when the store is opened next.
+      }
+    }
   }
 
   /// What a clear that could not write its empty index tells of the files
@@ -976,9 +1471,12 @@ final class DiskStore extends CacheStore {
     );
   }
 
-  Future<void> _load() async {
+  /// Reads the index file and parses it (into [_entries], or, for a large
+  /// one, in another isolate), for [_load]: returns what it found, or the
+  /// error that it met. Changes nothing in the directory, and never
+  /// throws.
+  Future<_IndexRead> _readIndex() async {
     final file = File(_path('index'));
-    final _IndexData data;
     try {
       final size = await file.length();
       _IndexData? parsed;
@@ -1017,29 +1515,50 @@ final class DiskStore extends CacheStore {
         parsed = replay.result();
         endSlice(watch);
       }
-      data = parsed;
-    } on PathNotFoundException {
-      await _reset();
-      return;
-    } on FileSystemException catch (e, s) {
-      _report(
-        NetCacheStoreCorruptedException('The cache index could not be read', e),
-        s,
-      );
-      await _reset();
-      return;
-    } on FormatException catch (e, s) {
-      _report(
-        NetCacheStoreCorruptedException('The cache index is not valid', e),
-        s,
-      );
-      await _reset();
-      return;
+      return (data: parsed, failure: null);
+    } on Object catch (error, stack) {
+      return (data: null, failure: (error, stack));
     }
+  }
+
+  /// Takes the index that [_readIndex] [read], and returns whether it
+  /// discarded it ([_reset], which deletes every stored file and part):
+  /// when it is missing, cannot be read, is not valid, or is of another
+  /// format. Tells of damaged or undecryptable records, and writes the
+  /// index anew when it is damaged, incomplete or of the version before.
+  Future<bool> _load(_IndexRead read) async {
+    if (read.failure case (final error, final stack)?) {
+      switch (error) {
+        case PathNotFoundException():
+          break;
+        case FileSystemException():
+          _report(
+            NetCacheStoreCorruptedException(
+              'The cache index could not be read',
+              error,
+            ),
+            stack,
+          );
+        case FormatException():
+          _report(
+            NetCacheStoreCorruptedException(
+              'The cache index is not valid',
+              error,
+            ),
+            stack,
+          );
+        default:
+          // Where it was met.
+          Error.throwWithStackTrace(error, stack);
+      }
+      await _reset();
+      return true;
+    }
+    final data = read.data!;
     if (!data.valid) {
       // Empty, or another format or version: discard the old cache.
       await _reset();
-      return;
+      return true;
     }
     if (data.packed != null) {
       final watch = Stopwatch()..start();
@@ -1062,7 +1581,42 @@ final class DiskStore extends CacheStore {
         StackTrace.current,
       );
     }
-    if (damaged > 0 || !data.complete) await _rewriteIndex();
+    if (data.migrated) {
+      await _rewriteIndexOfVersionBefore();
+    } else if (damaged > 0 || !data.complete) {
+      await _rewriteIndex();
+    }
+    return false;
+  }
+
+  /// Writes anew, in the form of this version, the index file of the
+  /// version before that [_readIndex] read (see [_formatVersionBefore]), whose
+  /// Vary values are the values themselves. No record is ever added to
+  /// that file: a store that read it then would take the hashes that
+  /// those records hold for values, and hash them again. When it cannot
+  /// be written now, the store opens all the same and adds nothing to it
+  /// until a flush has written it anew (see [_indexStale]); if the app
+  /// ends before, the next start reads the file of the version before
+  /// again.
+  Future<void> _rewriteIndexOfVersionBefore() async {
+    try {
+      await _rewriteIndex();
+    } on FileSystemException catch (error, stack) {
+      _indexOfVersionBefore = true;
+      // The flush that writes it anew is scheduled once the store is
+      // open (see _open), not now: the directory may yet not be opened.
+      _markIndexStale(schedule: false);
+      _report(
+        NetCacheStoreException(
+          'The index of the disk cache in ${directory.path} is of an '
+          'earlier version, and could not be written in the form of this '
+          'version: nothing is added to the index file until it can be, and '
+          'the store tries again at each flush',
+          error,
+        ),
+        stack,
+      );
+    }
   }
 
   /// Whether [object] can be sent to another isolate.
@@ -1107,6 +1661,14 @@ final class DiskStore extends CacheStore {
   @internal
   @visibleForTesting
   static Future<void> Function(String path)? debugBeforeIndexAppend;
+
+  /// Awaited by a flush right before it waits for the lock under which it
+  /// adds what waits to the index file, for tests: a flush that holds the
+  /// lock (see [debugBeforeIndexAppend]) goes first, and so does one that
+  /// takes the lock meanwhile.
+  @internal
+  @visibleForTesting
+  static Future<void> Function()? debugFlushWaitsForIndexLock;
 
   /// Awaited before the store closes the handle that it added records to
   /// the index file with, for tests: throwing a [FileSystemException]
@@ -1199,6 +1761,15 @@ final class DiskStore extends CacheStore {
     }
 
     _entries.clear();
+    // The removal of a clear is in memory now; it tells of the files that
+    // it leaves itself.
+    _clearPending = false;
+    _removedFiles?.clear();
+    // What is dropped from now on is no longer of that removal of all (a
+    // removal for a sign-out that runs ends once a clear worked).
+    if (_removedScope == CacheClearScope.all) {
+      _removedScope = CacheClearScope.authorized;
+    }
     _replacedFiles.clear();
     _deleteQueue.clear();
     await _deleting;
@@ -1239,6 +1810,7 @@ final class DiskStore extends CacheStore {
     await Directory(_path('tmp')).create(recursive: true);
     _partials.clear();
     _partialFiles.clear();
+    _partsLeft.clear();
     _partialBytes = 0;
     // Except the bodies that writers append to.
     final active = {..._partialWriters.values};
@@ -1274,7 +1846,7 @@ final class DiskStore extends CacheStore {
   /// [_newIndexFile]; `index.tmp` and `index.restored` of 0.1.0).
   Future<void> _deleteIndexFilesOfEarlierRuns() async {
     final pattern = RegExp(r'^index\.(?:[0-9a-f]+\.tmp|tmp|restored)$');
-    await for (final item in directory.list()) {
+    await for (final item in Directory(_root).list()) {
       if (item is File && pattern.hasMatch(item.uri.pathSegments.last)) {
         await _deleteNow(item.path);
       }
@@ -1300,23 +1872,91 @@ final class DiskStore extends CacheStore {
       await _deleteNow(tmp.path);
       rethrow;
     }
-    if (refused) await _deleteNow(tmp.path);
+    if (refused) {
+      await _deleteNow(tmp.path);
+    } else {
+      // Synced before it was put in place.
+      _indexUnsynced = false;
+      _indexOfVersionBefore = false;
+    }
     return !refused;
   }
 
   /// Replaces the index file with [records], atomically, by renaming the
-  /// file that they are written to.
+  /// file that they are written to, once that file is synced (see
+  /// [_sync]).
   Future<void> _replaceIndex(List<Uint8List> records) async {
     final tmp = _newIndexFile();
     final sink = openFileSink(tmp);
-    records.forEach(sink.add);
+    var length = 0;
+    for (final record in records) {
+      sink.add(record);
+      length += record.length;
+    }
     try {
       await closeFileSink(sink);
+      final handle = await _openNewIndexAgain(tmp, length);
+      try {
+        await _sync(handle);
+      } finally {
+        await _closeQuietly(handle);
+      }
     } on Object {
       await _deleteNow(tmp.path);
       rethrow;
     }
     await _installIndex(tmp);
+  }
+
+  /// Opens [file], a new index file that a sink wrote [length] bytes to
+  /// and closed, again: to sync it, and to add to it. Throws a
+  /// [PathNotFoundException] when the file is gone: when its directory
+  /// was deleted, or deleted and made again, in between (the open then
+  /// made an empty file, which the caller deletes with the name).
+  Future<RandomAccessFile> _openNewIndexAgain(File file, int length) async {
+    final handle = await file.open(mode: FileMode.append);
+    int found;
+    try {
+      found = await handle.length();
+    } on Object {
+      await _closeQuietly(handle);
+      rethrow;
+    }
+    if (found == length) return handle;
+    await _closeQuietly(handle);
+    throw PathNotFoundException(
+      file.path,
+      const OSError('The new index file was deleted'),
+      'Cannot sync the new index file',
+    );
+  }
+
+  /// Closes [handle] of a new index file. A failure is ignored: the file
+  /// is deleted, or the failure that the caller tells came first; a
+  /// rename that follows fails on Windows when the file is still open.
+  Future<void> _closeQuietly(RandomAccessFile handle) async {
+    try {
+      await handle.close();
+    } on Object {
+      // See above.
+    }
+  }
+
+  /// Syncs the file of [handle] (the index file, or a new one) to the
+  /// disk: what was written to it is kept after a power loss. Not on
+  /// macOS and iOS, where Dart syncs with `fsync` and not `F_FULLFSYNC`:
+  /// the disk may still hold the bytes in its cache, and lose them. Nor
+  /// the name of a new index file that a rename put in place: the
+  /// directory is not synced (Dart cannot open a directory as a file),
+  /// so the index from before can come back after a power loss.
+  ///
+  /// Only where a sign-out, or the app, needs what was written to stay
+  /// (see [_indexUnsynced]): not in the flushes that the store starts by
+  /// itself after each change. Not tried again after a failure: the bytes
+  /// may then be lost although a second attempt reports none.
+  Future<void> _sync(RandomAccessFile handle) async {
+    await debugBeforeFileOperation?.call('sync', handle.path);
+    await handle.flush();
   }
 
   /// Rewrites the index with one record per entry, at once: while the
@@ -1353,7 +1993,15 @@ final class DiskStore extends CacheStore {
   ) async {
     final builder = BytesBuilder(copy: false);
     records.forEach(builder.add);
+    // From the first byte on: what this adds may not be on the disk until
+    // it is synced, and the mark of a removal does not go while it is
+    // written (see _unmarkIfDone), when the records of that removal are no
+    // longer among those that wait.
+    _indexUnsynced = true;
     await debugBeforeIndexAppend?.call(journal.path);
+    // A store that gave up the directory meanwhile writes nothing there:
+    // it may be another store's now.
+    if (_fallback != null) return;
     final bytes = builder.takeBytes();
     final part = debugAppendOnly;
     if (part != null) {
@@ -1370,8 +2018,45 @@ final class DiskStore extends CacheStore {
     if (_flushTimer != null || _closed) return;
     _flushTimer = Timer(_flushDelayNow, () {
       _flushTimer = null;
-      _flushPending().catchError(_reportFlushFailure);
+      final flushing = _flushPending(ownAfter: _rewritesFailed)
+          .catchError(_reportFlushFailure);
+      _retryingSome ??= flushing
+          .then((_) => _retrySomePendingDeletes())
+          .whenComplete(() => _retryingSome = null);
     });
+  }
+
+  /// The deletes that a flush that the store started by itself tries again
+  /// (see [_retrySomePendingDeletes]): [close] waits for them.
+  Future<void>? _retryingSome;
+
+  /// Tries again up to [_deleteBatch] of the deletes that failed, after a
+  /// flush that the store started by itself, and puts them at the end of
+  /// the list: the next such flush tries the others first. A delete that
+  /// fails on Windows waits for its retries, about 0.4 s, so not all of
+  /// them: [flush] and [close] try them all.
+  Future<void> _retrySomePendingDeletes() async {
+    if (_closing ||
+        _closed ||
+        _fallback != null ||
+        _directoryNotOpened ||
+        _directoriesGone ||
+        _restoring != null) {
+      return;
+    }
+    final some = _pendingDeletes.take(_deleteBatch).toList();
+    for (final path in some) {
+      _pendingDeletes
+        ..remove(path)
+        ..add(path);
+    }
+    await Future.wait([
+      for (final path in some)
+        // Not when it was deleted, or written again, meanwhile; nor the
+        // metadata file of a part, whose name a part stored again uses.
+        if (_pendingDeletes.contains(path) && !_isFixedName(path))
+          _delete(File(path), again: true).catchError(_report),
+    ]);
   }
 
   /// When the store flushes by itself after a change: after [flushDelay],
@@ -1419,8 +2104,11 @@ final class DiskStore extends CacheStore {
   /// Sets the interval of the store's own flushes (null: [flushDelay]). A
   /// flush that waits (after a change during the attempt that just ended)
   /// waits the new interval. A flush whose timer had already run out, and
-  /// that still waits for [_ownsDirectory] when an attempt fails, is not
-  /// held back: it makes one more attempt at once, without the interval.
+  /// that still waits for [_ownsDirectory] when an attempt fails: when the
+  /// attempt was one to write the index anew, it makes none at once, and
+  /// leaves it to the flush after the new interval (see [_flushPending]);
+  /// when the directory could not be checked, it is not held back, and
+  /// checks once more at once.
   void _setStaleIndexRetry(Duration? delay) {
     _staleIndexRetryDelay = delay;
     if (_flushTimer == null) return;
@@ -1463,13 +2151,17 @@ final class DiskStore extends CacheStore {
       // still to be written anew (a clear that failed before it emptied
       // anything stops what is in progress, and marks nothing): the store
       // tries again as after an attempt that failed.
-      if (_indexStale && _fallback == null) _flushAgainLater();
+      if (_indexStale && _fallback == null) {
+        _rewritesFailed++;
+        _flushAgainLater();
+      }
     } on Object catch (error, stack) {
       final failure = _staleIndexFailure = NetCacheStoreException(
         'The index of the disk cache in ${directory.path} could not be '
-        'written again after a clear or a write to it that failed, or '
-        'after it could not be opened to add to it: nothing is added to '
-        'the index file until it can be',
+        'written again after a clear or a write to it that failed, after '
+        'it could not be opened to add to it, or after the store found it '
+        'in the form of an earlier version: nothing is added to the index '
+        'file until it can be',
         error,
       );
       if (!_staleIndexLogged) {
@@ -1485,6 +2177,7 @@ final class DiskStore extends CacheStore {
           stackTrace: stack,
         );
       }
+      _rewritesFailed++;
       _flushAgainLater();
       Error.throwWithStackTrace(failure, stack);
     } finally {
@@ -1492,7 +2185,28 @@ final class DiskStore extends CacheStore {
     }
   }();
 
-  Future<void> _flushPending() async {
+  /// Writes what waits to the index file. With [sync], syncs the file
+  /// afterwards when anything was added to it since its last sync (see
+  /// [_indexUnsynced]); a sync that fails is a failure of the write.
+  ///
+  /// [ownAfter] is given by a flush that the store started by itself (its
+  /// timer): [_rewritesFailed] when it started. When an attempt to write
+  /// the index anew failed since, that failure set the next attempt after
+  /// an interval: this flush makes no attempt then, and only deletes the
+  /// files of the versions replaced so far, as a flush whose attempt
+  /// failed does. Each failure is one attempt, and widens the interval
+  /// once. Without [compact], it starts no compaction (see
+  /// [_flushRestoring]).
+  Future<void> _flushPending({
+    bool sync = false,
+    int? ownAfter,
+    bool compact = true,
+  }) async {
+    // A store that could not open its directory writes nothing to it, at
+    // close too: the index there may be another store's now, and what it
+    // read of it before it failed may be what a sign-out removed since
+    // (see _open and beforeClear).
+    if (_directoryNotOpened) return;
     // Not to the index of a store of another process (see _ownsDirectory),
     // and no compaction, which only a flush starts: the next operation
     // restores the directory, and writes the index from the entries.
@@ -1518,6 +2232,13 @@ final class DiskStore extends CacheStore {
     // An index file that cannot be relied on is written anew first:
     // nothing is appended to it (see _indexStale).
     if (_indexStale && _fallback == null && !_closed) {
+      if (ownAfter != null && ownAfter != _rewritesFailed) {
+        _deleteReplacedFiles();
+        // (After the longest interval, none waits: this flush came from a
+        // change, which starts the next one.)
+        _scheduleFlush();
+        return;
+      }
       try {
         await _replaceStaleIndex();
       } on Object {
@@ -1527,6 +2248,8 @@ final class DiskStore extends CacheStore {
         rethrow;
       }
     }
+    final beforeLock = debugFlushWaitsForIndexLock;
+    if (beforeLock != null) await beforeLock();
     await _journalLock.run(() async {
       final journal = _journal;
       if (journal == null || _fallback != null) return;
@@ -1550,6 +2273,18 @@ final class DiskStore extends CacheStore {
             await _abandonIndexFile(journal);
             rethrow;
           }
+        }
+        if (sync && _indexUnsynced) {
+          try {
+            await _sync(journal);
+          } on Object {
+            // What was added may not be on the disk, and a sync of the
+            // same file that worked later would not tell whether it is:
+            // the index is written anew, as after a failed write.
+            await _abandonIndexFile(journal);
+            rethrow;
+          }
+          _indexUnsynced = false;
         }
       } finally {
         // Also when the records could not be written (a full disk): the
@@ -1580,7 +2315,8 @@ final class DiskStore extends CacheStore {
     // index is only marked under the index lock, with an advance of the
     // generation (see _markIndexStale), which stops a compaction that
     // began before the mark.
-    if (_compaction == null &&
+    if (compact &&
+        _compaction == null &&
         !_closed &&
         !_indexStale &&
         _fallback == null &&
@@ -1618,12 +2354,13 @@ final class DiskStore extends CacheStore {
 
   /// Marks the index file as one that cannot be relied on (see
   /// [_indexStale]), and has the store flush by itself, which writes the
-  /// index anew: also when nothing changes the store afterwards. A
+  /// index anew: also when nothing changes the store afterwards (unless
+  /// not to [schedule] it: the caller does, later). A
   /// compaction in progress stops, however the file came to be marked: it
   /// began from the entries of before, and would put them in place of the
   /// index written anew, without what the records dropped since say (see
   /// [_takeEntriesForNewIndex]).
-  void _markIndexStale() {
+  void _markIndexStale({bool schedule = true}) {
     // Newly marked: the attempts start after the usual interval, also
     // when flushes that could not tell whose the directory is had widened
     // it (see _flushAgainLater). Not when the index is marked already:
@@ -1634,7 +2371,7 @@ final class DiskStore extends CacheStore {
     _indexStale = true;
     _indexMarks++;
     _generation++;
-    _scheduleFlush();
+    if (schedule) _scheduleFlush();
   }
 
   /// After a write to the index file failed: the file lacks the records
@@ -1728,8 +2465,14 @@ final class DiskStore extends CacheStore {
     // Closed below, or in the finally block when the compaction stops.
     // ignore: close_sinks
     IOSink? sink;
+    // The new file, open again to add what was added to the index file
+    // meanwhile, and to sync it; closed as the sink above.
+    RandomAccessFile? handle;
     try {
-      sink = openFileSink(tmp)..add(_headerRecord(cipher?.id));
+      final header = _headerRecord(cipher?.id);
+      sink = openFileSink(tmp)..add(header);
+      // What the sink got, to tell the file when it is opened again.
+      var length = header.length;
       // The records are written into chunks, so that a step allocates one
       // buffer instead of an object per entry.
       const chunkBytes = 64 * 1024;
@@ -1743,6 +2486,7 @@ final class DiskStore extends CacheStore {
         final needed = sealed?.length ?? _entries.putFrameBytes(snapshot[i]);
         if (used + needed > chunk.length) {
           if (used > 0) sink.add(Uint8List.sublistView(chunk, 0, used));
+          length += used;
           chunk = Uint8List(max(chunkBytes, needed));
           used = 0;
         }
@@ -1763,7 +2507,33 @@ final class DiskStore extends CacheStore {
         }
       }
       if (used > 0) sink.add(Uint8List.sublistView(chunk, 0, used));
+      length += used;
       endSlice(watch);
+      // The entries are written, and synced (see _sync), before the index
+      // lock is taken: the sync of a large file can take long, and the
+      // flushes wait for that lock, those of a sign-out too. What was
+      // added to the index file meanwhile is written and synced under the
+      // lock, below.
+      final written = sink;
+      sink = null;
+      try {
+        await closeFileSink(written);
+      } on Object {
+        // Not written whole (a full disk, for example): not left behind.
+        await _deleteNow(tmp.path);
+        rethrow;
+      }
+      try {
+        handle = await _openNewIndexAgain(tmp, length);
+      } on Object {
+        await _deleteNow(tmp.path);
+        rethrow;
+      }
+      // From here on, deleted in the finally block when it is not put in
+      // place.
+      if (generation != _generation) return;
+      await _sync(handle);
+      if (generation != _generation) return;
       await _journalLock.run(() async {
         if (generation != _generation) return;
         // An attempt to write a marked index anew puts no file in place
@@ -1782,15 +2552,20 @@ final class DiskStore extends CacheStore {
         // file is the stale one, which has none (and stays stale until
         // this ends: nothing else writes it meanwhile).
         if (!stale && _journal == null) return;
-        final done = sink!;
-        sink = null;
         // Nothing was appended to a stale file meanwhile.
         final added = tail ?? const <Uint8List>[];
-        added.forEach(done.add);
+        final done = handle!;
+        if (added.isNotEmpty) {
+          final builder = BytesBuilder(copy: false);
+          added.forEach(builder.add);
+          // A failure: the file is deleted in the finally block.
+          await done.writeFrom(builder.takeBytes());
+          await _sync(done);
+        }
+        handle = null;
         try {
-          await closeFileSink(done);
+          await done.close();
         } on Object {
-          // Not written whole (a full disk, for example): not left behind.
           await _deleteNow(tmp.path);
           rethrow;
         }
@@ -1833,9 +2608,15 @@ final class DiskStore extends CacheStore {
       // generation all the same.)
       if (_entries.clears == pinnedAt) _entries.pins--;
       final open = sink;
-      if (open != null) {
+      final file = handle;
+      if (open != null || file != null) {
         try {
-          await open.close();
+          await open?.close();
+        } on Object {
+          // Discarded below.
+        }
+        try {
+          await file?.close();
         } on Object {
           // Discarded below.
         }
@@ -1845,31 +2626,40 @@ final class DiskStore extends CacheStore {
   }
 
   /// Deletes body files that no entry refers to (left by a crash or by a
-  /// failed delete), in small steps.
+  /// failed delete), in small steps. Stops, with nothing told, when the
+  /// store is emptied, falls back to memory, finds its index file
+  /// unreliable or closes meanwhile (see [_orphansStopped]): a clear
+  /// empties the directories itself (and a listing in progress may find
+  /// them gone), and after a fallback the directory may be another
+  /// store's. The next start of the store deletes what is left.
   Future<void> _removeOrphans() async {
+    final generation = _generation;
     try {
       if (cipher != null) return await _removeEncryptedOrphans();
       var count = 0;
-      await for (final item in Directory(_path('data')).list()) {
-        if (_closed) return;
-        if (item is! File) continue;
-        final name = item.uri.pathSegments.last;
-        if (_isBodyFile(name) || _committing.contains(name)) continue;
-        await _delete(item);
-        if (++count % 50 == 0) await afterEventLoop();
-      }
-      await for (final item in Directory(_path('headers')).list()) {
-        if (_closed) return;
-        if (item is! File) continue;
-        final name = item.uri.pathSegments.last;
-        if (_isHeadersFile(name) || _committing.contains(name)) continue;
-        await _delete(item);
-        if (++count % 50 == 0) await afterEventLoop();
+      for (final dir in ['data', 'headers']) {
+        await for (final item in Directory(_path(dir)).list()) {
+          if (_orphansStopped(generation)) return;
+          if (item is! File) continue;
+          final name = item.uri.pathSegments.last;
+          final named = dir == 'data'
+              ? _isBodyFile(name)
+              : _isHeadersFile(name);
+          if (named || _committing.contains(name)) continue;
+          await _delete(item);
+          if (++count % 50 == 0) await afterEventLoop();
+        }
       }
     } on Object catch (error, stack) {
+      if (_orphansStopped(generation)) return;
       _report(error, stack);
     }
   }
+
+  /// Whether the deletion of the files that no entry refers to, which
+  /// began at [generation], stops (see [_removeOrphans]).
+  bool _orphansStopped(int generation) =>
+      _closed || _fallback != null || generation != _generation;
 
   /// Deletes the files that no entry refers to, for a store with a
   /// [cipher], whose file names do not tell the ids: lists the files,
@@ -1883,7 +2673,7 @@ final class DiskStore extends CacheStore {
       final candidates = <String>{};
       for (final dir in [_path('data'), _path('headers')]) {
         await for (final item in Directory(dir).list()) {
-          if (_closed) return;
+          if (_orphansStopped(generation)) return;
           if (item is File) candidates.add(item.path);
         }
       }
@@ -1920,7 +2710,7 @@ final class DiskStore extends CacheStore {
       }
       var count = 0;
       for (final path in candidates) {
-        if (_closed || generation != _generation) return;
+        if (_orphansStopped(generation)) return;
         final name = File(path).uri.pathSegments.last;
         if (written.contains(name) || _committing.contains(name)) continue;
         await _delete(File(path));
@@ -1956,11 +2746,16 @@ final class DiskStore extends CacheStore {
   /// Whether [name] is the headers file of an entry.
   bool _isHeadersFile(String name) => _entryNamed(name) != null;
 
-  /// Deletes [file], unless a read uses it or the index file still names
-  /// it. With [summarized], the caller tells the deletes that failed in
-  /// one report (see [_reportLeftAfterClear]): each one is logged for
-  /// debugging only.
-  Future<void> _delete(File file, {bool summarized = false}) async {
+  /// Deletes [file], unless a read uses it ([inUse]: also then) or the
+  /// index file still names it. With [summarized], the caller tells the
+  /// deletes that failed in one report (see [_reportLeftAfterClear]), and
+  /// each one is logged at the debug level.
+  Future<void> _delete(
+    File file, {
+    bool summarized = false,
+    bool inUse = false,
+    bool again = false,
+  }) async {
     // After a fallback to memory, the directory may be another store's:
     // only the store's own files are deleted. (A second defence: what is
     // deleted after a fallback is chosen by _deleteOwn and by the list
@@ -1968,7 +2763,7 @@ final class DiskStore extends CacheStore {
     if (_fallback != null && !(_ownFiles?.contains(file.path) ?? false)) {
       return;
     }
-    if (_pins.containsKey(file.path)) {
+    if (!inUse && _pins.containsKey(file.path)) {
       // Deleted when the reads that use it end.
       _deferredDeletes.add(file.path);
       return;
@@ -1978,15 +2773,22 @@ final class DiskStore extends CacheStore {
     try {
       await _retry('delete', file.path, file.delete);
       _pendingDeletes.remove(file.path);
-      _ownFiles?.remove(file.path);
+      _removedFiles?.remove(file.path);
+      _deletedOwn(file.path);
     } on PathNotFoundException catch (error, stack) {
       _pendingDeletes.remove(file.path);
-      _ownFiles?.remove(file.path);
+      _removedFiles?.remove(file.path);
+      _deletedOwn(file.path);
       _logDelete(file.path, error, stack);
     } on FileSystemException catch (error, stack) {
-      // After a fallback to memory it is not tried again (the store no
-      // longer flushes). Before, it is, since the file may be in use (for
-      // example by antivirus software on Windows): logged the first time.
+      // Tried again, and taken off the list meanwhile (by a clear, or a
+      // write of the same name): not put back.
+      if (again && !_pendingDeletes.contains(file.path)) return;
+      // After a fallback to memory, an own file stays in _ownFiles, and
+      // is tried again at a flush, a removal and the close (see
+      // _retryOwnFiles, which tells their number). Before, it is tried
+      // again too, since the file may be in use (for example by antivirus
+      // software on Windows): logged the first time.
       if (_fallback != null || _pendingDeletes.add(file.path)) {
         _logDelete(file.path, error, stack, summarized: summarized);
       }
@@ -2037,12 +2839,17 @@ final class DiskStore extends CacheStore {
   /// Completes when the batch of deletes in progress is done.
   Completer<void>? _batchDone;
 
+  /// The batches of [_runDeletes] started, and those that ended.
+  int _batchesStarted = 0;
+  int _batchesEnded = 0;
+
   Future<void> _runDeletes() async {
     try {
       while (_deleteQueue.isNotEmpty) {
         final batch = _deleteQueue.take(_deleteBatch).toList();
         _deleteQueue.removeAll(batch);
         final done = _batchDone = Completer<void>();
+        _batchesStarted++;
         try {
           await Future.wait([
             for (final path in batch)
@@ -2050,12 +2857,31 @@ final class DiskStore extends CacheStore {
           ]);
         } finally {
           batch.forEach(_deletingNow.remove);
+          _batchesEnded++;
           done.complete();
         }
       }
     } finally {
       _batchDone = null;
       _deleting = null;
+    }
+  }
+
+  /// Waits for the deletes in the background that are queued or in
+  /// progress now, not for those queued later ([_deleting] goes on until
+  /// the queue is empty, which removals that go on, as those of a trim,
+  /// may keep from happening). The queue goes in the order it was filled,
+  /// a batch at a time: what it holds now is in the batches up to the
+  /// last one counted here.
+  Future<void> _deletesQueuedNow() async {
+    final last =
+        _batchesStarted +
+        (_deleteQueue.length + _deleteBatch - 1) ~/ _deleteBatch;
+    while (_batchesEnded < last) {
+      // None in progress: the queue is empty.
+      final done = _batchDone;
+      if (done == null) return;
+      await done.future;
     }
   }
 
@@ -2069,8 +2895,16 @@ final class DiskStore extends CacheStore {
   }
 
   Future<void> _retryPendingDeletes() async {
-    for (final path in _pendingDeletes.toList()) {
-      await _delete(File(path));
+    // Several at a time, as in the background (see _runDeletes): a delete
+    // that fails on Windows waits for its retries, about 0.4 s.
+    final paths = _pendingDeletes.toList();
+    for (var i = 0; i < paths.length; i += _deleteBatch) {
+      await Future.wait([
+        for (final path in paths.skip(i).take(_deleteBatch))
+          // Not when it was deleted, or written again, meanwhile.
+          if (_pendingDeletes.contains(path))
+            _delete(File(path), again: true).catchError(_report),
+      ]);
     }
   }
 
@@ -2085,9 +2919,19 @@ final class DiskStore extends CacheStore {
   }
 
   Future<void> _drop(String id) async {
+    final removed = _removedFiles;
+    final all = _removedScope == CacheClearScope.all;
+    final pos = removed == null || all ? null : _entries.find(id);
+    final recorded =
+        removed != null && (all || (pos != null && _entries.authorizedAt(pos)));
     final files = _unindex(id);
     if (files == null) return;
     _record(_sealed(_deletePayload(id)));
+    if (recorded) {
+      removed
+        ..add(files.$1.path)
+        ..add(files.$2.path);
+    }
     _deleteLater(files.$1);
     _deleteLater(files.$2);
     // Also the files of the versions before, which stay until the index
@@ -2165,10 +3009,13 @@ final class DiskStore extends CacheStore {
     return out;
   }
 
-  /// Reads the entries from the packed index, without building them.
+  /// Reads the entries from the packed index, without building them. A
+  /// store that could not open its directory and throws (without
+  /// [fallbackToMemory]) returns none: it keeps none (see
+  /// [_keepsNothing]).
   @override
   Future<List<String>> findIds(bool Function(EntrySummary entry) test) async {
-    await _ensureReady();
+    if (await _keepsNothing()) return const [];
     final fallback = _fallback;
     if (fallback != null) return fallback.findIds(test);
     final watch = Stopwatch()..start();
@@ -2315,11 +3162,37 @@ final class DiskStore extends CacheStore {
     if (cipher == null) {
       return _readFile(file, start: start, end: end, onClose: onClose);
     }
-    final body = _decrypted(meta, cipher, _readFile(file, onClose: onClose));
+    final givenBack = Completer<void>();
+    final path = file.path;
+    var started = false;
+    var letGo = false;
+    final body = _decrypted(
+      meta,
+      cipher,
+      _readFile(
+        file,
+        onClose: onClose,
+        givenBack: givenBack,
+        onListen: () {
+          started = true;
+          if (letGo) _letGo(givenBack, path);
+        },
+      ),
+    );
     if (meta.storedSize > decryptWholeBytes) {
-      return start == 0 && end == null
-          ? body
-          : sliceBody(body, start, end ?? meta.size);
+      // The decryption hears of a cancel at its next chunk, not before:
+      // the read counts as let go at the cancel (see _letGo), or when it
+      // starts after it. One that never starts gives nothing back (the
+      // file goes back when its stream is collected).
+      return _onCancelAtOnce(
+        start == 0 && end == null
+            ? body
+            : sliceBody(body, start, end ?? meta.size),
+        () {
+          letGo = true;
+          if (started) _letGo(givenBack, path);
+        },
+      );
     }
     final builder = BytesBuilder();
     try {
@@ -2501,27 +3374,46 @@ final class DiskStore extends CacheStore {
   }
 
   /// The bytes of [file], or those from [start] to [end] (exclusive).
-  /// [onClose] runs once the file was read or the read was cancelled.
+  /// [onClose] runs once the file was read or the read was cancelled, and
+  /// [givenBack] (when given) completes right after it. [onListen] runs
+  /// when the returned stream is listened to.
   Stream<List<int>> _readFile(
     File file, {
     int start = 0,
     int? end,
     void Function()? onClose,
+    Completer<void>? givenBack,
+    void Function()? onListen,
   }) {
     late final StreamController<List<int>> controller;
     var cancelled = false;
     Completer<void>? resumed;
     final done = Completer<void>();
+    final released = givenBack ?? Completer<void>();
+    var acquired = false;
     void wake() {
       final waiting = resumed;
       if (waiting != null && !waiting.isCompleted) waiting.complete();
     }
 
+    // The file is given back once: when the read ends, or when it is
+    // cancelled while it still waits for a file slot.
+    void giveBack() {
+      if (released.isCompleted) return;
+      onClose?.call();
+      released.complete();
+    }
+
     Future<void> read() async {
       RandomAccessFile? handle;
-      var acquired = false;
+      final key = released.future;
       try {
-        await _files.acquire();
+        final slot = _slotRequests[key] = _files.request();
+        try {
+          await slot.future;
+        } finally {
+          _slotRequests.remove(key);
+        }
         acquired = true;
         // Cancelled while it waited for a file: the file is not opened.
         if (cancelled) return;
@@ -2548,13 +3440,15 @@ final class DiskStore extends CacheStore {
         // After a cancel, nothing listens.
         if (!cancelled) controller.addError(error, stack);
       } finally {
+        final hook = debugBeforeReadClose;
+        if (hook != null) await hook(file.path);
         try {
           await handle?.close();
         } on Object {
           // The bytes were read.
         }
         if (acquired) _files.release();
-        onClose?.call();
+        giveBack();
         if (!cancelled) unawaited(controller.close());
         done.complete();
       }
@@ -2564,6 +3458,7 @@ final class DiskStore extends CacheStore {
     final unread = Object();
     controller = StreamController<List<int>>(
       onListen: () {
+        onListen?.call();
         if (onClose != null) _unread.detach(unread);
         unawaited(read());
       },
@@ -2571,6 +3466,10 @@ final class DiskStore extends CacheStore {
       onCancel: () {
         cancelled = true;
         wake();
+        // Still waiting for a file slot: the file is given back at once
+        // (the read ends without opening it once it has a slot).
+        if (!acquired) giveBack();
+        _letGo(released, file.path);
         // Once the file is closed and its slot free.
         return done.future;
       },
@@ -2582,6 +3481,116 @@ final class DiskStore extends CacheStore {
 
   /// Runs the `onClose` of a read whose stream was dropped unread.
   static final _unread = Finalizer<void Function()>((onClose) => onClose());
+
+  /// The reads of body files that were let go before their end (their
+  /// streams cancelled, by the app or by the cache as it closes) and that
+  /// have not given their files back yet (see [_readFile]), with the path
+  /// of each file.
+  final _readsLetGo = <Future<void>, String>{};
+
+  /// The file slot requests (see [_files]) of the reads of body files, until
+  /// each read has its slot, by the future that completes when the read
+  /// gives its file back: [flush], [clear] and [close] do not wait for
+  /// those that were let go and still wait (see [_waitForReadsLetGo]).
+  final _slotRequests = <Future<void>, Completer<void>>{};
+
+  /// Records a read let go before it gave its file back ([givenBack] not
+  /// completed yet), once: [flush] and [close] wait for it (see
+  /// [_waitForReadsLetGo]).
+  void _letGo(Completer<void> givenBack, String path) {
+    if (givenBack.isCompleted) return;
+    final giving = givenBack.future;
+    if (_readsLetGo.containsKey(giving)) return;
+    _readsLetGo[giving] = path;
+    unawaited(giving.then((_) => _readsLetGo.remove(giving)));
+  }
+
+  /// [body], whose cancel calls [onCancel] at once, before it reaches what
+  /// [body] reads.
+  static Stream<List<int>> _onCancelAtOnce(
+    Stream<List<int>> body,
+    void Function() onCancel,
+  ) {
+    late StreamSubscription<List<int>> source;
+    final controller = StreamController<List<int>>(sync: true);
+    controller.onListen = () {
+      source = body.listen(
+        controller.add,
+        onError: controller.addError,
+        onDone: controller.close,
+      );
+    };
+    controller.onPause = () => source.pause();
+    controller.onResume = () => source.resume();
+    controller.onCancel = () {
+      onCancel();
+      // What the decryption meets after the cancel (a file that a close
+      // deleted while the read waited for a slot, for example) reaches
+      // nobody, as with a body that is not encrypted.
+      return source.cancel().then((_) {}, onError: (Object _) {});
+    };
+    return controller.stream;
+  }
+
+  /// How long [flush] and [close] wait for [_readsLetGo].
+  static const _readsLetGoLimit = Duration(seconds: 1);
+
+  /// Waits until the reads let go so far have given their files back,
+  /// which lets the file of an entry removed meanwhile be deleted (see
+  /// [_unpin]), within [_readsLetGoLimit] (for [flush], [clear] and
+  /// [close]): a read closes its file a moment after the cancel, later on
+  /// Windows. A read that goes on is not waited for, nor one that still
+  /// waits for a file slot.
+  Future<void> _waitForReadsLetGo(String call) async {
+    // Not those that wait for a file slot, which no wait here would give
+    // them: one whose cancel reached it gave its file back already, and
+    // one whose cancel has not (the decryption of an encrypted body hears
+    // of it once the read has bytes) gives it back once it has a slot.
+    final reads = [
+      for (final read in _readsLetGo.keys)
+        if (_slotRequests[read]?.isCompleted ?? true) read,
+    ];
+    if (reads.isEmpty) return;
+    final limit = Completer<void>();
+    final timer = Timer(_readsLetGoLimit, limit.complete);
+    try {
+      await Future.any([Future.wait(reads), limit.future]);
+    } finally {
+      timer.cancel();
+    }
+    final left = reads.where(_readsLetGo.containsKey).length;
+    if (left == 0) return;
+    final String then;
+    if (call != 'close') {
+      then = 'goes when the read ends, or when the store is opened next';
+    } else if (Platform.isWindows) {
+      then = 'stays until the store is opened next';
+    } else {
+      then = 'is deleted all the same, unless something else still uses it';
+    }
+    _warn(
+      '$call did not wait longer than ${_readsLetGoLimit.inSeconds} s for '
+      'the end of $left ${left == 1 ? 'read' : 'reads'} that '
+      '${left == 1 ? 'was' : 'were'} let go: the file of an entry removed '
+      'or cleared meanwhile $then',
+    );
+  }
+
+  /// As the store closes, where a file that is open can be deleted: the
+  /// files to be deleted that no use holds but reads let go (which did not
+  /// give them back within [_readsLetGoLimit]) go now. They would go when
+  /// those reads end, which a closed store no longer does (see [_unpin]).
+  Future<void> _deleteFilesOfReadsLetGo() async {
+    final uses = <String, int>{};
+    for (final path in _readsLetGo.values) {
+      uses[path] = (uses[path] ?? 0) + 1;
+    }
+    for (final MapEntry(key: path, value: count) in uses.entries) {
+      if (_pins[path] == count && _deferredDeletes.remove(path)) {
+        await _delete(File(path), inUse: true);
+      }
+    }
+  }
 
   @override
   Future<CacheWriter> openWrite(CacheEntry entry) async {
@@ -2613,45 +3622,84 @@ final class DiskStore extends CacheStore {
 
   File _partialMetaFile(String key) => File(_partialPath(key, '.json'));
 
-  /// Reads the partial bodies; removes those whose files are damaged or
-  /// incomplete.
-  Future<void> _loadPartials() async {
-    final dir = Directory(_path('partial'));
-    await dir.create(recursive: true);
+  /// Reads the partial bodies, and takes those that are whole into
+  /// [_partials], [_partialFiles] and [_partialBytes]; returns, for
+  /// [_loadPartials], the files of the directory of parts that none of them
+  /// keeps (those of damaged or incomplete ones, and all of them for a
+  /// store with a [cipher]), or the error that the listing met. Changes
+  /// nothing in the directory, and never throws.
+  Future<_PartialsRead> _readPartials() async {
     final keep = <String>{};
-    await for (final item in dir.list()) {
-      // An encrypting store keeps none (they may be from before).
-      if (cipher != null) break;
-      if (item is! File || !item.path.endsWith('.json')) continue;
-      try {
-        final json = jsonDecode(await item.readAsString()) as Map;
-        final entry = CacheEntry.fromJson(
-          (json['entry'] as Map).cast<String, Object?>(),
-        );
-        // A name of this key's partial bodies (never a path elsewhere).
-        final name = json['body'] as String;
-        final id = entryId(entry.key, const {});
-        if (!RegExp('^${RegExp.escape(id)}-[0-9a-z]+\\.body\$')
-            .hasMatch(name)) {
-          throw const FormatException('partial body name');
+    final files = <String>[];
+    try {
+      await for (final item in Directory(_path('partial')).list()) {
+        if (item is! File) continue;
+        files.add(item.path);
+        // An encrypting store keeps none (they may be from before).
+        if (cipher != null || !item.path.endsWith('.json')) continue;
+        try {
+          final json = jsonDecode(await item.readAsString()) as Map;
+          // A part of a download of an earlier version, whose metadata
+          // holds the Vary values themselves, is deleted, and the download
+          // starts again.
+          if (json['format'] != _partialFormatVersion) {
+            throw const FormatException('partial body of an earlier version');
+          }
+          final entry = CacheEntry.fromJson(
+            (json['entry'] as Map).cast<String, Object?>(),
+          );
+          // A name of this key's partial bodies (never a path elsewhere).
+          final name = json['body'] as String;
+          final id = entryId(entry.key, const {});
+          if (!RegExp('^${RegExp.escape(id)}-[0-9a-z]+\\.body\$')
+              .hasMatch(name)) {
+            throw const FormatException('partial body name');
+          }
+          final body = File(
+            '${_path('partial')}${Platform.pathSeparator}$name',
+          );
+          if (item.path != _partialMetaFile(entry.key).path ||
+              await body.length() < entry.size) {
+            throw const FormatException('partial body');
+          }
+          _partials[entry.key] = entry;
+          _partialFiles[entry.key] = body.path;
+          _partialBytes += entry.size;
+          keep
+            ..add(item.path)
+            ..add(body.path);
+        } on Object {
+          // Damaged: deleted by _loadPartials.
         }
-        final body = File('${_path('partial')}${Platform.pathSeparator}$name');
-        if (item.path != _partialMetaFile(entry.key).path ||
-            await body.length() < entry.size) {
-          throw const FormatException('partial body');
-        }
-        _partials[entry.key] = entry;
-        _partialFiles[entry.key] = body.path;
-        _partialBytes += entry.size;
-        keep
-          ..add(item.path)
-          ..add(body.path);
-      } on Object {
-        // Damaged: deleted below.
       }
+    } on PathNotFoundException {
+      // None yet: _loadPartials makes the directory.
+    } on Object catch (error, stack) {
+      return (left: const <String>[], failure: (error, stack));
     }
-    await for (final item in dir.list()) {
-      if (item is File && !keep.contains(item.path)) await _delete(item);
+    return (
+      left: [
+        for (final path in files)
+          if (!keep.contains(path)) path,
+      ],
+      failure: null,
+    );
+  }
+
+  /// Once [_load] took the index: makes the directory of parts, throws the
+  /// error that [_readPartials] met when it listed it, and deletes the
+  /// files there that no partial body keeps ([read]), unless the index was
+  /// [discarded] (its reset deleted them, and forgot the partial bodies
+  /// that [_readPartials] took).
+  Future<void> _loadPartials(
+    _PartialsRead read, {
+    required bool discarded,
+  }) async {
+    await Directory(_path('partial')).create(recursive: true);
+    if (read.failure case (final error, _)?) throw error;
+    if (discarded) return;
+    for (final path in read.left) {
+      await _delete(File(path));
     }
   }
 
@@ -2706,6 +3754,9 @@ final class DiskStore extends CacheStore {
     try {
       await tmp.writeAsString(
         jsonEncode({
+          // One of 0.1.0 or 0.2.0 has none, and holds the Vary values
+          // themselves (see _readPartials).
+          'format': _partialFormatVersion,
           'body': target.uri.pathSegments.last,
           'entry': partial.toJson(),
         }),
@@ -2721,6 +3772,10 @@ final class DiskStore extends CacheStore {
         _checkDirectory();
       }
       await _retry('rename', tmp.path, () => tmp.rename(meta.path));
+      // The file of before, which could not be deleted, is replaced: the
+      // new one is not deleted in its place.
+      _pendingDeletes.remove(meta.path);
+      _partsLeft[key]?.remove(meta.path);
       if (_fallback != null) {
         _deleteOwn([target.path]);
         _checkDirectory();
@@ -2743,11 +3798,31 @@ final class DiskStore extends CacheStore {
     return _partials[key];
   }
 
+  /// None in a store that could not open its directory (see
+  /// [_keepsNothing]).
   @override
   Future<List<CacheEntry>> partialBodies() async {
-    await _ensureReady();
+    if (await _keepsNothing()) return const [];
     if (_fallback != null) return const [];
     return [..._partials.values];
+  }
+
+  /// Opens the store if needed, and returns whether it could not open its
+  /// directory and throws what opening threw (without [fallbackToMemory]).
+  /// Such a store keeps no entries and no partial bodies, so that what a
+  /// removal lists ([findIds], [partialBodies]) is none: a sign-out has
+  /// nothing of it to remove, and does not report a failure for it. What
+  /// earlier runs stored in the directory is for [beforeClear]. Throws
+  /// what opening the store throws otherwise (a [StateError] once it is
+  /// closed).
+  Future<bool> _keepsNothing() async {
+    try {
+      await _ensureReady();
+      return false;
+    } on Object {
+      if (!_closed && _directoryNotOpened && _fallback == null) return true;
+      rethrow;
+    }
   }
 
   @override
@@ -2819,19 +3894,105 @@ final class DiskStore extends CacheStore {
       kept.lastModified == partial.lastModified &&
       kept.size == partial.size;
 
+  /// Removes the part of an interrupted download of [key], if any. Throws
+  /// a [NetCacheStoreException] when a file of the part cannot be
+  /// deleted: the part is not continued while the store runs, but its
+  /// files may be found when it is opened next; the next call for [key]
+  /// tries again to delete them (also after a clear that could not delete
+  /// them, and forgot the part).
   @override
   Future<void> removePartial(String key) async {
     await _ensureReady();
     if (_fallback != null) return;
+    final meta = _partialMetaFile(key).path;
+    final known = _partials.containsKey(key) || _partialFiles.containsKey(key);
+    // Those that an earlier call left, and the metadata file of a part
+    // that is no longer listed but could not be deleted (by a clear that
+    // failed, for example): a part is continued from its metadata file.
+    final earlier = {
+      ...?_partsLeft.remove(key),
+      if (!known && _pendingDeletes.contains(meta)) meta,
+    };
+    // The files of the part that the store knows of, which the line
+    // below tries to delete.
+    final paths = {...earlier, if (known) meta, ?_partialFiles[key]};
     await _dropPartial(key);
+    // Those of before are tried once more here: a moment may have kept
+    // them from being deleted. (Not those that were just tried: on
+    // Windows, each try waits for the retries of a file in use.)
+    for (final path in earlier) {
+      if (_pendingDeletes.contains(path)) await _delete(File(path));
+    }
+    final left = {...paths.where(_pendingDeletes.contains)};
+    if (left.isEmpty) return;
+    // Not continued in this run: the part is no longer in the lists of
+    // the store. Its files may be found at the next start, which would
+    // continue it: the caller (a sign-out) tells it, and asks again.
+    _partsLeft[key] = left;
+    throw NetCacheStoreException(
+      '${left.length} files of the part of an interrupted download of $key '
+      'in the disk cache in ${directory.path} could not be deleted',
+    );
   }
+
+  /// The files of parts of interrupted downloads that [removePartial]
+  /// could not delete, by key: the next [removePartial] of the key tries
+  /// them again. Emptied by a clear, which deletes every part: the
+  /// metadata file of a part that it could not delete still waits to be
+  /// deleted (see [_pendingDeletes]), and the next [removePartial] of the
+  /// key finds it there.
+  final _partsLeft = <String, Set<String>>{};
 
   /// Forgets the partial body of [key] and deletes its files (the body
   /// only without [keepBody]).
-  Future<void> _dropPartial(String key, {bool keepBody = false}) async {
+  Future<void> _dropPartial(String key, {bool keepBody = false}) {
     final removed = _partials.remove(key);
     if (removed != null) _partialBytes -= removed.size;
     final body = _partialFiles.remove(key);
+    final deleting = _deletePartFiles(key, body, keepBody: keepBody);
+    _droppingParts.add(deleting);
+    return deleting.whenComplete(() => _droppingParts.remove(deleting));
+  }
+
+  /// The deletes of [_dropPartial] in progress. They do not go through the
+  /// queue of deletes, and may run outside the write lock (a `remove` of
+  /// the cache): a removal for a sign-out waits for them before it looks
+  /// for files of partial bodies left (see [_deletePartsLeft]), and the
+  /// mark of a removal does not go before they end (see [_unmarkIfDone]).
+  final _droppingParts = <Future<void>>{};
+
+  /// How long [_partsDropped] waits: longer than the retries of the two
+  /// deletes of a part on Windows (0.4 s each, see [_retry]).
+  static const _partsDroppedLimit = Duration(seconds: 2);
+
+  /// Waits for [_droppingParts], including those that start meanwhile,
+  /// within [_partsDroppedLimit]. False when some still run then (on a
+  /// file system that stopped answering, for example): what waits for
+  /// them goes on as if they had failed.
+  Future<bool> _partsDropped() async {
+    if (_droppingParts.isEmpty) return true;
+    final limit = Completer<void>();
+    final timer = Timer(_partsDroppedLimit, limit.complete);
+    try {
+      while (_droppingParts.isNotEmpty && !limit.isCompleted) {
+        await Future.any([
+          Future.wait([..._droppingParts]),
+          limit.future,
+        ]);
+      }
+    } finally {
+      timer.cancel();
+    }
+    return _droppingParts.isEmpty;
+  }
+
+  /// Deletes the files of a partial body that [_dropPartial] took from the
+  /// lists of the store: its metadata file, and its body file [body].
+  Future<void> _deletePartFiles(
+    String key,
+    String? body, {
+    required bool keepBody,
+  }) async {
     await _delete(_partialMetaFile(key));
     if (body == null) return;
     if (_fallback != null) {
@@ -3172,6 +4333,9 @@ final class DiskStore extends CacheStore {
     final fallback = _fallback;
     if (fallback != null) return fallback.clear();
     _generation++;
+    // The mark of all that the cache wrote before stays until the entries
+    // are emptied (see _reset): also when this fails.
+    _clearPending = true;
     // Set at once, so that a commit that comes meanwhile waits for it.
     final clearing = _clearUnlessTaken();
     _clearing = clearing;
@@ -3180,7 +4344,863 @@ final class DiskStore extends CacheStore {
     } finally {
       if (identical(_clearing, clearing)) _clearing = null;
     }
+    // The files that reads let go still used are deleted once those reads
+    // give them back, as after a flush.
+    await _waitForReadsLetGo('clear');
+    await _deleting;
   }
+
+  /// Before the cache removes the entries of [scope] (at a sign-out, or a
+  /// `clear` of the cache).
+  ///
+  /// A store that could not open its directory (it works in memory since
+  /// it opened, or its operations throw, see [fallbackToMemory]) never
+  /// read what earlier runs stored there, and its removals do not reach
+  /// it. Here it deletes all of it, whatever [scope], the responses that
+  /// are not of authorized requests too: it takes the directory as
+  /// opening it does, for the time of the deletion (it cannot while
+  /// another store, of this isolate or of another process, holds it),
+  /// deletes the index file, the partial bodies, the bodies and the
+  /// temporary files there, and gives the directory up again. In a
+  /// directory with no index file whose folders hold what is not a store's
+  /// (see the constructor), it deletes only the files of the store's names
+  /// there, one by one. It goes on
+  /// as before: in memory, or throwing (except [findIds] and
+  /// [partialBodies], which return none: such a store keeps none). (A
+  /// store that throws keeps the
+  /// directory of [transientDirectory], which a `getFile` that came before
+  /// its open failed may use: it is emptied when a store opens the
+  /// directory.) A store of this
+  /// isolate that opens the directory meanwhile waits for the deletion; a
+  /// store of another process cannot take the directory then, and works
+  /// in memory (or throws) as when another store holds it. Body files
+  /// that cannot be deleted are told, with their number, to [onError] and
+  /// to the log, at each such deletion: no entry names them any more, and
+  /// the next store that opens the directory deletes them while it opens.
+  ///
+  /// A store that left its directory while it ran deleted its own files
+  /// there then (see [fallbackToMemory]): here it tries once more to
+  /// delete those that it could not delete then, and no other file. It
+  /// tries once more at each [flush] (which tells nothing of those left)
+  /// and when it closes as well.
+  ///
+  /// A store that uses its directory first writes the file
+  /// `pending-clear` there, with [scope] (or the wider scope that the file
+  /// holds already), and syncs it: the mark of a removal that is not
+  /// written yet. It deletes the file once the cache tells it that its
+  /// removals ended and left nothing ([clearsDone]: at the end of the
+  /// sign-out or clear, at a flush that the app calls, or when the cache
+  /// closes), the index is written and synced, and no file of a partial
+  /// body waits to be deleted again; after a [clear] that failed, once a
+  /// clear emptied the entries. A store that opens
+  /// and finds the file (an earlier run ended before) removes the entries
+  /// and the partial bodies of its scope again, before anything reads the
+  /// store, and writes that removal to its index, as a sign-out does (a
+  /// removal of all writes the empty index); a file that it cannot read
+  /// counts as a mark of all. A mark that cannot be written does not stop the
+  /// removal: this throws as below, once it has done the rest.
+  ///
+  /// A store that uses its directory tries once more to delete the files
+  /// of the partial bodies that it removed before (by a removal of the
+  /// cache, a [clear], a response that took the place of one, or to make
+  /// room) and could not delete then, whatever [scope] and the requests
+  /// of those partial bodies: while the metadata file of one is left, a
+  /// later run can continue that download, also for another user.
+  ///
+  /// A store whose index file is still of an earlier version, which it
+  /// could not write anew when it opened (that file holds the values of
+  /// the request headers that responses vary on themselves), tries once
+  /// more, and deletes that file when it cannot: it goes on with its
+  /// entries in memory and writes its index once it can, and a start
+  /// before that finds no index file and starts empty. It deletes no
+  /// other file for that: not the lock or owner file.
+  ///
+  /// When the directory cannot be taken (or is not there: one that this store
+  /// could not open may be on storage that is not mounted now, and come back
+  /// with what earlier runs stored there), the mark cannot be written, or the
+  /// index file, a file of a partial body or an own file cannot be deleted
+  /// (also when a delete of a file of a partial body that a removal started
+  /// does not end within 2 seconds), this throws a [NetCacheStoreException]
+  /// with [NetCacheStoreException.incompleteClear] set to [scope]: those
+  /// responses (or those downloads) can be found again by a later run. The
+  /// store tries again at the next call of this method, and, but for the mark,
+  /// when it closes (a store that left its directory tries its own files again
+  /// at each [flush] as well).
+  @override
+  Future<void> beforeClear(CacheClearScope scope) async {
+    _checkOpen();
+    try {
+      await _ensureReady();
+    } on Object {
+      // Opening failed, and the store does not fall back to memory.
+    }
+    if (_directoryNotOpened) {
+      await _deleteEarlierRuns(scope);
+    } else if (_fallback != null) {
+      await _deleteOwnFilesLeft(scope);
+    } else {
+      Object? markFailure;
+      StackTrace? markStack;
+      _removedFiles ??= {};
+      _removedScope = _wider(_removedScope, scope);
+      try {
+        await _mark(scope);
+      } on FileSystemException catch (error, stack) {
+        markFailure = error;
+        markStack = stack;
+      }
+      // Each is tried whatever the one before did; the first that failed
+      // is thrown (the mark, the partial bodies, the index file), the
+      // others go to the log.
+      Object? partsFailure;
+      StackTrace? partsStack;
+      try {
+        await _deletePartsLeft(scope);
+      } on Object catch (error, stack) {
+        partsFailure = error;
+        partsStack = stack;
+      }
+      Object? indexFailure;
+      StackTrace? indexStack;
+      try {
+        await _dropIndexOfVersionBefore();
+        _indexDropOwed = null;
+      } on FileSystemException catch (error, stack) {
+        indexFailure = error;
+        indexStack = stack;
+        _indexDropOwed = _wider(_indexDropOwed, scope);
+      }
+      void logAlso(String message, Object error, StackTrace stack) =>
+          logMessage(
+            enabled: logLevel,
+            handler: onLog,
+            package: 'net_cache',
+            level: LogLevel.warning,
+            message: message,
+            time: DateTime.now(),
+            error: error,
+            stackTrace: stack,
+          );
+      if (markFailure != null || partsFailure != null) {
+        if (indexFailure != null) {
+          // Told once: the failure before it, often for the same reason.
+          logAlso(_indexOfVersionBeforeLeft, indexFailure, indexStack!);
+        }
+      }
+      if (partsFailure != null) {
+        if (markFailure != null) {
+          logAlso(
+            partsFailure is NetCacheStoreException
+                ? partsFailure.message
+                : '$partsFailure',
+            partsFailure,
+            partsStack!,
+          );
+        } else {
+          Error.throwWithStackTrace(partsFailure, partsStack!);
+        }
+      }
+      if (markFailure != null) {
+        Error.throwWithStackTrace(
+          NetCacheStoreException.incompleteClear(
+            'The disk cache in ${directory.path} could not mark the removal '
+            'before it: if the app ends before the removal is written, the '
+            'next start does not remove it again',
+            scope,
+            markFailure,
+          ),
+          markStack!,
+        );
+      }
+      if (indexFailure != null) {
+        Error.throwWithStackTrace(
+          NetCacheStoreException.incompleteClear(
+            _indexOfVersionBeforeLeft,
+            scope,
+            indexFailure,
+          ),
+          indexStack!,
+        );
+      }
+    }
+  }
+
+  String get _indexOfVersionBeforeLeft =>
+      'The disk cache in ${directory.path} could neither write anew nor '
+      'delete its index file of an earlier version, which holds the values '
+      'of the request headers that responses vary on themselves (with '
+      'Vary: Authorization, credentials): they stay in that file until it '
+      'can be written';
+
+  /// At a sign-out or a clear while the index file is still of the
+  /// version before ([_indexOfVersionBefore]): writes it anew, as a flush
+  /// does, and when that fails again, deletes it, so that the Vary values
+  /// themselves that it holds do not stay on the disk, nor its entries
+  /// for a later start. The store goes on with its entries in memory, and
+  /// writes the index once it can; a start before that finds no index
+  /// file and starts empty. It deletes that file only: never the lock or
+  /// owner file. Throws a [FileSystemException] when that delete fails,
+  /// or when it cannot tell whose the directory is.
+  Future<void> _dropIndexOfVersionBefore() async {
+    if (!_indexOfVersionBefore || _fallback != null) return;
+    try {
+      await _flushPending();
+    } on Object {
+      // Told by the flushes, once while it lasts (see _reportFlushFailure).
+    }
+    await _journalLock.run(() async {
+      // Not when an index was put in place meanwhile, nor in a directory
+      // that another store took.
+      if (!_indexOfVersionBefore || _fallback != null) return;
+      if (!await _ownsDirectory()) return;
+      final index = File(_path('index'));
+      try {
+        await _retry('delete', index.path, index.delete);
+      } on PathNotFoundException {
+        // Gone already.
+      }
+      _indexOfVersionBefore = false;
+    });
+  }
+
+  /// Writes [_markFile], with [scope] or the wider scope that it holds,
+  /// and syncs it: the removal of [scope] that follows is not written yet.
+  Future<void> _mark(CacheClearScope scope) {
+    _markMayGo = false;
+    return _markWork = _markWork.then((_) {}, onError: (Object _) {}).then((
+      _,
+    ) async {
+      final wider = _wider(_marked, scope);
+      if (_marked == wider) return;
+      final file = _markFile;
+      await _retry('write', file.path, () async {
+        final handle = await file.open(mode: FileMode.write);
+        try {
+          await handle.writeString(wider.name);
+          await handle.flush();
+        } finally {
+          await handle.close();
+        }
+      });
+      _marked = wider;
+    });
+  }
+
+  /// Deletes [_markFile] once what it marks is written: the index is
+  /// written and synced, and no file of a partial body waits to be
+  /// deleted again, since [clearsDone] (or since the store opened, after
+  /// it removed the scope of a mark of an earlier run again). A delete
+  /// that fails leaves it: the next start removes that scope again.
+  Future<void> _unmarkIfDone() => _markWork = _markWork
+      .then((_) {}, onError: (Object _) {})
+      .then((_) async {
+        if (_marked == null || !_markMayGo || _fallback != null) return;
+        // Not while records wait to be added: those of the removal among
+        // them, when the flush could not tell whose the directory is. Nor
+        // while a flush adds them, or they are not synced (see
+        // _indexUnsynced).
+        if (_clearPending || _indexStale || _indexUnsynced) return;
+        if (_pendingRecords.isNotEmpty) return;
+        // A delete of a part that runs now can fail (see _droppingParts):
+        // the mark stays while one does not end, and goes at a later flush
+        // or close, or the next start removes that scope again.
+        if (!await _partsDropped()) return;
+        final partial = '${_path('partial')}${Platform.pathSeparator}';
+        if (_pendingDeletes.any((path) => path.startsWith(partial))) return;
+        final file = _markFile;
+        try {
+          await _retry('delete', file.path, file.delete);
+        } on PathNotFoundException {
+          // Gone with the directory.
+        } on FileSystemException catch (error, stack) {
+          logMessage(
+            enabled: logLevel,
+            handler: onLog,
+            package: 'net_cache',
+            level: LogLevel.debug,
+            message:
+                'The mark of a removal could not be deleted: the next start '
+                'removes it again',
+            time: DateTime.now(),
+            error: error,
+            stackTrace: stack,
+          );
+          return;
+        }
+        _marked = null;
+        _markMayGo = false;
+      });
+
+  /// Lets the file `pending-clear` that [beforeClear] wrote go, once what it
+  /// marks is written: the index written and synced, and no file of a
+  /// partial body left to delete. Behind a store that wraps this one and
+  /// does not pass this call on, the file stays until the next start, which
+  /// removes that scope again.
+  ///
+  /// Throws a [NetCacheStoreException] whose
+  /// [NetCacheStoreException.incompleteClear] is set (to the widest scope
+  /// of those [beforeClear] calls) when files of the entries of authorized
+  /// requests that the store removed since [beforeClear] could not be
+  /// deleted, or of any entry that it removed after a [beforeClear] of all
+  /// (as a `removeWhere` with `forSignOut` does, marked authorized or not),
+  /// until a [clear] emptied the entries (after it, those of authorized
+  /// requests only, with [CacheClearScope.authorized]): no entry names
+  /// them, so none is returned, and the store deletes them when it opens
+  /// next (it tries again when the app calls [flush], and when it closes).
+  /// Once for those files.
+  @override
+  Future<void> clearsDone() async {
+    if (_closed) return;
+    final removed = _removedFiles;
+    final scope = _removedScope ?? CacheClearScope.authorized;
+    _removedFiles = null;
+    _removedScope = null;
+    if (_marked != null) {
+      _markMayGo = true;
+      await _unmarkIfDone();
+    }
+    if (removed == null || removed.isEmpty) return;
+    // The removed files are queued already: those of the removals that go
+    // on meanwhile (as those of a trim) are not waited for.
+    await _deletesQueuedNow();
+    final left = removed.where(_pendingDeletes.contains).length;
+    if (left == 0) return;
+    throw NetCacheStoreException.incompleteClear(
+      'After a sign-out or a clear, $left files of the disk cache in '
+      '${directory.path} could not be deleted. No entry names them any '
+      'more, so none of them is returned; they are deleted when the store '
+      'is opened next',
+      scope,
+    );
+  }
+
+  /// When the store opens and finds [_markFile] (an earlier run ended
+  /// before the removal that it marks was written): removes the entries
+  /// and the partial bodies of its scope again, the files of the removal
+  /// before included, before anything reads the store. A mark that cannot
+  /// be read counts as one of all. Returns the scope and, for the
+  /// authorized scope, the records of the removal, which
+  /// [_writeClearedAgain] adds to the index file once it is open (as a
+  /// sign-out does); a removal of all writes the empty index here. Returns
+  /// null when there is no mark.
+  Future<(CacheClearScope, List<Uint8List>)?> _clearAgainIfMarked() async {
+    String? text;
+    try {
+      text = await _markFile.readAsString();
+    } on PathNotFoundException {
+      return null;
+    } on FileSystemException {
+      // Read as a mark of all.
+    } on FormatException {
+      // Not a mark that this store wrote: read as one of all.
+    }
+    final scope = text == CacheClearScope.authorized.name
+        ? CacheClearScope.authorized
+        : CacheClearScope.all;
+    _marked = scope;
+    _markMayGo = true;
+    // In slices, as a removal of the cache: nothing else reaches the
+    // store before it is open.
+    final watch = Stopwatch()..start();
+    final ids = <String>[];
+    for (final pos in _entries.positions()) {
+      if (watch.elapsedMicroseconds > 500) {
+        await yieldSlice(watch);
+        watch.reset();
+      }
+      if (scope == CacheClearScope.all || _entries.authorizedAt(pos)) {
+        ids.add(_entries.idAt(pos));
+      }
+    }
+    final records = <Uint8List>[];
+    for (final id in ids) {
+      if (watch.elapsedMicroseconds > 500) {
+        await yieldSlice(watch);
+        watch.reset();
+      }
+      final files = _unindex(id);
+      if (files == null) continue;
+      if (scope == CacheClearScope.authorized) {
+        records.add(_sealed(_deletePayload(id)));
+      }
+      _deleteLater(files.$1);
+      _deleteLater(files.$2);
+    }
+    endSlice(watch);
+    for (final MapEntry(:key, :value) in _partials.entries.toList()) {
+      if (scope == CacheClearScope.all || value.authorized) {
+        await _dropPartial(key);
+      }
+    }
+    if (scope == CacheClearScope.all) {
+      try {
+        // No entry is left: the index of its header alone.
+        await _rewriteIndex();
+      } on FileSystemException catch (error, stack) {
+        // The flush that writes the index anew is scheduled once the
+        // store is open (see _open).
+        _markIndexStale(schedule: false);
+        _reportNotClearedAgain(scope, error, stack);
+      }
+    }
+    return (scope, records);
+  }
+
+  /// Once the store opened its index file to add to it: adds [records],
+  /// the removal of [_clearAgainIfMarked] of the authorized scope, and
+  /// syncs the file. The mark then goes, once no file of a partial body
+  /// waits to be deleted again; else it stays for the next start. When
+  /// the index file cannot be relied on (it is written anew at the next
+  /// flush), or cannot be written, the mark stays until a flush that the
+  /// app calls, or the close, finds the index written.
+  Future<void> _writeClearedAgain(
+    CacheClearScope scope,
+    List<Uint8List> records,
+  ) async {
+    final journal = _journal;
+    if (journal == null || _indexStale) return;
+    if (records.isNotEmpty) {
+      try {
+        await _append(journal, records);
+        await _sync(journal);
+        _indexUnsynced = false;
+      } on FileSystemException catch (error, stack) {
+        // As a flush whose write fails: the index file is written anew,
+        // at the flush that the store starts once it is open (see _open).
+        _markIndexStale(schedule: false);
+        _journal = null;
+        await _closeIndexHandle(journal);
+        _reportNotClearedAgain(scope, error, stack);
+        return;
+      }
+    }
+    await _unmarkIfDone();
+  }
+
+  /// Tells that the removal of a mark found at the start could not be
+  /// written.
+  void _reportNotClearedAgain(
+    CacheClearScope scope,
+    Object error,
+    StackTrace stack,
+  ) => _report(
+    NetCacheStoreException.incompleteClear(
+      'The disk cache in ${directory.path} found the mark of a removal that '
+      'an earlier run did not write, and could not write it now: the store '
+      'tries again at each flush, and the next start removes it again',
+      scope,
+      error,
+    ),
+    stack,
+  );
+
+  /// Deletes again the files of partial bodies that could not be deleted
+  /// when they were removed (see [beforeClear]): those of [_pendingDeletes]
+  /// in the folder of partial bodies, once the deletes that wait in the
+  /// background have run. Throws the error of the removal of [scope] while
+  /// some are left; without a [scope] (at a close with no failed removal
+  /// owed), they are only tried again.
+  Future<void> _deletePartsLeft(CacheClearScope? scope) async {
+    final partial = '${_path('partial')}${Platform.pathSeparator}';
+    bool isPart(String path) => path.startsWith(partial);
+    // A delete that is queued or runs can fail, and add its file below:
+    // also one of a removal that does not take the write lock (a remove
+    // of the cache, which the app may not wait for). One that does not
+    // end in time counts as left: its files may stay.
+    final ended = await _partsDropped();
+    if (_deleteQueue.any(isPart) || _deletingNow.keys.any(isPart)) {
+      await _deleting;
+    }
+    for (final path in _pendingDeletes.where(isPart).toList()) {
+      await _delete(File(path));
+    }
+    final left = _pendingDeletes.where(isPart).length;
+    // (One that failed meanwhile is among those left.)
+    final running = ended ? 0 : _droppingParts.length;
+    if (left == 0 && running == 0) {
+      _clearOwed = null;
+      return;
+    }
+    if (scope == null) return;
+    _clearOwed = _wider(_clearOwed, scope);
+    final what = [
+      if (left > 0)
+        '$left files of partial bodies of interrupted downloads could not be '
+            'deleted',
+      if (running > 0)
+        'the deletes of the files of $running partial '
+            '${running == 1 ? 'body' : 'bodies'} of interrupted downloads did '
+            'not end within ${_partsDroppedLimit.inSeconds} s',
+    ].join(', and ');
+    throw NetCacheStoreException.incompleteClear(
+      'In the disk cache in ${directory.path}, $what: while the metadata '
+      'file of one is left, a later start of the app may continue that '
+      'download',
+      scope,
+    );
+  }
+
+  /// Deletes what earlier runs stored in the directory, which this store
+  /// could not open (see [beforeClear]). Throws the error of the
+  /// removal of [scope] when it cannot.
+  Future<void> _deleteEarlierRuns(CacheClearScope scope) async {
+    try {
+      await (_sweeping ??= _sweepDirectory().whenComplete(
+        () => _sweeping = null,
+      ));
+    } on Object catch (error, stack) {
+      _clearOwed = _wider(_clearOwed, scope);
+      // The directory where its files are (see [_root]).
+      final at = _root == directory.path
+          ? directory.path
+          : '${directory.path} (resolved: $_root)';
+      Error.throwWithStackTrace(
+        NetCacheStoreException.incompleteClear(
+          switch (error) {
+            NetCacheStoreLockedException() =>
+              'The disk cache in $at is in use by another instance: what '
+                  'earlier runs stored there is not deleted',
+            _DirectoryNotFound() =>
+              'The disk cache found no directory at $at: what earlier runs '
+                  'stored there, if anything, is not deleted, and can be '
+                  'found again if the directory comes back (as on storage '
+                  'that is not mounted now)',
+            _ =>
+              'What earlier runs stored in the disk cache in $at could not '
+                  'all be deleted',
+          },
+          scope,
+          error,
+        ),
+        stack,
+      );
+    }
+    _clearOwed = null;
+  }
+
+  /// Takes the directory, which this store could not open, as [_open]
+  /// does, deletes the files of the store there ([_deleteStoredFiles]),
+  /// and gives the directory up. Throws a [NetCacheStoreLockedException]
+  /// when another store holds the directory, and a [_DirectoryNotFound]
+  /// when there is no directory at its path.
+  Future<void> _sweepDirectory() async {
+    // The directory may be on storage that comes back, with what earlier
+    // runs stored there (one that is not mounted now): nothing tells that
+    // none is there. None is made.
+    if (!await Directory(_root).exists()) {
+      throw _DirectoryNotFound(_root);
+    }
+    // As _open takes it, for the directory where the files are: where
+    // [_root] leads now. That is the path that _open resolved, unless that
+    // directory, or one on its way, is a link now (the files are where it
+    // leads), or the store makes the paths of its files from [directory].
+    final canonical = await Directory(_root).resolveSymbolicLinks();
+    final waited = Stopwatch()..start();
+    for (
+      Future<void>? holder;
+      (holder = _holderOf(canonical, waited, sweeps: false)) != null;
+    ) {
+      await holder;
+    }
+    // File locks do not exclude a second store in the same process.
+    if (!_openDirectories.add(canonical)) {
+      throw NetCacheStoreLockedException(directory.path);
+    }
+    final done = _sweeps[canonical] = Completer<void>();
+    RandomAccessFile? handle;
+    try {
+      final opened = await File(_path('lock')).open(mode: FileMode.append);
+      try {
+        await opened.lock(FileLock.exclusive);
+      } on FileSystemException catch (e) {
+        await opened.close();
+        throw NetCacheStoreLockedException(directory.path, e);
+      }
+      handle = opened;
+      await _deleteStoredFiles();
+    } finally {
+      if (handle != null) {
+        try {
+          await handle.unlock();
+        } on Object {
+          // Closing releases the lock as well.
+        }
+        try {
+          await handle.close();
+        } on Object {
+          // Ignore: the handle is being discarded.
+        }
+      }
+      // Only once the handle is closed (see _releaseLock).
+      _openDirectories.remove(canonical);
+      _sweeps.remove(canonical);
+      done.complete();
+    }
+  }
+
+  /// Under the lock of [_sweepDirectory]: deletes the files that the store
+  /// keeps in its directory. First the index file and the metadata files
+  /// of partial bodies, which a later run would read: when one of them
+  /// cannot be deleted, this throws that error, once it has tried the
+  /// others. Then the bodies, the files of headers, the temporary files
+  /// and the files of new indexes that runs left, which nothing names
+  /// once those are gone: those that cannot be deleted are told, in one
+  /// report. In a directory with no index whose folders hold what is not a
+  /// store's (see [_foreignFolder]), only the files of the forms of the
+  /// store's names, one by one.
+  Future<void> _deleteStoredFiles() async {
+    final foreign = !await _hasIndexFile() && await _foreignFolder() != null;
+    Object? failure;
+    StackTrace? failureStack;
+    Future<void> deleteRead(String path) async {
+      try {
+        await _retry('delete', path, () => File(path).delete());
+      } on PathNotFoundException {
+        // Not there.
+      } on FileSystemException catch (error, stack) {
+        failure ??= error;
+        failureStack ??= stack;
+      }
+    }
+
+    // Not an "index" that is not a file (see _foreignFolder).
+    if (await _hasIndexFile()) await deleteRead(_path('index'));
+    try {
+      await for (final item in Directory(_path('partial')).list()) {
+        if (item is File &&
+            _isFixedName(item.path) &&
+            (!foreign ||
+                _ownNames['partial']!.hasMatch(item.uri.pathSegments.last))) {
+          await deleteRead(item.path);
+        }
+      }
+    } on PathNotFoundException {
+      // No partial body.
+    } on FileSystemException catch (error, stack) {
+      failure ??= error;
+      failureStack ??= stack;
+    }
+    var left = 0;
+    for (final name in [
+      'data',
+      'headers',
+      'partial',
+      'tmp',
+      // Not those of a store that throws, which it may use while it runs.
+      if (_fallback != null) 'files',
+    ]) {
+      final dir = Directory(_path(name));
+      if (foreign) {
+        left += await _deleteOwnNamed(dir, _ownNames[name]!);
+        continue;
+      }
+      try {
+        await _retry('delete', dir.path, () => dir.delete(recursive: true));
+      } on PathNotFoundException {
+        // Not there.
+      } on FileSystemException {
+        left += await _countFiles(dir);
+      }
+    }
+    final newIndex = RegExp(r'^index\.(?:[0-9a-f]+\.tmp|tmp|restored)$');
+    try {
+      await for (final item in Directory(_root).list()) {
+        if (item is! File || !newIndex.hasMatch(item.uri.pathSegments.last)) {
+          continue;
+        }
+        try {
+          await _retry('delete', item.path, item.delete);
+        } on PathNotFoundException {
+          // Gone meanwhile.
+        } on FileSystemException {
+          left++;
+        }
+      }
+    } on FileSystemException {
+      // Not listed: those files are deleted when a store opens the
+      // directory.
+    }
+    final error = failure;
+    if (error != null) Error.throwWithStackTrace(error, failureStack!);
+    if (left == 0) return;
+    final leftError = NetCacheStoreException(
+      '$left files that earlier runs stored in the disk cache in '
+      '${directory.path} could not be deleted. No entry names them any '
+      'more: the next store that opens the directory deletes them',
+    );
+    logMessage(
+      enabled: logLevel,
+      handler: onLog,
+      package: 'net_cache',
+      level: LogLevel.warning,
+      message: leftError.message,
+      time: DateTime.now(),
+    );
+    _report(leftError, StackTrace.current);
+  }
+
+  /// Deletes the files in [dir] whose names have [form], and nothing else;
+  /// returns how many of them could not be deleted.
+  Future<int> _deleteOwnNamed(Directory dir, RegExp form) async {
+    var left = 0;
+    try {
+      await for (final item in dir.list(followLinks: false)) {
+        if (item is! File || !form.hasMatch(item.uri.pathSegments.last)) {
+          continue;
+        }
+        try {
+          await _retry('delete', item.path, item.delete);
+        } on PathNotFoundException {
+          // Gone meanwhile.
+        } on FileSystemException {
+          left++;
+        }
+      }
+    } on FileSystemException {
+      // Missing, or not a folder: none of the store's files.
+    }
+    return left;
+  }
+
+  /// The number of files in [dir] and below, as far as it can be listed.
+  static Future<int> _countFiles(Directory dir) async {
+    var count = 0;
+    try {
+      await for (final item in dir.list(recursive: true)) {
+        if (item is File) count++;
+      }
+    } on FileSystemException {
+      // Not counted.
+    }
+    return count;
+  }
+
+  /// After a fallback to memory while the store ran (see
+  /// [_fallBackToMemory]): deletes again, by their names, the files that
+  /// this store wrote in the directory that it left and could not delete
+  /// then. Those that reads or writers still use are not counted: they go
+  /// when those end. Throws the error of the removal of [scope] when
+  /// files are left; without a [scope] (at a close with no failed removal
+  /// owed), their number is logged only (each file at the debug level).
+  Future<void> _deleteOwnFilesLeft(CacheClearScope? scope) async {
+    final (:left, inUse: _) = await _retryOwnFiles(warn: scope == null);
+    if (left == 0 || scope == null) return;
+    _clearOwed = _wider(_clearOwed, scope);
+    throw NetCacheStoreException.incompleteClear(
+      '$left files that this store wrote in the disk cache in '
+      '${directory.path}, which it left, could not be deleted',
+      scope,
+    );
+  }
+
+  /// Tries once more to delete the files that this store wrote in the
+  /// directory that it left and could not delete then (see
+  /// [_deleteOwnFilesLeft]), and returns how many are left ([left]) and
+  /// how many reads or writers still use ([inUse]: they go when those
+  /// end, and are not counted in [left]; a writer that has no file yet
+  /// is in neither). When none is left, no removal owes anything any more.
+  /// With [warn], one warning tells the number of those that cannot be
+  /// deleted, instead of one for each file at each try (a caller that
+  /// throws an error with that number passes false).
+  Future<({int left, int inUse})> _retryOwnFiles({bool warn = true}) async {
+    // Those of the fallback that are still being deleted.
+    await _deleting;
+    final own = _ownFiles;
+    if (own == null) return (left: 0, inUse: 0);
+    bool inUse(String path) =>
+        _pins.containsKey(path) || _writing.contains(path);
+    for (final path in own.toList()) {
+      if (!inUse(path)) await _delete(File(path), summarized: true);
+    }
+    // A read that ended meanwhile deletes its file in the background.
+    await _deleting;
+    var left = 0;
+    var used = 0;
+    for (final path in own.toList()) {
+      if (_pins.containsKey(path)) {
+        used++;
+      } else if (!_writing.contains(path)) {
+        left++;
+      } else if (await File(path).exists()) {
+        // A writer opens its file at its first bytes.
+        used++;
+      }
+    }
+    if (left == 0) {
+      _clearOwed = null;
+    } else if (warn) {
+      logMessage(
+        enabled: logLevel,
+        handler: onLog,
+        package: 'net_cache',
+        level: LogLevel.warning,
+        message:
+            '$left files that this store wrote in the disk cache in '
+            '${directory.path}, which it left, could not be deleted again',
+        time: DateTime.now(),
+      );
+    }
+    return (left: left, inUse: used);
+  }
+
+  /// What [close] does when a [beforeClear] could not delete everything:
+  /// tries once more (the files of partial bodies, and the index file of
+  /// the version before, see [_indexDropOwed]), and tells a failure to
+  /// [onError] and the log. A store that left its directory while it ran
+  /// also tries once more to delete its own files there without that (see
+  /// [_deleteOwnFilesLeft]).
+  Future<void> _retryOwedClear() async {
+    try {
+      await _sweeping;
+    } on Object {
+      // Told by its beforeClear.
+    }
+    final scope = _clearOwed;
+    try {
+      if (_directoryNotOpened) {
+        if (scope != null) await _deleteEarlierRuns(scope);
+      } else if (_fallback != null) {
+        await _deleteOwnFilesLeft(scope);
+      } else if (scope != null) {
+        await _deletePartsLeft(scope);
+      }
+    } on Object catch (error, stack) {
+      _toldAtClose(error, stack);
+    }
+    final indexScope = _indexDropOwed;
+    if (indexScope != null && !_directoryNotOpened && _fallback == null) {
+      try {
+        await _dropIndexOfVersionBefore();
+        _indexDropOwed = null;
+      } on FileSystemException catch (error, stack) {
+        _toldAtClose(
+          NetCacheStoreException.incompleteClear(
+            _indexOfVersionBeforeLeft,
+            indexScope,
+            error,
+          ),
+          stack,
+        );
+      }
+    }
+  }
+
+  void _toldAtClose(Object error, StackTrace stack) {
+    logMessage(
+      enabled: logLevel,
+      handler: onLog,
+      package: 'net_cache',
+      level: LogLevel.warning,
+      message: 'When the store closed: $error',
+      time: DateTime.now(),
+      error: error,
+      stackTrace: stack,
+    );
+    _report(error, stack);
+  }
+
+  static CacheClearScope _wider(CacheClearScope? a, CacheClearScope b) =>
+      a == CacheClearScope.all ? a! : b;
 
   Future<void> _clearUnlessTaken() async {
     // Queued at once under the index lock, before a close that comes
@@ -3204,14 +5224,41 @@ final class DiskStore extends CacheStore {
       // next unless files could not be deleted.
       notLocked = NetCacheStoreException(
         'The disk cache in ${directory.path} could not be locked again to '
-        'clear it: its own files are deleted, and it works in memory',
+        'clear it: it works in memory, and deletes the files that it wrote '
+        'there',
       );
       await _takenByAnotherStore(notLocked, StackTrace.current);
     }
     // Fallen back to memory meanwhile, by the restore, or above.
     await _fallback?.clear();
-    // Whether every file went is not known (see _deleteOwn).
-    if (notLocked != null) throw notLocked;
+    if (notLocked == null) return;
+    // Whether every file went is known once their deletes ended, and
+    // tried once more (see _deleteOwn).
+    final (:left, :inUse) = await _retryOwnFiles(warn: false);
+    final cannot =
+        'The disk cache in ${directory.path} could not be locked again to '
+        'clear it: it works in memory, and';
+    if (left == 0) {
+      final used = inUse == 0
+          ? ''
+          : ', except $inUse that reads or writes still use, which go when '
+                'those end';
+      throw NetCacheStoreException(
+        '$cannot deleted the files that it wrote there$used',
+        notLocked,
+      );
+    }
+    final used = inUse == 0
+        ? ''
+        : '; $inUse more that reads or writes still use go when those end';
+    _clearOwed = _wider(_clearOwed, CacheClearScope.all);
+    throw NetCacheStoreException.incompleteClear(
+      '$cannot $left files that it wrote there could not be deleted (it '
+      'tries again at the next flush, sign-out or clear, and when it '
+      'closes)$used',
+      CacheClearScope.all,
+      notLocked,
+    );
   }
 
   /// Under the index lock: empties the store, unless its directory is not
@@ -3280,19 +5327,33 @@ final class DiskStore extends CacheStore {
   /// that failed, at longer and longer intervals: see [_flushDelayNow];
   /// after the attempt that followed the longest interval, the next
   /// change of the store starts the next one), and those of [flush] and
-  /// [close] that start once this is set. One that was already waiting
-  /// for the index lock when a write failed returns without trying (it
-  /// checked this before it waited); the flush that the store starts when
-  /// this is set tries after [flushDelay].
+  /// [close] that start once this is set, and a [flush] or a [close] that
+  /// was already waiting for the index lock when a write failed (see
+  /// [_flushRestoring]). A flush that the store started by itself and
+  /// that was already waiting then returns without trying (it checked
+  /// this before it waited); the flush that the store starts when this is
+  /// set tries after [flushDelay].
   bool _indexStale = false;
 
+  /// The index file is still the one of the version before that the store
+  /// read when it opened, and could not write anew then (see
+  /// [_rewriteIndexOfVersionBefore]): it holds the Vary values themselves.
+  /// Until an index file is put in place, or [_dropIndexOfVersionBefore]
+  /// deleted it.
+  bool _indexOfVersionBefore = false;
+
   /// How many times the index file was marked (see [_markIndexStale]):
-  /// tells [close] whether its flush marked the file, also when the file
-  /// was marked before and written anew during that flush.
+  /// tells [flush] and [close] whether their flush marked the file, also
+  /// when the file was marked before and written anew during that flush.
   int _indexMarks = 0;
 
   /// The [_replaceStaleIndex] in progress, if any.
   Future<void>? _replacingIndex;
+
+  /// How many attempts of [_replaceStaleIndex] ended without the index in
+  /// place: tells a flush of the store itself whether one failed since it
+  /// started (see [_flushPending]).
+  int _rewritesFailed = 0;
 
   /// The last failure of [_replaceStaleIndex], and whether the log and
   /// [onError] were told of the failure since the index was last written:
@@ -3357,47 +5418,106 @@ final class DiskStore extends CacheStore {
     return _fallback == null ? _entries.memoryBytes : 0;
   }
 
+  /// Writes what is pending to the index and syncs it, as
+  /// [CacheStore.flush] does; then waits for the reads that were let go to
+  /// give their files back, 1 second at most (see [close]); then deletes
+  /// the files that wait to be deleted, and tries again those whose
+  /// delete failed.
+  ///
+  /// A store that left its directory while it ran (see [fallbackToMemory])
+  /// tries again here to delete the files of its own that it could not
+  /// delete there. Unlike a removal that it cannot write, it does not
+  /// throw when some of them are still left: it logs one warning with
+  /// their number, and the next `clearAuthorized` or `clear` of the cache
+  /// (of a shared cache, `clear`) tells them with
+  /// [NetCacheStoreException.incompleteClear].
   @override
   Future<void> flush() async {
     await _ensureReady();
     if (_fallback != null) {
+      await _waitForReadsLetGo('flush');
       // Nothing to write in memory. The files that this store wrote in
       // the directory it left are deleted in the background: gone when
-      // this returns, as after a flush to the directory.
-      await _deleting;
+      // this returns, as after a flush to the directory. Those that could
+      // not be deleted are tried once more (a failure is told by the
+      // removal that owes it, by close, and in one warning of the log
+      // with their number). A store in memory since it
+      // opened wrote none there: what it owes is of earlier runs.
+      if (_directoryNotOpened) {
+        await _deleting;
+      } else {
+        await _retryOwnFiles();
+      }
       return;
     }
     // This flush takes over the one that the store had waiting, if any.
     final waiting = _flushTimer != null;
     _flushTimer?.cancel();
     _flushTimer = null;
+    var written = false;
     try {
       await _flushRestoring();
+      written = true;
     } finally {
       // When this flush could not do what that one was for, the store
       // has its flush again: after the flush that followed the longest
       // interval none is started (see _flushAgainLater), and the one
       // that waited would be lost.
       if (waiting && _flushIsOwed) _scheduleFlush();
+      // After the index is written and synced, which an app that goes to
+      // the background needs before the system may stop it: the files
+      // that reads let go still used are deleted once those reads give
+      // them back.
+      await _waitForReadsLetGo('flush');
+      // While the mark of a removal waits to go (see _unmarkIfDone): what
+      // reached the store during that wait is written too, as when the
+      // wait came first, so that the mark does not stay for it.
+      if (written &&
+          _marked != null &&
+          _pendingRecords.isNotEmpty &&
+          _fallback == null) {
+        try {
+          await _flushPending(sync: true, compact: false);
+        } on Object catch (error, stack) {
+          _report(error, stack);
+        }
+      }
       // Also when the index could not be written: the files of removed
       // entries are gone when this returns or throws (what a sign-out
       // relies on, see NetCache.clearAuthorized), unless they cannot be
-      // deleted either.
-      await _deleting;
+      // deleted either. Those of the removals that go on meanwhile (as
+      // those of a trim) are not waited for.
+      await _deletesQueuedNow();
       await _retryPendingDeletes();
     }
+    await _unmarkIfDone();
   }
 
   /// Flushes, and when the directory turned out to be gone (see
   /// [_ownsDirectory]), restores it first and flushes again: the records
   /// are written, as [flush] and [close] promise, unless the store falls
-  /// back to memory, or a write of the index that this flush waited for
-  /// failed (see [_indexStale]).
+  /// back to memory, or this throws.
+  ///
+  /// Flushes once more, as [close] does, when the index file was marked
+  /// during that flush (see [_markIndexStale]: a write of another flush
+  /// that this one waited for failed, or the file could not be opened
+  /// again), which writes the index anew or throws, and when something
+  /// waits to be written after it (what reached the store while it
+  /// wrote). Once: not a third time. That second flush starts no
+  /// compaction: one that the first one could not finish would fail
+  /// again, and be told twice; the next flush starts it.
   Future<void> _flushRestoring() async {
-    await _flushPending();
-    if (!_directoriesGone || _fallback != null) return;
-    await _ensureReady();
-    if (_fallback == null) await _flushPending();
+    final marks = _indexMarks;
+    await _flushPending(sync: true);
+    if (_fallback != null) return;
+    if (_directoriesGone) {
+      await _ensureReady();
+      if (_fallback == null) await _flushPending(sync: true);
+      return;
+    }
+    if ((_indexStale && _indexMarks != marks) || _somethingWaits) {
+      await _flushPending(sync: true, compact: false);
+    }
   }
 
   /// Returns the file of the body of [entry]. Returns null when the entry
@@ -3430,14 +5550,85 @@ final class DiskStore extends CacheStore {
   /// opened next. So wait for the calls in progress, a `remove` for
   /// example, before you close the store.
   ///
+  /// The file of an entry removed while a read uses it is deleted when the
+  /// read ends. A read that was let go before its end (its stream
+  /// cancelled, by the app or by a cache that closes) closes its file a
+  /// moment later, later on Windows: close, like [flush] (once it has
+  /// written the index) and [clear], waits for that, 1 second at most,
+  /// with a warning in the log past it, but not for the read of an
+  /// encrypted body that still waits for a file slot (see
+  /// [maxOpenFiles]). Past the wait, and for such a read, close
+  /// deletes the file all the same on platforms other than Windows (unless
+  /// something else still uses it); on Windows the file stays until the
+  /// store is opened next.
+  ///
   /// On platforms other than Windows, when a `clear` that was not waited
   /// for cannot lock the directory again, it moves the store to memory;
-  /// if `close` is called during that, the lock file can still be open
-  /// for a moment after `close` returned.
+  /// a `close` called during that returns once the store closed its index
+  /// file and its lock file there.
+  ///
+  /// A later call returns when the first one does, once the directory is
+  /// released. It waits 10 seconds at most, with a warning in the log, and
+  /// returns then while the first call goes on (a close that writes a large
+  /// index or deletes many files on a slow disk, or a first call made under
+  /// the fake clock of a test that no longer runs, which does not end). A
+  /// call made from within the first one, or from a timer or future that
+  /// code it runs started (an `onLog`, for example), returns at once, as
+  /// before.
   @override
   Future<void> close() async {
-    if (_closed) return;
+    if (_closeEnded || Zone.current[_closingKey] != null) return;
+    if (_closing) return _afterFirstClose();
+    try {
+      await runZoned(_closeOnce, zoneValues: {_closingKey: true});
+    } finally {
+      _closeEnded = true;
+      _endClosingMark();
+      for (final waiter in _closeWaiters) {
+        waiter.complete();
+      }
+      _closeWaiters.clear();
+    }
+  }
+
+  /// Whether the first call of [close] ended.
+  bool _closeEnded = false;
+
+  /// The key of the zone of the first call of [close], of this store (the
+  /// first call of another one, made within it, has its own): a call made
+  /// within it does not wait for it.
+  final _closingKey = Object();
+
+  /// The later calls of [close] that wait for the first one.
+  final _closeWaiters = <Completer<void>>[];
+
+  /// A later call of [close]: it waits for the first one in its own zone
+  /// (the future of the first one completes in the zone of that call,
+  /// which may be the fake clock of a test that no longer runs), within 10
+  /// seconds.
+  Future<void> _afterFirstClose() async {
+    final waiter = Completer<void>();
+    _closeWaiters.add(waiter);
+    final timer = Timer(const Duration(seconds: 10), () {
+      if (waiter.isCompleted) return;
+      _closeWaiters.remove(waiter);
+      // Before the log, which may throw.
+      waiter.complete();
+      _warn(
+        'close did not wait longer than 10 s for the close called before '
+        'it, which goes on',
+      );
+    });
+    try {
+      await waiter.future;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  Future<void> _closeOnce() async {
     _closing = true;
+    _markClosing();
     final ready = _ready;
     // A store that never opened is closed at once: an operation that came
     // while this waits below would open it, and leave its directory
@@ -3449,9 +5640,13 @@ final class DiskStore extends CacheStore {
       } on Object {
         // The store never opened.
       }
+      // One that opened meanwhile holds its directory now.
+      _markClosing();
     }
     _flushTimer?.cancel();
     _flushTimer = null;
+    await _retryOwedClear();
+    await _waitForReadsLetGo('close');
     final fallback = _fallback;
     if (fallback != null) {
       _closed = true;
@@ -3462,6 +5657,11 @@ final class DiskStore extends CacheStore {
       await _deleting;
       await _restoring;
       await _deleteOwnFilesInUse();
+      await _retryingSome;
+      // The store gave up the directory, and may still be closing its
+      // index file and lock file there: close returns once they are
+      // closed.
+      await _givingUp;
       await _releaseLock();
       await fallback.close();
       return;
@@ -3472,7 +5672,7 @@ final class DiskStore extends CacheStore {
       // store used meanwhile, is left as it is. Whether the index is open
       // is checked under its lock (a compaction closes it for the moment
       // in which it installs its file).
-      await _flushPending();
+      await _flushPending(sync: true);
     } on Object catch (error, stack) {
       _reportFlushFailure(error, stack);
     }
@@ -3507,13 +5707,17 @@ final class DiskStore extends CacheStore {
       // - marked before; the index is written anew, and the write of what
       //   was queued meanwhile fails: twice.
       try {
-        await _flushPending();
+        await _flushPending(sync: true);
       } on Object catch (error, stack) {
         _reportFlushFailure(error, stack);
       }
     }
+    if (!Platform.isWindows) await _deleteFilesOfReadsLetGo();
+    await _retryingSome;
     await _deleting;
     await _retryPendingDeletes();
+    // The mark of a removal goes when what it marks is written now.
+    await _unmarkIfDone();
     _closed = true;
     _generation++;
     // One that the flushes above scheduled (after an attempt to write the
@@ -3564,6 +5768,14 @@ final class DiskStore extends CacheStore {
     }
     _deferredDeletes.clear();
   }
+}
+
+/// No directory at the path of a store that could not open its directory,
+/// when it deletes what earlier runs stored there (see
+/// [DiskStore.beforeClear]).
+final class _DirectoryNotFound extends FileSystemException {
+  const _DirectoryNotFound(String path)
+    : super('No directory found at this path', path);
 }
 
 /// An error of reading a body file, within the decryption of the body.
@@ -3931,6 +6143,13 @@ final class _DiskWriter implements StagedCacheWriter {
     await _store._delete(_tmp);
   }
 }
+
+/// What [DiskStore._readIndex] read: the index, or the error that it met.
+typedef _IndexRead = ({_IndexData? data, (Object, StackTrace)? failure});
+
+/// What [DiskStore._readPartials] read: the files to delete in the
+/// directory of parts, or the error that its listing met.
+typedef _PartialsRead = ({List<String> left, (Object, StackTrace)? failure});
 
 /// Retries a file operation that can fail for a moment on Windows when
 /// another program (such as antivirus software) has the file open.

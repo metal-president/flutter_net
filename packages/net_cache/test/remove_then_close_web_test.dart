@@ -12,12 +12,15 @@ import 'package:web/web.dart' as web;
 
 void main() {
   final url = Uri.parse('https://example.com/me');
+  late String name;
 
-  test('what remove removed right before a close is gone when the '
-      'database is opened next', () async {
-    final name = 'net_cache_close_${DateTime.now().microsecondsSinceEpoch}';
+  setUp(() {
+    name = 'net_cache_close_${DateTime.now().microsecondsSinceEpoch}';
     addTearDown(() => web.window.indexedDB.deleteDatabase(name));
-    NetCache open({bool serves = true}) => NetCache(
+  });
+
+  NetCache open({bool serves = true}) {
+    final cache = NetCache(
       store: IndexedDbStore(name: name),
       memoryMaxBytes: 0,
       logLevel: LogLevel.none,
@@ -31,20 +34,62 @@ void main() {
             : http.Response('', 500),
       ),
     );
+    addTearDown(cache.close);
+    return cache;
+  }
+
+  Future<NetCache> withTheResponseOfA() async {
     final cache = open();
     await cache.get(url, headers: {'authorization': 'Bearer A'});
     await cache.flush();
-    final removing = cache.remove(url);
-    final closing = cache.close();
-    expect(await removing, 1);
-    await closing;
+    return cache;
+  }
+
+  /// The status of the stored response when the database is opened next.
+  Future<int> atTheNextStart() async {
     final next = open(serves: false);
-    addTearDown(next.close);
     final response = await next.get(
       url,
       headers: {'authorization': 'Bearer B'},
       policy: CachePolicy.cacheOnly,
     );
-    expect(response.statusCode, 504);
+    await next.close();
+    return response.statusCode;
+  }
+
+  test('what remove removed right before a close is gone when the '
+      'database is opened next', () async {
+    final cache = await withTheResponseOfA();
+    final removing = cache.remove(url);
+    final closing = cache.close();
+    expect(await removing, 1);
+    await closing;
+    expect(await atTheNextStart(), 504);
+  });
+
+  test('what a removeWhere removed right before a close is gone when the '
+      'database is opened next', () async {
+    final cache = await withTheResponseOfA();
+    final removing = cache.removeWhere((entry) => true);
+    final closing = cache.close();
+    expect(await removing, 1);
+    await closing;
+    expect(await atTheNextStart(), 504);
+  });
+
+  test('a sign-out that reads a response and right after, without waiting, '
+      'removes and closes: what it removed is gone when the database is '
+      'opened next', () async {
+    final cache = await withTheResponseOfA();
+    // Its body is not stored yet when the call returns.
+    await cache.get(
+      Uri.parse('https://example.com/api/session'),
+      headers: {'authorization': 'Bearer A'},
+    );
+    final removing = cache.remove(url);
+    final closing = cache.close();
+    expect(await removing, 1);
+    await closing;
+    expect(await atTheNextStart(), 504);
   });
 }

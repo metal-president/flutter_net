@@ -30,6 +30,16 @@ final class HeldStore extends CacheStore {
   /// The partial bodies kept, by key.
   final partials = <String, CacheEntry>{};
 
+  /// When set, [remove] waits for it before it removes.
+  Completer<void>? removing;
+
+  /// What [remove] of an id waits for before it removes, by id.
+  final removeGates = <String, Completer<void>>{};
+
+  /// The ids that [remove] was called with, in order (also those that
+  /// wait).
+  final removeCalls = <String>[];
+
   /// Whether the writers fail the next bytes they are given.
   var failWrites = false;
 
@@ -49,6 +59,11 @@ final class HeldStore extends CacheStore {
   void releaseAll() {
     final opening = this.opening;
     if (opening != null && !opening.isCompleted) opening.complete();
+    final removing = this.removing;
+    if (removing != null && !removing.isCompleted) removing.complete();
+    for (final gate in removeGates.values) {
+      if (!gate.isCompleted) gate.complete();
+    }
     for (final gates in [finishing, preparing, committing, keeping, aborting]) {
       for (final gate in gates.values) {
         if (!gate.isCompleted) gate.complete();
@@ -95,6 +110,9 @@ final class HeldStore extends CacheStore {
 
   @override
   Future<void> remove(String id) async {
+    removeCalls.add(id);
+    await removing?.future;
+    await removeGates[id]?.future;
     await inner.remove(id);
     events.add('remove $id');
   }

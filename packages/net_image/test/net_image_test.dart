@@ -1252,20 +1252,20 @@ void main() {
       tester,
     ) async {
       images.image(other, bytes: FakeNetImage.solidPng(8, 8));
-      await tester.pumpWidget(
-        app(
-          const Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              NetImage(url, headers: {'authorization': 'Bearer a'}),
-              NetImage(other),
-            ],
-          ),
-        ),
+      Widget screen(String user) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          NetImage(url, headers: {'authorization': user}),
+          const NetImage(other),
+        ],
       );
+      await tester.pumpWidget(app(screen('Bearer a')));
       await load(tester);
       await tester.pumpAndSettle();
       expect(await completed(tester, NetImage.clearAuthorized()), 1);
+      // The headers of the next user (those of before the call are not
+      // sent again).
+      await tester.pumpWidget(app(screen('Bearer b')));
       await load(tester);
       await tester.pumpAndSettle();
       expect(images.requests(url), 2);

@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'cache_entry.dart';
+import 'cache_info.dart';
 import 'memory_store.dart';
 import 'staged_writer.dart' as staged;
 import 'staged_writer.dart' show StagedCacheWriter;
@@ -15,7 +16,7 @@ import 'store.dart';
 /// other. The memory part holds at most [memoryBytes]; entries are removed
 /// in the order of [CacheStore.evictionCandidates] (by the time of `clock`),
 /// and [onEvicted] is called for each.
-final class SplitStore extends CacheStore {
+final class SplitStore extends CacheStore implements CloseAwareStore {
   /// Creates a split store over [main].
   SplitStore(
     this.main, {
@@ -263,6 +264,21 @@ final class SplitStore extends CacheStore {
     await _memory.clear();
     await main.clear();
   }
+
+  // The memory part keeps nothing beyond its entries.
+  @override
+  Future<void> beforeClear(CacheClearScope scope) => main.beforeClear(scope);
+
+  @override
+  void closeStarted() {
+    if (main case final CloseAwareStore main) main.closeStarted();
+  }
+
+  @override
+  Future<void> clearsDone() => main.clearsDone();
+
+  @override
+  Stream<CacheClearScope> get clearedElsewhere => main.clearedElsewhere;
 
   @override
   bool get keepsEvictionOrder => main.keepsEvictionOrder;

@@ -1,0 +1,40 @@
+name: CI (release branch)
+
+# The jobs of ci.yaml at each push to a release branch, before the branch
+# has a pull request. Once it has an open pull request, the run of ci.yaml
+# for that pull request checks each push and this workflow skips its jobs,
+# so that a commit is not checked twice. The jobs here are named
+# "release / <job>", so that they never stand for a required check of the
+# pull request.
+on:
+  push:
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      open: ${{ steps.find.outputs.open }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq length)
+          echo "Open pull requests from $BRANCH: $count"
+          if [ "$count" -gt 0 ]; then open=true; else open=false; fi
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: pull-request
+    # Also runs when the job above failed.
+    if: ${{ !cancelled() && needs.pull-request.outputs.open != 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yaml

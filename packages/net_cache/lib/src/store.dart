@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'byte_range.dart';
 import 'cache_entry.dart';
+import 'cache_info.dart';
+import 'errors.dart';
 import 'slices.dart';
 
 /// Where a `NetCache` keeps responses: their metadata ([CacheEntry]) and
@@ -75,6 +77,10 @@ abstract class CacheStore {
 
   /// The body of [entry] with all its stored headers, or null when it is
   /// missing. A store that finds the body missing removes the entry.
+  ///
+  /// The stream of the body ends at its first error: the cache passes on
+  /// what a stream sends after an error as it comes, and the stores of
+  /// this package close their streams after one.
   Future<StoredResponse?> openRead(CacheEntry entry);
 
   /// Like [openRead], but the body holds only the bytes from [start]
@@ -130,6 +136,62 @@ abstract class CacheStore {
 
   /// Removes every entry and body, and every partial body.
   Future<void> clear();
+
+  /// Called by the cache before it removes the entries of [scope]: at the
+  /// start of `NetCache.clearAuthorized` ([CacheClearScope.authorized]),
+  /// of `NetCache.clear` ([CacheClearScope.all]) and of a
+  /// `NetCache.removeWhere` with `forSignOut` (a removal for a sign-out:
+  /// [CacheClearScope.all], although it removes only what its test
+  /// matches), before their calls of [findIds], [remove] or [clear], under
+  /// the lock that the commits and the removals of the cache take.
+  ///
+  /// For a store that keeps what those calls do not reach, such as what
+  /// earlier runs stored in a directory that the store could not open
+  /// (see `DiskStore`): the store removes it here, or throws. The cache
+  /// then goes on with the removal, and its `onError` gets a
+  /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear]
+  /// (the error that the store threw, when it is one already). A store
+  /// that wraps another one passes the call on.
+  ///
+  /// Does nothing by default.
+  Future<void> beforeClear(CacheClearScope scope) async {}
+
+  /// Called by the cache once the removals that it began with
+  /// [beforeClear] have ended, the cache had the store write them
+  /// ([flush]), and the cache keeps nothing that it could not remove: at
+  /// the end of `NetCache.clearAuthorized`, `NetCache.clear` and a
+  /// `NetCache.removeWhere` with `forSignOut` (unless another one is
+  /// running), and of `NetCache.flush` and `NetCache.close` (before it
+  /// calls [close]; never after). It can come when nothing was
+  /// removed too.
+  ///
+  /// For a store that marks a removal on its storage, so that the next
+  /// start does it again when the app ends before the removal is written
+  /// (see `DiskStore`): the store lets the mark go once what it marks is
+  /// written. A store that wraps another one passes the call on. When
+  /// files of those removals are left (see `DiskStore`), it can throw a
+  /// [NetCacheStoreException] whose [NetCacheStoreException.incompleteClear]
+  /// is set: the cache gives it to its `onError`.
+  ///
+  /// Does nothing by default.
+  Future<void> clearsDone() async {}
+
+  /// The removals that another store of the same storage starts, as this
+  /// store learns of them: for a store whose storage other stores use at
+  /// the same time (the tabs of a site share the database of an
+  /// `IndexedDbStore`), a sign-out ([CacheClearScope.authorized]) or a
+  /// clear ([CacheClearScope.all]) of the other store. The cache listens:
+  /// it signs out as well (it stops the writes of authorized requests,
+  /// forgets what it holds in memory of the scope, removes the entries of
+  /// the scope that the store lists, and its `updates` receive a
+  /// [CacheChangeType.cleared] change), without calling [beforeClear],
+  /// [clear] or [flush] for it, and requests wait for that removal as for
+  /// a sign-out of its own. A store that is told a clear forgets what it
+  /// lists of the storage that the other store empties before it tells it
+  /// here. A store that wraps another one passes it on.
+  ///
+  /// Empty by default.
+  Stream<CacheClearScope> get clearedElsewhere => const Stream.empty();
 
   /// The bytes that the stored bodies take: the sum of their sizes, or
   /// more for a store that keeps them encoded (such as `DiskStore` with a
@@ -245,11 +307,41 @@ abstract class CacheStore {
   Future<void> removePartial(String key) async {}
 
   /// Writes pending metadata, such as access times.
+  ///
+  /// A store that cannot write a removal of the cache since [beforeClear]
+  /// here, so that a later run of the app may find what was removed,
+  /// throws a [NetCacheStoreException] with
+  /// [NetCacheStoreException.incompleteClear]: the cache gives it to its
+  /// `onError` as it is, as a sign-out that is not done (see
+  /// `NetCache.clearAuthorized`).
   Future<void> flush();
 
   /// Writes pending metadata and releases the store's resources. The store
   /// is not used after this.
   Future<void> close();
+}
+
+/// What a [CacheStore] implements to be told when the close of its cache
+/// starts.
+///
+/// For a store that keeps a directory that another store of the same
+/// isolate may open meanwhile, as a `DiskStore` does: that other store waits
+/// for the close of this one instead of finding the directory held, also while
+/// the cache still ends its own work. A store of your own that wraps a store
+/// that is one implements it too, and passes [closeStarted] on: else the
+/// other store waits only from the [CacheStore.close] of the store behind
+/// it, and finds the directory held before that.
+///
+/// A type of its own, apart from [CacheStore], so that a store that
+/// implements [CacheStore] has nothing to add for it.
+abstract interface class CloseAwareStore {
+  /// Called by the cache when its `NetCache.close` starts, before it ends
+  /// its own work (it stops its downloads, and waits for the writes and
+  /// removals in progress) and calls [CacheStore.close]: the store is
+  /// closing from now on. Called once, also when the store was not used
+  /// yet. What it throws goes to the `onError` of the cache, as a
+  /// `NetCacheStoreException`, and the close goes on.
+  void closeStarted();
 }
 
 /// Writes one body into a [CacheStore].

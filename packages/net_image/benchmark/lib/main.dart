@@ -12,8 +12,12 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'benchmarks.dart';
+import 'restart.dart';
 
-void main() {
+Future<void> main() async {
+  // A run of the benchmark of the images shown after a restart, which
+  // bin/restart.dart starts.
+  if (await runRestartBenchmarkIfAsked()) return;
   runApp(const BenchmarkApp());
 }
 

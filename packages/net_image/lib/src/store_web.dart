@@ -36,6 +36,11 @@ typedef DiskStoreErrorHandler = void Function(
 /// Whether disk stores are available.
 const bool diskStoresAvailable = false;
 
+/// Whether [a] and [b] keep their entries in the same directory: never on
+/// the web, which has none (two stores of one IndexedDB database can be
+/// open at once).
+bool sameDiskDirectory(CacheStore a, CacheStore b) => false;
+
 /// Whether [store] keeps its entries on disk: an [IndexedDbStore] that
 /// could open its database.
 Future<bool> storeUsesDisk(CacheStore store) async {

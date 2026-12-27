@@ -35,8 +35,20 @@ Package rules:
 - Dependencies come only from the Dart and Flutter teams. The one
   exception: `net_svg` gets `xml` and `petitparser` through `flutter_svg`.
   No package has native code of its own.
-- No synchronous I/O on the main isolate. Timers stop when a cache is
-  closed or a widget is disposed.
+- No synchronous I/O on the main isolate, with one exception: the setters
+  of `NetImage.defaultCache` and `NetImage.memoryCache` compare the
+  directory of the new cache with those of the caches that they replace
+  (`sameDiskDirectory` in `packages/net_image/lib/src/store_io.dart`), and,
+  while a sign-out with a cache runs, with those of its caches that are
+  closed (also for a default cache that `net_image` makes, and a cache of
+  the app's own that it first loads an image through). A setter cannot wait,
+  and a replaced cache on the same directory must be closed before the new
+  one opens there. The compare creates the directory of the new cache and
+  lets the system resolve the paths (`createSync`,
+  `resolveSymbolicLinksSync`): about 10 µs a call on a local disk on Linux
+  (5 to 25 µs), about 50 µs when it creates three levels, a few ms at worst
+  under load, and longer on a network disk, where a call can stall.
+- Timers stop when a cache is closed or a widget is disposed.
 - The clock, the HTTP client and the store can be replaced, so every
   behavior can be tested without real time or network.
 - Cache behavior tests are tables of cases (headers in, decision out).
@@ -72,9 +84,17 @@ store, against a fake server whose responses change and that answers in
 random pieces, with errors and cut-off bodies, some with file operations
 that fail or wait. It checks every body against its version (its ETag and
 a header name the version, and the body is made from it), that no
-operation hangs, that the store stays within its limits, and, after the
+operation hangs, that the store stays within its limits, that a close
+with no operation running gives up none of its waits and takes less than
+3 s, and, after the
 store closes, one body and one headers file per entry and no temporary
-file. Each run follows a seed: the operations and the server's answers
+file. The users of a run sign out one after the other: each
+`clearAuthorized` and each `clear` is the sign-out of the user of that
+moment, a response to an authorized request names its user, and no
+request that starts once a sign-out has begun may get a response, or the
+part of a body, of a user who was signing out or had signed out by then.
+Each run
+follows a seed: the operations and the server's answers
 of a seed are the same at every run, while the timing of files and timers
 varies, so a failure may need a few runs of its seed to show again.
 `dart test` runs a few seeds; for more, or to run again the seed and the
@@ -87,9 +107,37 @@ STRESS_SEED=1234 STRESS_OPS=600 dart test -t stress   # one seed
 STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 dart test -t stress
 ```
 
-The browser test (`test/stress_web_test.dart`) runs fixed seeds.
+The browser test (`test/stress_web_test.dart`) runs fixed seeds. The
+weekly workflow runs many seeds on Linux, macOS and Windows.
 
-The weekly workflow runs many seeds on Linux, macOS and Windows.
+### Sign-out rules
+
+What a sign-out promises is written as tables of tests:
+`packages/net_cache/test/sign_out_rules.dart` (each way in which the cache
+would use a response of the user before, with each store),
+`sign_out_file_failures_test.dart` (each kind of file operation that a
+`clearAuthorized` and a `clear` of one `DiskStore` do and that its hooks
+`debugBeforeFileOperation` and `debugBeforeIndexAppend` report, failing
+or waiting; the store holds responses of the user, the part of an
+interrupted download of that user and a response without credentials.
+Other states and calls, such as a write in progress, a compaction of the
+index or a close, do kinds that it has no rows for) and
+`packages/net_image/test/sign_out_rules_test.dart` (the images). A row
+that does not hold yet is skipped with the work that it waits for;
+`--run-skipped` runs those too.
+
+One of the promises: a sign-out that could not remove everything that it
+removes tells it with an error whose `incompleteClear` is set (to the
+`onError` of the cache, or of the store where the `net_cache` README says
+so). Files that nothing names any more, from which no response can come
+back, are not always told that way, and some not at all. For example,
+when a `DiskStore` that could not open its directory sweeps what earlier
+runs stored there, and cannot delete bodies or headers once the index
+file and the files that describe partial bodies are gone, only the
+`onError` of the store and the log are told of them, without
+`incompleteClear`; the next store that opens the directory deletes them
+while it opens (see "A sign-out while the store works in memory" in the
+`net_cache` README).
 <!-- /repo-specific -->
 
 <!-- shared: versions -->
@@ -213,11 +261,14 @@ The weekly workflow runs many seeds on Linux, macOS and Windows.
 
 <!-- repo-specific: ci -->
 CI (`.github/workflows/ci.yaml`) runs these jobs on the stable Flutter in
-`.fvmrc`:
+`.fvmrc`, for pull requests and pushes to `main`. A push to a release branch
+(`release/**`) runs them through `.github/workflows/ci-release.yaml`, named
+`release / <job>`, until the branch has an open pull request; from then on
+only the pull request's run checks each push.
 
 - `analyze-test`: format, analyze, the README code examples, the tests of
-  every package and example, and `dart pub publish --dry-run` of every
-  package. It always runs.
+  every package, example and benchmark, and `dart pub publish --dry-run` of
+  every package. It always runs.
 - `analyze-test-lowest`: analyze and the tests after `flutter pub
   downgrade`. The root `pubspec.yaml` raises two lower bounds of tools
   (`frontend_server_client`, `platform`) whose oldest versions do not run
@@ -241,18 +292,17 @@ step skipped, so that their checks still report.
 The benchmark workflow (`.github/workflows/benchmark.yaml`) runs the
 `net_cache` benchmarks (`packages/net_cache/benchmark`, see its README: the
 disk store, first fetches and the first byte of the proxy) on pull requests
-and pushes to `main` that change `packages/net_cache` or the workflow, and
-weekly on `main`. It runs the compiled benchmark three times, takes the
-median of each result, and
-compares them with the latest run on `main` (kept in the Actions cache). It
-adds a warning for each result 30% or more slower (and, for times, at least
-0.5 ms or 0.05 µs slower), and for each result over its limit (a 99th
-percentile of the slices of the cache's work over 2 ms, index memory over
-500 bytes per entry); the longest slices and event-loop pauses, which
-include garbage collection, and the slices of `entries()` are shown for
-reference only. It never fails for these, since shared runners vary. The table is in the run summary and the
-results are an artifact of the run. A run on `main` becomes the next
-reference.
+and pushes to `main` that change `packages/net_cache`, `packages/net_image` or
+the workflow, and weekly on `main`. It runs the compiled benchmark three
+times, takes the median of each result, and compares them with the latest run
+on `main` (kept in the Actions cache). It adds a warning for each result 30%
+or more slower (and, for times, at least 0.5 ms or 0.05 µs slower), and for
+each result over its limit (a 99th percentile of the slices of the cache's
+work over 2 ms, index memory over 500 bytes per entry); the longest slices and
+event-loop pauses, which include garbage collection, and the slices of
+`entries()` are shown for reference only. It never fails for these, since
+shared runners vary. The table is in the run summary and the results are an
+artifact of the run. A run on `main` becomes the next reference.
 
 The disk store benchmarks run on a phone in the Flutter app in
 `packages/net_cache/benchmark` (`flutter run --profile`), where the slice
@@ -265,12 +315,24 @@ in Chrome, as the paragraph says.
 `packages/net_image/benchmark` measures the BlurHash decoding and encoding
 the same way, from the command line (`dart build cli`, since a dependency
 has build hooks) or in its Flutter app; decoding to 32 × 32 has a limit of
-1 ms. It does not run in CI.
+1 ms; these do not run in CI. It also measures the time to show 12
+images from the disk cache after a restart, with its Linux desktop app in
+profile mode (each run a new process): the benchmark workflow runs that
+one on changes to `net_image` or `net_cache` too, and compares it with the
+latest run on `main` in the same way.
 
-The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis,
-the tests, the README code examples, the web tests and builds, and the
-Android and iOS builds (with Swift Package Manager and with CocoaPods) on
-the latest Flutter beta.
+The weekly workflow (`.github/workflows/weekly.yaml`) runs the analysis, the
+tests, the README code examples, the web tests and builds, and the Android and
+iOS builds (with Swift Package Manager, and with CocoaPods for the example
+that has iOS plugins) on the latest Flutter beta. On the Flutter version of
+`.fvmrc`, it also runs the stress test of `net_cache` with many seeds, the
+tests of `net_cache` and `net_image` on Linux with as many busy processes as
+CPUs, and the tests of `net_cache` on Windows five times. To run it on a
+release branch, start it by hand (a schedule runs on the default branch only):
+
+```sh
+gh workflow run weekly.yaml --ref release/<version>
+```
 <!-- /repo-specific -->
 
 ## History and commits

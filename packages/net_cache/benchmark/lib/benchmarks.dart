@@ -171,6 +171,42 @@ Future<LoadTiming> measureLoad(
   }
 }
 
+/// Measures the first hit after a restart: a new cache, without a memory
+/// layer, on the store in [directory], which holds [url] with a body of
+/// [size] bytes, gets [url]. Returns how long the get took, in
+/// milliseconds: with the opening of the store, which the get starts, or
+/// without it when [storeOpen] (the store is opened first).
+Future<double> measureFirstHit(
+  Directory directory,
+  String url,
+  int size, {
+  bool storeOpen = false,
+}) async {
+  final store = DiskStore(directory, maxBytes: 1 << 40);
+  final cache = NetCache(
+    store: store,
+    client: FakeNetwork(),
+    memoryMaxBytes: 0,
+    logLevel: LogLevel.none,
+  );
+  try {
+    if (storeOpen && !await store.isDiskAvailable()) {
+      throw StateError('the store did not open its directory');
+    }
+    final uri = Uri.parse(url);
+    final watch = Stopwatch()..start();
+    final response = await cache.get(uri);
+    watch.stop();
+    if (response.cacheInfo.source != CacheSource.cache ||
+        response.bodyBytes.length != size) {
+      throw StateError('not a hit');
+    }
+    return _ms(watch.elapsed);
+  } finally {
+    await cache.close();
+  }
+}
+
 /// Runs [action] and returns how long it took, the slices of the cache's
 /// work meanwhile (reported by the cache between two returns to the event
 /// loop: see [limitedSliceMs], and the longest), and the longest pause of
@@ -234,10 +270,18 @@ final class DiskStoreBenchmark {
       bool encrypted,
     })?
     load,
+    Future<double> Function(
+      Directory directory,
+      String url,
+      int size, {
+      bool storeOpen,
+    })?
+    firstHit,
     this.onResult,
     this.onProgress,
   }) : sliceLimitMs = sliceLimitMs ?? defaultSliceLimitMs,
-       load = load ?? measureLoad;
+       load = load ?? measureLoad,
+       firstHit = firstHit ?? measureFirstHit;
 
   /// An empty directory for the stores.
   final Directory root;
@@ -266,6 +310,17 @@ final class DiskStoreBenchmark {
   })
   load;
 
+  /// Measures one first hit after a restart (see [measureFirstHit]); the
+  /// command line tool runs it in a new process, so that nothing is open,
+  /// loaded or warm beforehand.
+  final Future<double> Function(
+    Directory directory,
+    String url,
+    int size, {
+    bool storeOpen,
+  })
+  firstHit;
+
   /// Called with each result as soon as it is known.
   final void Function(BenchmarkResult result)? onResult;
 
@@ -284,11 +339,14 @@ final class DiskStoreBenchmark {
     await _encryptedIndexLoad(quick ? 1000 : 10000);
     await _lookups(quick ? 1000 : 10000);
     await _scans(10000);
-    for (final size
-        in quick
-            ? const [50 * 1024, 500 * 1024]
-            : const [50 * 1024, 500 * 1024, 5 * 1024 * 1024]) {
+    final hitSizes = quick
+        ? const [50 * 1024, 500 * 1024]
+        : const [50 * 1024, 500 * 1024, 5 * 1024 * 1024];
+    for (final size in hitSizes) {
       await _diskHits(size);
+    }
+    for (final size in hitSizes) {
+      await _firstHitsAfterRestart(size);
     }
     // With the test cipher of package:net_cache/testing.dart: what the
     // store adds around encryption (a real cipher has its own cost).
@@ -579,10 +637,22 @@ final class DiskStoreBenchmark {
     }
   }
 
+  /// [size] in KB or MB.
+  static String _sizeLabel(int size) => size >= 1024 * 1024
+      ? '${size ~/ (1024 * 1024)} MB'
+      : '${size ~/ 1024} KB';
+
+  /// A body of [size] bytes.
+  static Uint8List _bytes(int size) {
+    final bytes = Uint8List(size);
+    for (var i = 0; i < size; i++) {
+      bytes[i] = i & 0xff;
+    }
+    return bytes;
+  }
+
   Future<void> _diskHits(int size, {bool encrypted = false}) async {
-    final label = size >= 1024 * 1024
-        ? '${size ~/ (1024 * 1024)} MB'
-        : '${size ~/ 1024} KB';
+    final label = _sizeLabel(size);
     onProgress?.call('Hits of $label${encrypted ? ', encrypted' : ''}');
     final directory = _dir('hits_${size}_$encrypted');
     // No memory layer: every hit reads the body file.
@@ -597,10 +667,7 @@ final class DiskStoreBenchmark {
       logLevel: LogLevel.none,
     );
     final url = Uri.parse('https://example.com/body_$size');
-    final bytes = Uint8List(size);
-    for (var i = 0; i < size; i++) {
-      bytes[i] = i & 0xff;
-    }
+    final bytes = _bytes(size);
     await cache.put(url, bytes, freshFor: const Duration(days: 1));
     final file = File('${root.path}${Platform.pathSeparator}raw_$size');
     await file.writeAsBytes(bytes, flush: true);
@@ -632,6 +699,43 @@ final class DiskStoreBenchmark {
       _report('For reference: reading the $label file', median(reads), 'ms');
     }
     await cache.close();
+  }
+
+  /// The first hit after a restart, with no memory layer: a new cache on a
+  /// store that holds one entry, closed beforehand (on the command line,
+  /// in a new process each time), whose files the system may still have
+  /// in memory, as after a quick restart. Measured with the opening of the
+  /// store, which the hit starts, and, alternately, once the store is open.
+  Future<void> _firstHitsAfterRestart(int size) async {
+    final label = _sizeLabel(size);
+    onProgress?.call('First hits of $label after a restart');
+    final directory = _dir('first_hit_$size');
+    final url = 'https://example.com/first_$size';
+    final cache = NetCache(
+      store: DiskStore(directory, maxBytes: 1 << 40),
+      client: FakeNetwork(),
+      memoryMaxBytes: 0,
+      logLevel: LogLevel.none,
+    );
+    await cache.put(url, _bytes(size), freshFor: const Duration(days: 1));
+    await cache.close();
+    final rounds = quick ? 5 : 15;
+    final opening = <double>[];
+    final open = <double>[];
+    for (var i = 0; i < rounds; i++) {
+      opening.add(await firstHit(directory, url, size));
+      open.add(await firstHit(directory, url, size, storeOpen: true));
+    }
+    _report(
+      'First hit after a restart, $label body, opening the store',
+      median(opening),
+      'ms',
+    );
+    _report(
+      'First hit after a restart, $label body, once the store is open',
+      median(open),
+      'ms',
+    );
   }
 
   Future<void> _writes(int count, {bool encrypted = false}) async {

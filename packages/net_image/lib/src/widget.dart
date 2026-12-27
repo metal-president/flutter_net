@@ -202,6 +202,22 @@ class NetImage extends StatefulWidget {
 
   /// Request headers. They are not part of the cache key; a server that
   /// varies the image by a header says so with `Vary`.
+  ///
+  /// Pass credentials with [headersBuilder], also a key that all users of
+  /// the app share: fixed headers with credentials that the widget got
+  /// before a call of [NetImage.clearAuthorized] or [NetImage.clearAll], or
+  /// while it ran, are not sent after the call, nor after a clear that
+  /// another tab made, nor after one that the app made, after the widget
+  /// first had them, of the cache that it has them with; the widget then
+  /// shows its `errorBuilder` (see
+  /// [NetImage.clearAuthorized]).
+  ///
+  /// Names that differ only in case name one header, which is sent once,
+  /// with the last value given. From this widget, the cache's
+  /// `isAuthorized` gets the headers with the names as they were given, in
+  /// a map that finds them in any case (as the cache gives it those of a
+  /// request) and that it cannot change; headers that give a name again in
+  /// another case count as credentials when they do with either value.
   final Map<String, String>? headers;
 
   /// Returns request headers, called only when the network is needed.
@@ -211,8 +227,10 @@ class NetImage extends StatefulWidget {
   ///
   /// Clear such a cache through [NetImage.clearAuthorized] or
   /// [NetImage.clearAll] (given as their `cache`), not with its own
-  /// `clear` or `clearAuthorized`: those do not tell the widgets, and the
-  /// decoded images would stay on screen and in memory.
+  /// `clearAuthorized`: that one does not remove what [NetImage.put]
+  /// stored under the URLs that were loaded with credentials. (After its
+  /// own `clear` or `clearAuthorized`, the widgets drop the decoded images
+  /// once the cache has removed.)
   final NetCache? cache;
 
   /// Which default cache to use.
@@ -361,7 +379,17 @@ class NetImage extends StatefulWidget {
   ///
   /// - [client]: the HTTP client of the image requests.
   /// - [cacheDirectory]: the directory of [defaultCache] (by default a
-  ///   `net_image` folder in the application cache directory).
+  ///   `net_image` folder in the application cache directory). Its names on the
+  ///   way (also those of the current directory, when the path is relative) are
+  ///   to be UTF-8: with another name, the default cache can wait for ever to
+  ///   open, and a sign-out with it, and the replacement of a cache (or, during
+  ///   a sign-out with a cache that is closed meanwhile, a cache that this
+  ///   package makes or first uses) can stop the isolate. While a cache uses
+  ///   it, do not change a link on the way to it, or the current directory when
+  ///   the path is relative: its store goes on in the directory that it opened
+  ///   (unless its resolved path has U+FFFD: see `DiskStore.directory`), but a
+  ///   cache set in place of that one can open the other directory, and a
+  ///   sign-out then leaves what was stored in the first.
   /// - [diskCacheBytes]: the disk size of [defaultCache] (200 MB; 50 MB in
   ///   IndexedDB on the web).
   /// - [memoryCacheBytes]: the memory size of the default caches (32 MB).
@@ -372,6 +400,20 @@ class NetImage extends StatefulWidget {
   ///   `dart:developer`.
   /// - [onError]: called for every failed load, for example to send it to
   ///   an analytics service.
+  /// - [onCacheError]: called with the errors that fail no load of the caches
+  ///   that [NetImage] makes (the default caches, [defaultCache] and
+  ///   [memoryCache], unless the app set one there, and one that [createCache]
+  ///   makes without arguments): those that their `NetCache` gives its
+  ///   `onError` (a failed write to the store, or a failed revalidation in the
+  ///   background, for example), and those that the store of such a disk cache
+  ///   gives its own (a failed write of its index, or the switch to memory). A
+  ///   [NetCacheStoreException] whose [NetCacheStoreException.incompleteClear]
+  ///   is set tells that [clearAuthorized] or [clearAll] could not remove
+  ///   everything: see "Signing out" in the README. These errors are logged
+  ///   too. Not called for another cache of your own (one that you make with
+  ///   `NetCache`, or with [createCache] given a store or a client: give it an
+  ///   `onError`), nor for a failed load (see [onError]). An error that it
+  ///   throws is logged.
   /// - [formats]: image formats shown in addition to those the platform
   ///   decodes, tried in this order, such as `svgFormat` of the `net_svg`
   ///   package. They replace the formats registered before.
@@ -383,12 +425,15 @@ class NetImage extends StatefulWidget {
   ///   them across visits as the server's `Cache-Control` allows.
   ///
   /// [client], [maxRetries], logging, [onError] and [formats] apply to the
-  /// loads started after the call, also for `NetImageProvider`s used without a
-  /// `BuildContext`. [cacheDirectory], the sizes and [webPersistentCache]
-  /// apply only before the
-  /// default cache is created (before the first image loads); later they
-  /// are ignored with a warning. To change them then, assign a new cache
-  /// to [defaultCache].
+  /// loads started after the call, also for `NetImageProvider`s used
+  /// without a `BuildContext`; [onCacheError], to the errors after the
+  /// call, also of default caches that exist already. [cacheDirectory], the
+  /// sizes and [webPersistentCache] apply only before a default cache is
+  /// created (before the first image loads); later they are ignored with a
+  /// warning. To change the sizes then, assign a new cache on the same
+  /// directory to [defaultCache], or a new [memoryCache] (see
+  /// [defaultCache]: the one before is closed at once then; one in another
+  /// directory is kept open until the next sign-out clears it).
   static void configure({
     http.Client? client,
     String? cacheDirectory,
@@ -398,6 +443,7 @@ class NetImage extends StatefulWidget {
     LogLevel? logLevel,
     LogHandler? onLog,
     void Function(NetImageLoadException error)? onError,
+    void Function(Object error, StackTrace stackTrace)? onCacheError,
     List<NetImageFormat>? formats,
     bool? webPersistentCache,
   }) => NetImageGlobals.configure(
@@ -409,6 +455,7 @@ class NetImage extends StatefulWidget {
     logLevel: logLevel,
     onLog: onLog,
     onError: onError,
+    onCacheError: onCacheError,
     formats: formats,
     webPersistentCache: webPersistentCache,
   );
@@ -430,20 +477,69 @@ class NetImage extends StatefulWidget {
 
   /// The cache of [NetImageMode.disk]: a disk store of 200 MB in the
   /// application cache directory with a 32 MB memory layer in front of it,
-  /// heuristic freshness for images and 2 retries (see [configure]). On
-  /// the web it keeps images in memory, or with `webPersistentCache` in
-  /// IndexedDB (50 MB). Created on first use; may be replaced, which
-  /// closes the previous one.
+  /// heuristic freshness for images and 2 retries (see [configure]). On the
+  /// web it keeps images in memory, or with `webPersistentCache` in
+  /// IndexedDB (50 MB). Created on first use; may be replaced, best before
+  /// the first image loads. The cache that it replaces loads no image any
+  /// more, and is kept open until the next [clearAuthorized] or [clearAll]
+  /// without `cache` (each cache replaced before then): that call clears it
+  /// as it clears this one, and then closes it (not one that was given as
+  /// the `cache` of an image, which stays the app's), so that a cache that
+  /// opens its directory later (this default cache at the next start, for
+  /// example) does not give its images of the user who signed out to the
+  /// next user. The call returns once it is closed (with calls that
+  /// overlap, the last one to end); a cache closed this way loads nothing
+  /// when it is set or used again: make a new one. On the web, it is not
+  /// closed: every sign-out clears it again. What it cannot remove goes to its
+  /// `onError` as an `incompleteClear` (`onCacheError` of [configure], for one
+  /// that [NetImage] made), as for this one, and one whose clear throws stays
+  /// open for the next call. When the new cache uses the directory of the
+  /// one before, or of one replaced earlier that is still open (a
+  /// `DiskStore` there, or the default store of [createCache] with the same
+  /// `cacheDirectory`, also by another path to it), that one is closed at
+  /// once instead, as a directory can have one store open only: the clears
+  /// of the new one remove what was stored there, and a `DiskStore` (also
+  /// the default store) that opens the directory meanwhile waits until that
+  /// one has closed (10 seconds at most; then it finds the directory held).
+  /// Any other store counts as another directory (on the web, every store:
+  /// two can share an IndexedDB database), and so does a default store without
+  /// a `cacheDirectory` until one such store has looked up the application
+  /// cache directory. A store on a directory that a replaced cache still has
+  /// cannot use it for as long as the store is open (also once the replaced one
+  /// is closed): before the new cache is used, clear the one before through
+  /// [NetImage] ([clearAuthorized] with `cache`) and close it. Close a replaced
+  /// cache yourself only that way (or, when no other store needs its directory,
+  /// leave it open: the next sign-out clears it), as [NetImage] cannot clear it
+  /// once it is closed, and logs that at [LogLevel.info]. The widgets take
+  /// [clearAuthorized] with `cache` as a sign-out. Clear the caches through
+  /// [NetImage] at a sign-out: after a clear that goes around it, a widget with
+  /// fixed `headers` with credentials is held only when [NetImage] watched the
+  /// cache that was cleared, one that it had used or a [defaultCache] or
+  /// [memoryCache] made or set before the clear (on that cache; after a
+  /// clear in another tab, on every cache: see [clearAuthorized]).
   static NetCache get defaultCache => NetImageGlobals.diskCache;
 
-  static set defaultCache(NetCache cache) {
-    final old = NetImageGlobals.diskCacheOrNull;
-    NetImageGlobals.diskCache = cache;
-    if (old != null && !identical(old, cache)) unawaited(old.close());
-  }
+  static set defaultCache(NetCache cache) =>
+      NetImageGlobals.replaceDiskCache(cache);
 
   /// The cache of [NetImageMode.memory]: 32 MB in memory. Created on first
-  /// use; may be replaced.
+  /// use; may be replaced, best before the first image loads (see
+  /// [defaultCache]). A cache in memory (a `MemoryStore`) that it replaces,
+  /// which keeps nothing for the next start, is let go at once, with no
+  /// clear. Any other that it replaces (on disk, in IndexedDB, or with a
+  /// store of your own) is kept as one that [defaultCache] replaces, until
+  /// the next sign-out clears it and then closes it (see [defaultCache]),
+  /// unless it is the [defaultCache] too; once closed, it loads nothing when
+  /// it is set or used again. A cache in memory that it replaced and that is
+  /// used again after a sign-out (set again, as the `cache` of an image, or as
+  /// [defaultCache]) is cleared before it is used: what it kept from before
+  /// the sign-out is not shown. A widget with fixed `headers` with
+  /// credentials that it had before that clear (also those of the next
+  /// user) does not load through that cache, as after a clear that goes
+  /// around [NetImage] (see [defaultCache]), and a [NetImageProvider] used
+  /// directly with credentials (fixed, or from a `headersBuilder`) that is
+  /// the first to use it as its `cache` gets an empty image, and so does
+  /// [precache] with them, which returns false: use a new cache instead.
   static NetCache get memoryCache => NetImageGlobals.memoryCache;
 
   static set memoryCache(NetCache cache) => NetImageGlobals.memoryCache = cache;
@@ -457,8 +553,11 @@ class NetImage extends StatefulWidget {
   static Future<bool> isDiskAvailable({NetCache? cache}) =>
       storeUsesDisk((cache ?? defaultCache).store);
 
-  /// Creates a cache with the settings of [defaultCache], for example
-  /// with another [client].
+  /// Creates a cache with the settings of [defaultCache], when neither
+  /// [store] nor [client] is given ([freshness] and [retry] are then not
+  /// used). With either, it uses [store] (by default a memory store of
+  /// 32 MB, not the disk store of [defaultCache]: give a disk store of your
+  /// own to keep images on disk), [client], [freshness] and [retry].
   static NetCache createCache({
     CacheStore? store,
     http.Client? client,
@@ -548,12 +647,19 @@ class NetImage extends StatefulWidget {
       final target = NetImageGlobals.cacheFor(cache, mode);
       // As a load that may send credentials (see SignOutWatch): nothing
       // is sent while a sign-out is in progress.
+      final authorized =
+          headers != null && isAuthorizedRequest(target, headers);
       final signOutEnd = NetImageRegistry.signOutEnd;
-      if (signOutEnd != null &&
-          headers != null &&
-          isAuthorizedRequest(target, headers)) {
+      if (signOutEnd != null && authorized) {
         await signOutEnd;
         return false;
+      }
+      // As for a load with credentials: what [put] stores under its key
+      // goes at the next sign-out.
+      if (authorized) {
+        NetImageRegistry.markRequestedWithCredentials(
+          NetCache.keyOf(cacheKey ?? uri),
+        );
       }
       final signOuts = NetImageRegistry.signOuts;
       final info = await target.prefetchWithInfo(
@@ -624,12 +730,17 @@ class NetImage extends StatefulWidget {
 
   /// Removes the image at [target] (a URL or a cache key) from the caches
   /// and from Flutter's `ImageCache`, including every decoded size, and
-  /// reloads the `NetImage` widgets showing it.
+  /// reloads the `NetImage` widgets showing it. It asks every cache in
+  /// the turn of the call (also those that [defaultCache] replaced and
+  /// keeps until the next sign-out): one that closes right after the call
+  /// (the setter of [defaultCache] closes the one that it replaces when the
+  /// new one has its directory) removes before it closes.
   static Future<void> evict(String target, {NetCache? cache}) async {
     final key = NetCache.keyOf(target);
-    for (final c in _caches(cache)) {
-      await c.remove(target);
-    }
+    // From every cache in the turn of the call: a cache that the app
+    // closes right after the call (without waiting for it) removes before
+    // it closes.
+    await Future.wait([for (final c in _caches(cache)) c.remove(target)]);
     NetImageRegistry.evictVariants(key);
     for (final client in NetImageRegistry.clientsOf(key)) {
       client.reload(keepShown: false);
@@ -670,8 +781,12 @@ class NetImage extends StatefulWidget {
     }
   }
 
-  /// Removes every image from the default caches (or [cache]) and from
-  /// Flutter's `ImageCache`, and reloads the shown images.
+  /// Removes every image from the default caches (also those that
+  /// [defaultCache] replaced since, which it then closes: see
+  /// [defaultCache]; with [cache]: from that cache only, while on the web the
+  /// disk caches that [NetImage] makes share a database, and a clear of one is
+  /// a clear of them all) and from Flutter's `ImageCache`, and reloads the
+  /// shown images.
   ///
   /// It does all that [clearAuthorized] does, also in the other caches
   /// that images were loaded through (whose other responses stay, when
@@ -682,21 +797,31 @@ class NetImage extends StatefulWidget {
   /// such an image load again after the first frame that follows the end
   /// of the call), so that it can be called when the user signs out as
   /// well. The widgets that show other images load again at once, unless
-  /// they have a `headersBuilder`: those load again after the call too.
-  /// Close a cache that this call clears only once the call has returned.
-  /// One that was passed as [cache] and is closed while the call runs is
-  /// emptied all the same, and warnings can be logged. A cache of the
-  /// app's own that is closed while a call without [cache] runs can keep
-  /// its responses of authorized requests.
+  /// they have a `headersBuilder`: those load again after the call too (not
+  /// one with fixed headers with credentials of before the call, as after
+  /// [clearAuthorized]). Close a cache that this call clears only once the
+  /// call has returned. A default one, or one that was passed as [cache],
+  /// that is closed while the call runs is emptied all the same, and a
+  /// cache of the app's own that is closed while a call without [cache]
+  /// runs still loses its responses of authorized requests (the call asked it
+  /// once it knew it, and its `close` waits for that). Neither holds when its
+  /// store had not opened yet and another cache opens that directory first (see
+  /// [clearAuthorized]); warnings can be logged. A cache set as [defaultCache]
+  /// or [memoryCache] while the call runs, or another that [clearAuthorized]
+  /// says is asked while a call runs, is asked as [clearAuthorized] asks it: it
+  /// loses only what that call removes (its responses of authorized requests,
+  /// and what [put] stored under their URLs), also on the directory of a cache
+  /// that the call clears, where the other images can then stay.
   ///
   /// When a cache cannot be cleared (its store fails), this throws that
   /// failure, once the other caches are cleared and the images of
-  /// authorized requests are removed from every cache, the one that
-  /// failed included (see `NetCache.clear`): no image of the user who
-  /// signed out is left for the next one. A second failure is logged.
-  /// When the widgets could not be told first (for example, in debug mode,
-  /// the call during a build that [clearAuthorized] describes), that failure
-  /// is thrown instead, and the one of the cache is logged; the images of
+  /// authorized requests are removed from every cache, the one that failed
+  /// included (see `NetCache.clear`; not when it was closed while the call ran,
+  /// and another cache took its directory first, as above): no image of the
+  /// user who signed out is left for the next one. A second failure is logged.
+  /// When the widgets could not be told first (for example, in debug mode, the
+  /// call during a build that [clearAuthorized] describes), that failure is
+  /// thrown instead, and the one of the cache is logged; the images of
   /// authorized requests are removed from every cache all the same.
   ///
   /// Where no binding of Flutter exists (in a test without one, for
@@ -704,15 +829,14 @@ class NetImage extends StatefulWidget {
   /// nothing decoded or shown to forget. The default disk cache may not
   /// find its directory there unless [configure] gave it one
   /// (`cacheDirectory`): the lookup of the platform can need the binding,
-  /// as it does in a test. It then works in memory from then on, and what
-  /// an earlier run stored on the disk is not removed. [isDiskAvailable]
-  /// is false then: an app that checks it after a sign-out (see "Notes"
-  /// in the README) learns so that what is on the disk is still to be
-  /// removed. So call this once the binding exists, or with a [cache]
-  /// whose store needs none.
+  /// as it does in a test. It then works in memory until a binding
+  /// exists, and when it finds its directory then, it empties it before
+  /// it uses it: what an earlier run stored on the disk is removed then,
+  /// and not by this call. [isDiskAvailable] is false until then (see
+  /// "Notes" in the README).
   static Future<void> clearAll({NetCache? cache}) => _signOut(
     cache,
-    first: (caches) async {
+    first: (caches, failedFor) async {
       // Every cache, also when one of them cannot be cleared (a
       // `NetCache.clear` that fails still removes the responses of
       // authorized requests of its cache): the first failure is thrown
@@ -720,10 +844,21 @@ class NetImage extends StatefulWidget {
       // after it are logged.
       Object? failure;
       StackTrace? failureStack;
-      for (final c in caches) {
-        try {
-          await c.clear();
-        } on Object catch (error, stack) {
+      // Each in the turn of the call (see _signOut), its failure kept
+      // until the ones before have ended. (One that is closed throws at
+      // once.)
+      final clears = [
+        for (final c in caches)
+          Future<void>.sync(c.clear).then<(Object, StackTrace)?>(
+            (_) => null,
+            onError: (Object error, StackTrace stack) {
+              failedFor(c);
+              return (error, stack);
+            },
+          ),
+      ];
+      for (final cleared in clears) {
+        if (await cleared case (final error, final stack)) {
           if (failure == null) {
             failure = error;
             failureStack = stack;
@@ -751,14 +886,21 @@ class NetImage extends StatefulWidget {
 
   /// Removes the images stored from authorized requests (by default,
   /// requests with an `Authorization` or `Cookie` header) from the default
-  /// caches and from the other caches that images were loaded through
-  /// since the app started (with [cache]: from that cache only), together
-  /// with their decoded variants in Flutter's `ImageCache`, and loads the
-  /// widgets showing them again.
+  /// caches (also those that [defaultCache] replaced since, which it then
+  /// closes: see [defaultCache]) and from the other caches that images were
+  /// loaded through since the app started (with [cache]: from that cache
+  /// only, while the widgets take the call as a sign-out all the same; on the
+  /// web, the disk caches that [NetImage] makes share a database, and a clear
+  /// of one is a clear of them all), together with their decoded variants in
+  /// Flutter's `ImageCache`, and loads the widgets showing them again.
   /// Call it when the user signs out or switches accounts, once the
   /// credentials are cleared or replaced: the `ImageCache` keys do not
   /// include headers, so a decoded image of the previous user could
-  /// otherwise be shown. Returns how many stored entries were removed.
+  /// otherwise be shown. Returns how many stored entries were removed. A
+  /// response of an authorized request that a cache could not remove
+  /// counts too (`NetCache.clearAuthorized` leaves it out of its count):
+  /// the `onError` of that cache gets an `incompleteClear` for it
+  /// (`onCacheError` of [configure], for one that [NetImage] made).
   ///
   /// An image counts when its request was authorized, whether its response
   /// was stored or not: by the `headers` it was given, or by those its
@@ -766,68 +908,140 @@ class NetImage extends StatefulWidget {
   /// `client` adds itself cannot be told: such images are not found. What
   /// is stored under the URL of an image that counts, without the mark of
   /// an authorized request (an image that [put] stored), is removed too,
-  /// and that removal is written before this returns, unless the store
-  /// can neither write its index nor delete the files (see
-  /// `NetCache.clearAuthorized`). An image is certain to count for that
-  /// only from such a load by a widget or a provider to the next call of
-  /// this method or of [clearAll], while it is still shown or in memory.
-  /// A [prefetch] does not count, nor does a widget that finds the image
-  /// already decoded (it loads nothing), nor a load whose `headersBuilder`
-  /// was not asked because the cache answered with what [put] stored: see
-  /// [put] for what an app does about the images that it stores for a
-  /// user.
-  /// The decoded images that count are evicted whatever [cache] is given,
-  /// which only says which caches are cleared. A cache of the app's own
-  /// is known to this once an image was loaded through it. The list of
-  /// these caches is read once during the call, after the default caches
-  /// were asked: a cache that no image was loaded through by then (none
-  /// since the app started, or the first one only later, while the call
-  /// still runs) is not asked. Pass such a cache as [cache] in a call of
-  /// its own, after the call without [cache] (a call with [cache] uses up
-  /// the note of the URLs that were loaded with credentials: a later call
-  /// without it leaves what [put] stored under them in the default
-  /// caches). Such a cache loses its other responses of authorized
-  /// requests as well (those of an API client that shares it, for
-  /// example). Close a cache
-  /// that this call clears only once the call has returned. One that was
-  /// passed as [cache] and is closed while the call runs still loses its
-  /// responses of authorized requests, but what [put] stored under their
-  /// URLs can stay, and a warning can be logged. A cache of the app's own
-  /// that is closed while a call without [cache] runs can keep its
-  /// responses of authorized requests.
+  /// as part of the sign-out (`NetCache.removeWhere` with `forSignOut`):
+  /// that removal is written before this returns, unless the store can
+  /// neither write its index nor delete the files (see
+  /// `NetCache.clearAuthorized`); when it cannot end (a `close` that does
+  /// not wait longer for it) or the store fails, the `onError` of that
+  /// cache gets an `incompleteClear`, and the next start empties a disk
+  /// cache; while the app runs, that cache does not return the images
+  /// that this removal was for (on the web: in this tab), unless it stores
+  /// one in its place (such as one of the next user), and removes them
+  /// again at its next flush, sign-out and close. An image counts for that
+  /// from such a load by a widget or a provider, or a [prefetch] with such
+  /// `headers`, to the next call of this method or of [clearAll] without
+  /// [cache] (a call with [cache] removes what [put] stored under its URL from
+  /// that cache only: the image still counts for that at the next call).
+  /// An image counts too when a widget or a provider that may send
+  /// credentials (a `headersBuilder`, or `headers` with credentials) got
+  /// it from the cache without the mark of an authorized request (what
+  /// [put] stored, or a public image: it is then downloaded again when it
+  /// is next needed), unless its `headersBuilder` returned no credentials
+  /// for a request to the server (a revalidation). A widget that finds
+  /// the image already decoded, or that shares the load of a widget
+  /// without credentials, does not count (it loads nothing). See [put]
+  /// for the images that an app removes itself. The decoded images that
+  /// count are evicted whatever [cache] is given, which only says which
+  /// caches are cleared. A cache of the app's own is known to this once an
+  /// image was loaded through it. Every cache that the call clears is asked
+  /// in the turn of the call, and one of the app's own that an image is
+  /// first loaded through while the call runs is asked as soon as it is,
+  /// before that image reads it: a request through such a cache that starts
+  /// after the call waits for its removal (see `NetCache.clearAuthorized`).
+  /// A cache set as [defaultCache] or [memoryCache] during a call without
+  /// [cache] is asked once set, as it can use the directory of the cache
+  /// that it replaces; during a call with [cache], so is one set that has the
+  /// directory of [cache], or of a cache asked so since, and closes that cache
+  /// or finds it closed, and so are a default cache that this package makes and
+  /// a cache of the app's own that an image is first loaded through, when they
+  /// have the directory of [cache], or of a cache asked so since, and that
+  /// cache is closed. Here a directory whose resolved path has U+FFFD (see
+  /// `DiskStore.directory`), and that of a default store without a
+  /// `cacheDirectory` until one such store has looked up the application cache
+  /// directory (see [defaultCache]), count as other directories: a cache on
+  /// such a directory is not asked this way, and can give what the call
+  /// removes. A cache of the app's own that no image was loaded through by the
+  /// end of the call is not asked. Pass such a cache as [cache] in a call of
+  /// its own. Such a cache loses its other responses of authorized requests as
+  /// well (those of an API client that shares it, for example). Close a cache
+  /// that this call clears only once the call has returned. One that is closed
+  /// while the call runs still loses its responses of authorized requests (its
+  /// `close` waits for their removal), unless its store had not opened yet and
+  /// another cache opens that directory first: one that the app uses itself,
+  /// not through this package, or one that this package made, was given, or
+  /// loaded an image through before the closed one was closed. That one can
+  /// then give them, and the `onError` of the closed one gets an
+  /// `incompleteClear`. When its `close` does not wait longer for the removal
+  /// of what [put] stored under their URLs (5 seconds), that removal stops, its
+  /// `onError` gets an `incompleteClear`, and the next start empties it when it
+  /// is a disk cache.
   ///
   /// The sign-out lasts from the call to its end. An image that may be
   /// requested with credentials (one with a `headersBuilder`, whatever it
-  /// returns, or with `headers` of an authorized request) and starts to
-  /// load in between sends nothing, to the network or to its cache, and
-  /// its `headersBuilder` is not called: it counts as one from before the
-  /// sign-out. So no load that starts during the call sends the
-  /// credentials of the user who signs out (one that started just before
-  /// the call may still send its request: its response is not stored,
-  /// and is given to nobody), and a [NetImage] of such an image that is
-  /// made meanwhile stays on its placeholder until the call has ended
-  /// (however long the caches take; with calls that overlap, until all
-  /// of them have ended). Images without headers load as usual
-  /// meanwhile, except one with the same URL and size as an image that
-  /// waits: it shares that load, and waits with it. Flutter's
-  /// `ImageCache` is emptied, at the call and at its
-  /// end: every decoded image that it keeps, of other providers too, is
-  /// decoded again when it is needed next (a decoded image of the user
-  /// who signed out can be there under a key that this package does not
-  /// know, that of a `ResizeImage` around the provider for example). The
-  /// images that widgets show stay with them.
+  /// returns, or with `headers` of an authorized request) and starts to load in
+  /// between sends nothing, to the network or to its cache, and its
+  /// `headersBuilder` is not called: it counts as one from before the sign-out.
+  /// So no load that starts during the call sends the credentials of the user
+  /// who signs out (one that started just before the call may still send its
+  /// request: its response is not stored, and is given to nobody), and a
+  /// [NetImage] of such an image that is made meanwhile stays on its
+  /// placeholder until the call has ended (however long the caches take; with
+  /// calls that overlap, until all of them have ended; one with fixed
+  /// `headers` with credentials does not load then either, see below).
+  /// Images without headers load as usual meanwhile, once their cache has
+  /// removed the responses (a request that starts during
+  /// `NetCache.clearAuthorized` waits for that before it reads the cache's
+  /// store), except one with the same URL and size as an image that waits:
+  /// it shares that load, and waits with it. What [put] stored without the
+  /// mark of an authorized request, and the call removes (see [put]), goes
+  /// from the caches at the end of the call: a [NetImage] without headers
+  /// that shows it meanwhile loads again then (a listener of a
+  /// [NetImageProvider] used directly keeps what it got). Flutter's
+  /// `ImageCache` is emptied, at the call and at its end: every decoded
+  /// image that it keeps, of other providers too, is decoded again when it
+  /// is needed next (a decoded image of the user who signed out can be
+  /// there under a key that this package does not know, that of a
+  /// `ResizeImage` around the provider for example). The images that
+  /// widgets show stay with them.
   ///
   /// The [NetImage] widgets that show or load such an image, or have one
   /// as their thumbnail, show their placeholder from the call on. They
   /// load again after the first frame that follows the end of this call
-  /// (and of every other call of it in progress), with the headers that
-  /// the widget has by then and with what its `headersBuilder` returns
-  /// then: an app clears its credentials before the call, or right after
-  /// awaiting it, before it awaits anything else. A widget with fixed
-  /// `headers` that stays on screen loads again with the same headers
-  /// (pass credentials that change with the user with `headersBuilder`);
-  /// one whose nearest route is leaving (replaced or popped) does not load
+  /// (and of every other call of it in progress), with what their
+  /// `headersBuilder` returns then: an app clears its credentials before
+  /// the call, or right after awaiting it, before it awaits anything else.
+  /// One whose nearest route is leaving (replaced or popped) does not load
   /// again.
+  ///
+  /// A [NetImage] with fixed `headers` with credentials (those that its
+  /// cache's `isAuthorized` counts) that it got before the call, or while it
+  /// ran, does not load after the call, also when they are a key that all
+  /// users share: they may be the credentials of the user who signed out.
+  /// The same holds after a `clearAuthorized` or `clear` that does not go
+  /// through [NetImage], when it came after the widget first had them: a
+  /// sign-out or a clear in another tab of the site holds them on every
+  /// cache, as the user may have signed out there, and the app's own
+  /// `clearAuthorized` or `clear` of a cache holds them on that cache, also
+  /// when the widget changes to it after the clear (with `cache` or `mode`,
+  /// or a [defaultCache] or [memoryCache] that replaced the one it had),
+  /// but not on another cache (on the web, the disk caches that [NetImage]
+  /// makes share one database, so that the app's own clear of one of them holds
+  /// them on every cache when another of them is open and [NetImage] sees its
+  /// clears). [NetImage] sees the clears of a cache once it has used it (an
+  /// image loaded through it), and those of [defaultCache] and [memoryCache]
+  /// from when they are made or set: when the app clears a cache of its own
+  /// that [NetImage] has not used yet and then gives it as `cache` or sets
+  /// it as [defaultCache] or [memoryCache], clear it through [NetImage] (with
+  /// `cache`). The widget shows its `errorBuilder`, with a
+  /// [NetImageCancelledException] whose `isTransient` is false (its
+  /// placeholder when it has none), shows nothing that it had before, and
+  /// calls no `onError`; its retry, [retryAll], [evict], [refresh] and a
+  /// build with headers that it had before the call load nothing. It loads
+  /// as usual once it is built with headers that it did not have before, in
+  /// a new map (those of the next user, given after the call; with calls
+  /// that overlap, after the last one has ended), or made anew after the
+  /// call: a widget made after the call with the headers of the user who
+  /// signed out loads with them (an item of a list that scrolls into view,
+  /// the `Hero` that a flight back to a route builds anew), so change the
+  /// screen right after the call. The headers that it had are the maps that
+  /// it got (also one that the app changed in place since, and one that
+  /// held no credentials then) and what they held with credentials when the
+  /// widget saw them (at a build, or when it loaded or held its image, also
+  /// after the call; it keeps the first and the last seven different ones),
+  /// in whatever map they come again. A [NetImageProvider] used directly is
+  /// not held so: a listener that resolves it again after the call (a
+  /// `DecorationImage` does when it is painted) loads with its headers;
+  /// pass credentials to it with its `headersBuilder`.
   ///
   /// A load of such an image that started before this call gives its
   /// image to nobody. Another listener of the provider (an `Image`,
@@ -852,12 +1066,11 @@ class NetImage extends StatefulWidget {
   /// nothing decoded or shown to forget. The default disk cache may not
   /// find its directory there unless [configure] gave it one
   /// (`cacheDirectory`): the lookup of the platform can need the binding,
-  /// as it does in a test. It then works in memory from then on, and what
-  /// an earlier run stored on the disk is not removed. [isDiskAvailable]
-  /// is false then: an app that checks it after a sign-out (see "Notes"
-  /// in the README) learns so that what is on the disk is still to be
-  /// removed. So call this once the binding exists, or with a [cache]
-  /// whose store needs none.
+  /// as it does in a test. It then works in memory until a binding
+  /// exists, and when it finds its directory then, it empties it before
+  /// it uses it: what an earlier run stored on the disk is removed then,
+  /// and not by this call. [isDiskAvailable] is false until then (see
+  /// "Notes" in the README).
   static Future<int> clearAuthorized({NetCache? cache}) => _signOut(cache);
 
   /// What a sign-out does about the images of authorized requests: the
@@ -866,10 +1079,18 @@ class NetImage extends StatefulWidget {
   /// stored entries of authorized requests this removed.
   static Future<int> _signOut(
     NetCache? cache, {
-    Future<void> Function(List<NetCache> caches)? first,
+    Future<void> Function(
+      List<NetCache> caches,
+      void Function(NetCache cache) failedFor,
+    )?
+    first,
   }) async {
     NetImageRegistry.signOutStarted();
     final keys = NetImageRegistry.takeAuthorized();
+    // The keys of the images that were requested with credentials since
+    // the last sign-out without [cache], also those whose image is no
+    // longer decoded or shown: what [put] stored under them goes.
+    final requested = NetImageRegistry.requestedWithCredentials;
     // Flutter's `ImageCache` is emptied: what it keeps, what is loading
     // and what it tracks as shown, of every provider. A decoded image
     // of an authorized request can be there under a key that this
@@ -898,6 +1119,69 @@ class NetImage extends StatefulWidget {
       }
     }
 
+    var removed = 0;
+    void failed(Object error, StackTrace stack) => NetImageGlobals.log(
+      LogLevel.warning,
+      'Removing the images of authorized requests failed for a cache',
+      error: error,
+      stackTrace: stack,
+    );
+    // The caches whose clear (in [first]) threw in this call: a replaced
+    // default cache among them is kept for the next call (see
+    // NetImageGlobals.closeClearedReplaced). (The removals of the
+    // responses of authorized requests throw only for a cache that is
+    // closed: one that the app closed while the call ran, which that
+    // removal empties all the same, see clearAuthorized.)
+    final unclear = <NetCache>{};
+    Future<void> removeAuthorized(NetCache c) async {
+      try {
+        final cleared = await c.clearAuthorizedKeys();
+        keys.addAll(cleared);
+        removed += cleared.length;
+      } on Object catch (error, stack) {
+        failed(error, stack);
+      }
+    }
+
+    // The caches that this call asks, the ones whose removal it started,
+    // and those removals in progress. (Each is awaited later, in turn: a
+    // failure that it would throw, of a callback of the app that logs, is
+    // not reported as unhandled meanwhile.)
+    final asked = <NetCache>[];
+    final started = <NetCache>{};
+    final removals = <Future<void>>[];
+    void ask(NetCache c) {
+      if (started.add(c)) removals.add(removeAuthorized(c)..ignore());
+    }
+
+    // Without [cache], a cache of the app's own that an image is first
+    // loaded through while the call runs (after the call read the list
+    // below) is asked then, before the image reads it: its request waits
+    // for that removal (see NetCache.clearAuthorized). Not one that the
+    // call asks already (a default cache that the app passes as `cache`),
+    // nor one that is closed. (The fake of a test stands for every
+    // cache.)
+    final ofAll = cache == null && NetImageGlobals.debugOverride == null;
+    void firstNoted(NetCache c) {
+      if (c.isClosed || asked.contains(c)) return;
+      asked.add(c);
+      ask(c);
+    }
+
+    // The caches that the call clears, for the replaced default caches
+    // among them (see NetImageGlobals.closeClearedReplaced).
+    var cleared = const <NetCache>[];
+    if (ofAll) NetImageGlobals.signOutsOfAll.add(firstNoted);
+    // With [cache], a default cache that is set on its directory, or on that of
+    // one asked so, while the call runs, and that closes that cache or finds it
+    // closed, is asked too, and so is a default cache that NetImageGlobals
+    // makes, or one of the app's own that is first noted, on the directory of
+    // one of them that is closed: it can open that directory before the store
+    // of [cache] did, and the clear of [cache] then cannot reach it (see
+    // NetImageGlobals.signOutsOfCache).
+    if (cache != null && NetImageGlobals.debugOverride == null) {
+      NetImageGlobals.signOutsOfCache[firstNoted] = Set.identity()..add(cache);
+    }
     try {
       // The first failure of the two steps below is thrown once the
       // images of authorized requests were removed from every cache, and
@@ -916,83 +1200,104 @@ class NetImage extends StatefulWidget {
         failureStack = stack;
       }
       final caches = _caches(cache);
-      // It fails when a cache cannot be cleared.
-      try {
-        // With nothing to do first there is no wait here: the first cache
-        // is asked in the turn of the call, also when the app closes that
-        // cache right after the call.
-        if (first != null) await first(caches);
-      } on Object catch (error, stack) {
-        if (failure == null) {
-          failure = error;
-          failureStack = stack;
-        } else {
-          NetImageGlobals.log(
-            LogLevel.warning,
-            'Clearing the caches failed too',
-            error: error,
-            stackTrace: stack,
-          );
-        }
-      }
-      var removed = 0;
-      void failed(Object error, StackTrace stack) => NetImageGlobals.log(
-        LogLevel.warning,
-        'Removing the images of authorized requests failed for a cache',
-        error: error,
-        stackTrace: stack,
-      );
-      Future<void> removeAuthorized(NetCache c) async {
-        try {
-          final cleared = await c.clearAuthorizedKeys();
-          keys.addAll(cleared);
-          removed += cleared.length;
-        } on Object catch (error, stack) {
-          failed(error, stack);
-        }
-      }
-
-      // The first of them is asked in the turn of the call.
+      cleared = caches;
       for (final c in caches) {
-        await removeAuthorized(c);
+        if (!asked.contains(c)) asked.add(c);
       }
-      if (caches.isEmpty) await Future<void>.value();
       // Without [cache]: also the caches of the app's own that images
-      // were loaded through, whose other responses stay. (The fake of a
-      // test stands for every cache.) They are read here, once, after
-      // the default caches were asked (after one wait when there is
-      // none): a cache that an image is first loaded through until then
-      // (in the turn of the call, by a widget that is built right after
-      // it, or while the default caches are asked) is among them. One
-      // that is first used later, while the caches of the app are asked
-      // or during the second pass, is not asked.
-      final own = cache == null && NetImageGlobals.debugOverride == null
-          ? NetImageGlobals.ownCaches
+      // were loaded through, whose other responses stay.
+      final own = ofAll
+          ? [
+              for (final c in NetImageGlobals.ownCaches)
+                if (!asked.contains(c)) c,
+            ]
           : const <NetCache>[];
-      for (final c in own) {
-        await removeAuthorized(c);
-      }
-      final authorized = [...caches, ...own];
-      // What is stored under the key of an authorized request without the
-      // mark of one: an image that [put] stored for the user who signed
-      // out.
-      for (final c in keys.isEmpty ? const <NetCache>[] : authorized) {
+      asked.addAll(own);
+      // Every cache is asked in the turn of the call, before the first
+      // wait, also when the app closes it right after the call: a request
+      // that starts through it after the call waits for its removal. The
+      // caches of the app's own first: [first] can load the widgets again
+      // before its first wait (when it has no cache to empty). With
+      // [first], the default caches start to be emptied in that turn, and
+      // are asked for the keys of the responses of authorized requests
+      // once that is done.
+      own.forEach(ask);
+      final firstStep = first?.call(caches, unclear.add);
+      if (firstStep == null) caches.forEach(ask);
+      // It fails when a cache cannot be cleared.
+      if (firstStep != null) {
         try {
-          final count = await c.removeWhere(
-            (entry) => keys.contains(entry.key),
-          );
-          removed += count;
-          // Written before the call returns, like the removal of the
-          // responses of authorized requests: an app that ends right
-          // afterwards does not find the image at its next start.
-          if (count > 0) await c.flush();
+          await firstStep;
         } on Object catch (error, stack) {
+          if (failure == null) {
+            failure = error;
+            failureStack = stack;
+          } else {
+            NetImageGlobals.log(
+              LogLevel.warning,
+              'Clearing the caches failed too',
+              error: error,
+              stackTrace: stack,
+            );
+          }
+        }
+        caches.forEach(ask);
+      }
+      // What is stored under the key of an authorized request without the
+      // mark of one (an image that [put] stored for the user who signed
+      // out) goes once every removal has ended, from every cache asked
+      // (also one first noted meanwhile).
+      var awaited = 0;
+      var passed = 0;
+      var passFailed = false;
+      while (awaited < removals.length || passed < asked.length) {
+        if (awaited < removals.length) {
+          await removals[awaited++];
+          continue;
+        }
+        final c = asked[passed++];
+        if (keys.isEmpty && requested.isEmpty) continue;
+        try {
+          // As part of the sign-out: written before it returns, like the
+          // removal of the responses of authorized requests, so that an
+          // app that ends right afterwards does not find the image at its
+          // next start; and when it cannot end (a close that does not wait
+          // longer, a store that fails), the cache tells it and keeps the
+          // mark of a removal of all, so that the next start empties it.
+          removed += await c.removeWhere(
+            (entry) =>
+                keys.contains(entry.key) || requested.contains(entry.key),
+            forSignOut: true,
+          );
+        } on Object catch (error, stack) {
+          passFailed = true;
           failed(error, stack);
         }
+      }
+      // Only a call without [cache] forgets them, once it removed what was
+      // stored under them from every cache that it asked: one with [cache]
+      // removed them from that cache only, and another cache can still
+      // hold what [put] stored under them, as can a cache whose removal
+      // failed (one closed while the call ran). (A key recorded since they
+      // were read is kept for the next call.)
+      if (cache == null && !passFailed) {
+        NetImageRegistry.forgetRequestedWithCredentials(requested);
       }
       if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
       return removed;
     } finally {
+      // (No wait from here to the end of the sign-out: a cache noted
+      // from now on is one of after it.)
+      NetImageGlobals.signOutsOfAll.remove(firstNoted);
+      NetImageGlobals.signOutsOfCache.remove(firstNoted);
+      // A replaced default cache that this call (without a cache) cleared
+      // is closed once no such call runs any more; one that it could not
+      // clear is kept for the next one.
+      final closing = NetImageGlobals.closeClearedReplaced(
+        cleared,
+        unclear,
+        ofAll: ofAll,
+      );
       try {
         // Again, for what happened while the caches were cleared: the
         // sign-out lasts until here, also when it fails (a cache that
@@ -1005,14 +1310,26 @@ class NetImage extends StatefulWidget {
         // tell them (one that failed or was closed meanwhile, or was not
         // among those cleared): the others return them. (When this pass
         // throws after the call failed, the caller gets its error, and
-        // not the first one.)
-        keys.addAll(NetImageRegistry.takeAuthorized());
+        // not the first one.) Also those of the images that [put] stored
+        // under a key of [requested], which went from the caches at the
+        // end of the call: a widget without credentials may have loaded
+        // one before (its key may no longer be among the others). The
+        // same keys as those of that removal, so that one record decides
+        // both; only those that something is kept or shown under, as the
+        // others have nothing to forget.
+        keys
+          ..addAll(NetImageRegistry.takeAuthorized())
+          ..addAll(NetImageRegistry.trackedAmong(requested));
         forget();
       } finally {
         // The widgets load again after the next frame (see
         // NetImageRegistry.reloadAfterSignOut).
         NetImageRegistry.signOutEnded();
       }
+      // Once the sign-out has ended: the call returns when the replaced
+      // default caches that it closed are closed, so that a store that the
+      // app opens next can have their directories.
+      await closing;
     }
   }
 
@@ -1026,20 +1343,35 @@ class NetImage extends StatefulWidget {
   /// example) let that request be a cheap revalidation; [contentType] and
   /// [headers] are stored as response headers.
   ///
-  /// The image is not stored as one of an authorized request. Remove an
-  /// image that the app stored for a user when that user signs out
+  /// The image is stored as one of an authorized request when its key
+  /// counts for the next sign-out: when it was requested with credentials
+  /// since the last call of [clearAuthorized] or [clearAll] without `cache`
+  /// (since the app started, before the first such call), by a widget or a
+  /// provider with `headers` that hold credentials, credentials that its
+  /// `headersBuilder` returned, or the response of a request with
+  /// credentials, or by a [prefetch] with such `headers`; or when a widget
+  /// or a provider that may send credentials (a `headersBuilder`, or
+  /// `headers` with credentials) got it from the cache since then, as
+  /// [clearAuthorized] counts it. It also keeps the mark of an image of an
+  /// authorized request that it replaces (see `NetCache.put`).
+  /// [clearAuthorized] then removes it, also after the app started again;
+  /// with `AuthorizedStorage.none`, it is not stored, and the [CacheInfo]
+  /// that this returns says so. Without the mark, [clearAuthorized] removes
+  /// it once such a widget or provider got it from the cache since the app
+  /// started (a record kept in memory only), until the call (a call with
+  /// `cache` removes it from that cache only); one that finds the image
+  /// already decoded, or that shares the load of a widget without
+  /// credentials, loads nothing and does not count. An image that the app
+  /// stores for a user before any of that, and that no such widget loaded
+  /// since the app started, stays: remove it when that user signs out
   /// ([evict], with `cache` for a cache of the app's own), or give each
-  /// user's images a `cacheKey` of their own. [clearAuthorized] is
-  /// certain to remove it by itself only in one case: since the last call
-  /// of [clearAuthorized] or [clearAll] (since the app started, before
-  /// the first such call), a widget or a provider loaded its URL with
-  /// `headers` that hold credentials, sent credentials that its
-  /// `headersBuilder` returned, or was answered with the response of a
-  /// request with credentials, and that image is still shown or in
-  /// memory. A widget with a `headersBuilder` does not count while the
-  /// cache answers it, without asking the server, with what this stored
-  /// (it sends nothing); nor does a widget that finds the image already
-  /// decoded (it loads nothing), nor does [prefetch].
+  /// user's images a `cacheKey` of their own. A call made while
+  /// [clearAuthorized] runs may count as one of the user who signs out
+  /// (the image that it stores under a key that the sign-out removes is
+  /// removed, or not stored), or, once the removal of such images began,
+  /// as one of the next user (the image is stored and stays): store the
+  /// images of the user who signs out before the call, and those of the
+  /// next user once it has returned.
   static Future<CacheInfo> put(
     String target,
     List<int> bytes, {
@@ -1051,6 +1383,7 @@ class NetImage extends StatefulWidget {
     NetCache? cache,
     NetImageMode? mode,
   }) async {
+    final key = NetCache.keyOf(target);
     final info = await NetImageGlobals.cacheFor(cache, mode).put(
       target,
       bytes,
@@ -1061,8 +1394,10 @@ class NetImage extends StatefulWidget {
         'etag': ?etag,
         'last-modified': ?lastModified,
       },
+      // Of the user who requested it with credentials: removed at the
+      // sign-out, also after the app started again.
+      authorized: NetImageRegistry.isRequestedWithCredentials(key),
     );
-    final key = NetCache.keyOf(target);
     NetImageRegistry.evictVariants(key);
     for (final client in NetImageRegistry.clientsOf(key)) {
       client.reload();
@@ -1076,11 +1411,14 @@ class NetImage extends StatefulWidget {
     if (fake != null) return [fake.cache];
     // On the web without the persistent cache, images go to the memory
     // cache only. The memory cache holds nothing before it is created.
-    return [
+    // Also the default caches that were replaced and are kept until a
+    // sign-out clears them (see defaultCache).
+    return {
       if (!kIsWeb || NetImageGlobals.webPersistentCache)
         NetImageGlobals.diskCache,
       ?NetImageGlobals.memoryCacheOrNull,
-    ];
+      ...NetImageGlobals.replacedCaches,
+    }.toList();
   }
 
   @override
@@ -1088,6 +1426,11 @@ class NetImage extends StatefulWidget {
 }
 
 class _NetImageState extends State<NetImage> {
+  /// Keeps the state of the view (what it noted of the sign-outs, see
+  /// `NetImage.clearAuthorized`) when the widget changes between a
+  /// `LayoutBuilder` and none: the view is not made anew then.
+  final _viewKey = GlobalKey();
+
   NetImageDefaultsData get _data {
     final local = NetImageDefaults.maybeOf(context);
     final global = NetImageGlobals.defaults;
@@ -1276,6 +1619,7 @@ class _NetImageState extends State<NetImage> {
         : _providerFor(thumbnailUrl, data, resize);
     final blurHash = _blurHashPlaceholder();
     return NetImageView(
+      key: _viewKey,
       provider: provider,
       thumbnail: thumbnail,
       settings: ImageSettings(

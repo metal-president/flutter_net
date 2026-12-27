@@ -92,7 +92,13 @@ void main() {
       'authorized request to the next user', (tester) async {
     if (Platform.isWindows) return;
     await tester.runAsync(() async {
-      final root = Directory.systemTemp.createTempSync('clearall_owner');
+      // Resolved, as a DiskStore takes it for the paths of its files (on
+      // macOS the temporary directory is behind a link).
+      final root = Directory(
+        Directory.systemTemp
+            .createTempSync('clearall_owner')
+            .resolveSymbolicLinksSync(),
+      );
       addTearDown(() => root.deleteSync(recursive: true));
       final dir = Directory('${root.path}/cache');
       final cache = cacheOver(
@@ -218,7 +224,13 @@ void main() {
       'its responses of authorized requests all the same: the next start '
       'finds none', (tester) async {
     await tester.runAsync(() async {
-      final root = Directory.systemTemp.createTempSync('clear_then_close');
+      // Resolved, as a DiskStore takes it for the paths of its files (on
+      // macOS the temporary directory is behind a link).
+      final root = Directory(
+        Directory.systemTemp
+            .createTempSync('clear_then_close')
+            .resolveSymbolicLinksSync(),
+      );
       addTearDown(() => root.deleteSync(recursive: true));
       final dir = Directory('${root.path}${Platform.pathSeparator}cache');
       NetCache open() =>
@@ -263,7 +275,12 @@ void main() {
     tester,
   ) async {
     await tester.runAsync(() async {
-      final root = await Directory.systemTemp.createTemp('net_image_put');
+      // Resolved, as a DiskStore takes it for the paths of its files (on
+      // macOS the temporary directory is behind a link).
+      final root = Directory(
+        (await Directory.systemTemp.createTemp('net_image_put'))
+            .resolveSymbolicLinksSync(),
+      );
       addTearDown(() => root.delete(recursive: true));
       final separator = Platform.pathSeparator;
       final dir = Directory('${root.path}${separator}cache');

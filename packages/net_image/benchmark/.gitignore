@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# The Linux folder that the benchmark of images after a restart makes with
+# flutter create (see README.md)
+/linux/

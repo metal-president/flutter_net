@@ -40,6 +40,8 @@ template has it only in the debug and profile manifests).
 
 - [Getting started](#getting-started)
   - [Signing out](#signing-out)
+    - [When a sign-out is not done](#when-a-sign-out-is-not-done)
+    - [More about the call](#more-about-the-call)
 - [Freshness and retention](#freshness-and-retention)
 - [Defaults](#defaults)
 - [Cache metadata](#cache-metadata)
@@ -96,11 +98,15 @@ final cache = NetCache(
 );
 ```
 
-Give the store a directory of its own: when it opens, it deletes from the
-folders that it uses there (`data`, `files`, `headers`, `partial`, `tmp`)
-every file that is not its own. In a Flutter app, use a directory below
-the one that `getApplicationCacheDirectory()` of `path_provider` returns,
-such as `<cache>/net_cache`.
+Give the store a directory of its own. In a Flutter app, use one below
+the directory that `getApplicationCacheDirectory()` of `path_provider`
+returns (add `path_provider` to the app), such as `<cache>/net_cache`.
+The store deletes from the folders that it uses there the files that are
+not its own, and refuses a directory that it has not used yet when those
+folders hold what is not its own: see [Disk store](#disk-store).
+`cache.open()`, called at the start of the app without waiting for it,
+opens the store before the first request (a `DiskStore` reads its index
+then), so that the first request waits less for it.
 
 A memory layer in front of the store keeps small bodies (up to 1/8 of
 `memoryMaxBytes`, 32 MB by default) in memory too, so they are served
@@ -110,7 +116,8 @@ stream (`send`) must not change its chunks in place (the bytes that
 `get`, `getBytes` and `post` return are the caller's own).
 
 To use the cache where an `http.Client` is expected, use `cache.client` or
-a `CachingClient`:
+a `CachingClient` (with `http` added to the app, and
+`package:http/http.dart` imported as `http`):
 
 ```dart
 final client = CachingClient(inner: http.Client(), cache: NetCache());
@@ -139,96 +146,238 @@ await cache.clearAuthorized();
 
 Otherwise a URL that answers for the current user (such as a profile API)
 can return the previous user's stored response, unless the server sends
-`Vary: Authorization`.
+`Vary: Authorization`. When `onError` gets an error whose
+`incompleteClear` is set, the sign-out is not done: see
+[When a sign-out is not done](#when-a-sign-out-is-not-done).
 
 Clear or replace the credentials before the call. From the call on, make
 no request with the old ones, and no URL of `NetCacheProxy.urlFor` with
 them: for the cache, such a request is one of the next user, and its
 response is stored. Start the requests of the next user when the call has
-returned: until then, a request can still be answered from what the
-previous user stored.
+returned. One that starts during the call still gets nothing that the
+previous user stored: it waits for the call to remove that before it
+reads the store, for `responseTimeout` + `idleTimeout` at most. After
+that time, it reads nothing of the store and goes to the network, and its
+response is stored as usual. `peek`, `contains`, `entries` and
+`storedHeaders` (of an entry that holds only some of the headers) wait in
+the same way, and find nothing after that time.
 
 On the web, the browser keeps an HTTP cache of its own, which the call
-does not empty, and the tabs of a site share an `IndexedDbStore`, each
-with its own copy of the index: see [On the web](#on-the-web) for both.
+does not empty, and the tabs of a site share the database of an
+`IndexedDbStore`: the call removes what every tab stored there, and the
+other open tabs sign out too, once they learn of it. See
+[On the web](#on-the-web) for both.
 
 What the call does:
 
 - Authorized requests still in progress do not store their responses
   after it.
+- When the store cannot remove some of these responses (a store of your
+  own whose `remove` throws, or an `IndexedDbStore` whose database
+  refuses), or the parts of their interrupted downloads (also a
+  `DiskStore` that cannot delete the files of a part that the call
+  removes), or cannot list them, the call does not throw. Those
+  responses are not returned, and those parts are not continued, while
+  the app runs (on the web: in this tab); their removal is tried again
+  at the next `flush`, `clearAuthorized`, `clear` and `close`; and
+  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
+  set, with their number, at the call and at each `flush` at which some
+  are still there.
+  The count that the call returns leaves them out, and so do `entries()`,
+  `storedHeaders`, `removeWhere` and `remove` (`count()` and
+  `totalBytes()` do not). A
+  response that the cache stores for the same request (for the next
+  user), or a `put` for its key, takes the place of one of them. When
+  they cannot be listed, no stored response of an authorized request is
+  returned until a removal of all of them worked; when more than 1,000
+  cannot be removed at once, until a `clear` worked (meanwhile, the cache
+  removes the stored responses of authorized requests at each `flush`).
+  If they are still there when the cache closes, or `close` did not wait
+  longer than its 5 seconds for their removal, or more than 1,000 could
+  not be removed at once and no `clear` worked since, `onError` gets one
+  more such error, which says so: the store may return them when it is
+  opened next, so call `clearAuthorized` then, before anything reads the
+  cache.
+- A `DiskStore` also deletes again, at each `clearAuthorized` and
+  `clear`, the files of the parts of interrupted downloads that it
+  removed before (with `remove`, a `clear`, a response that took the
+  place of a part, or to make room) and could not delete then, of any
+  request. While some are left, the call does not throw either:
+  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
+  set, and the store tries again at the next of these calls and when it
+  closes (the `onError` of the store gets the error then). The next
+  start removes such a part of an authorized request again (see
+  `pending-clear` below); one of another request that is left can be
+  continued by a later start of the app.
+- When a `DiskStore` cannot delete the body files of the responses that
+  the call removed, the call does not throw either: `onError` gets one
+  `NetCacheStoreException` whose `incompleteClear` is set, with their
+  number (after a `clear`, the `onError` of the store gets it). When the
+  call left something else too (a response, or a part as above),
+  `onError` gets the report of that alone, and the next start deletes
+  those files with the rest (see `pending-clear` below). No entry
+  names those files, so none of them is returned; the store tries again
+  to delete them when the app calls `flush` and when it closes, and up to
+  16 of them at each flush that it starts by itself (not the metadata
+  file of a part), and deletes them when it opens next.
 - It returns once the store wrote the removal (a `DiskStore` its index,
   with the files deleted), so that an app that ends or is killed right
-  afterwards does not find those responses when it starts again. This
-  has four limits:
-  - If the store can neither write its index nor delete the files, an
-    app that ends before a later flush worked still finds them at its
-    next start: the store tries again by itself, and `flush`, another
-    `clearAuthorized` and `close` try at once. `onError` gets the
-    failure, unless a flush that the store had started by itself met it
-    first: then the `onError` of the store gets it, and this call returns
-    without it.
-  - When the write of the index that the call waited for fails, or its
-    own write fails, the call deletes the files and returns before the
-    index is written anew. If the app ends before the store's next flush
-    worked, `entries()` can list those responses at its next start, with
-    their URLs, until each is first read; none of them is returned.
+  afterwards does not find those responses when it starts again. When
+  the store cannot write its index then, the call returns all the same:
+  the store tries again by itself, and `flush`, another
+  `clearAuthorized` and `close` try at once. `onError` gets the failure,
+  also when any other flush met it first: a `DiskStore` then writes its
+  index anew before the call returns, and the failure of that write is
+  the one told. While the file `pending-clear` (below) is there, the
+  next start removes those responses again.
+- A `DiskStore` writes a file named `pending-clear` in its directory
+  before the removal, with its scope (the responses of authorized
+  requests; all of them for a `clear`), and deletes it once the removal
+  is written and synced, and no file of a part that it removed is left.
+  When the app ends or is killed before that, the next start finds the
+  file and removes that scope again before the store returns anything
+  (what the next user stored before the app ended included), and deletes
+  the file once that removal is written. This has three limits:
+  - When the store cannot write that file, `onError` gets a
+    `NetCacheStoreException` whose `incompleteClear` is set, and the call
+    removes all the same. If the app then ends before the removal is
+    written, the next start still finds those responses: `entries()` can
+    list them, with their URLs, until each is first read; none of them
+    is returned, unless their files could not be deleted either
+    (`onError` got that failure too): then the next start can return
+    them, and continue the parts of their downloads.
   - A store that works in memory since it opened, or that could not open
-    its directory, removes nothing from it: see
+    its directory, deletes there what earlier runs stored only when it
+    can take the directory during the call, or when it closes: see
     [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
-  - The store does not ask the operating system to write to the device
-    at once: after a power loss, or a crash of the operating system,
-    right after the call, what the call wrote may be missing, and those
-    responses may be found again.
+  - A `DiskStore` syncs its index file to the device before the call
+    returns, so that the removal stays after a power loss or a crash of
+    the operating system right after it, with two exceptions.
+    On macOS and iOS, Dart syncs with `fsync`, without `F_FULLFSYNC`
+    (see [fsync(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html)):
+    the device may still hold the bytes in its cache, and a power loss
+    can lose them.
+    And the directory is not synced (Dart cannot open a directory to
+    sync it): when the index file was written anew shortly before the
+    power loss (by a `clear`, a compaction, the call itself after a write
+    of the index that failed, or the store when it opened or made its
+    directory again), whether its new name stays depends on the file
+    system, and the index from before can come back, with those
+    responses. The file `pending-clear` may be gone too, when it was
+    written shortly before the power loss: the next start then does not
+    remove the scope again.
+
+#### When a sign-out is not done
 
 Give a `DiskStore` an `onError` of its own as well: the failure of a
-flush that the store had started by itself goes to that one, and not to
-the `onError` of the cache. Treat an error that either of the two gets
-during the call as a sign-out that is not done: call `clearAuthorized`
-again, or `clear`, which throws when the clear of the store fails.
-During a sign-out, call `flush()` of the cache, not of the store: a
-failure then reaches the `onError` of the cache. A store that could not
-open its directory needs more than that: see
+flush that the store starts by itself goes to that one, and not to the
+`onError` of the cache. Treat an error whose `incompleteClear` is set as
+a sign-out that is not done, when either of the two gets it during the
+call or afterwards: call `clearAuthorized` again (once the call has
+returned, not from `onError`), or `clear`, which throws when the clear of
+the store fails. For a store that could not open its directory, see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
+An `IndexedDbStore` and a store of your own keep no mark like the file
+`pending-clear` (above): when the page loads again or the app starts
+again before such a call worked, they can return what the call left. So
+with them, also note such an error where it outlasts a reload or a
+restart (the app's own settings, for example), and at the next start
+call `clearAuthorized` (`clear` when its `incompleteClear` is
+`CacheClearScope.all`) before the first request, until a call ends
+without that error.
+
+#### More about the call
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
-for a cache that it shows images from: that call also drops the decoded
-images, which a call on the cache itself does not tell `net_image` to do.
+for a cache that it shows images from: that call also removes the images
+that `NetImage.put` stored under the URLs that were loaded with
+credentials, and drops the decoded images at the call (after a call on
+the cache itself, `net_image` drops them once the cache has removed).
 
 The details:
 
-- A body of such a request that is being downloaded, or that was read
-  and is not stored yet, is no longer written from the call on. What was
+- A body of such a request that is being downloaded, or that was read and
+  is not stored yet, is no longer written from the call on. What was
   written of it (a temporary file of a `DiskStore`) is deleted before the
   call returns (or, when the cache is closed meanwhile, before `close`
-  returns, which waits 5 seconds at most). When a store does not end the
-  write of a body within `responseTimeout` + `idleTimeout`, the call goes
-  on without it, and the temporary file is deleted when that write ends,
-  or when the store is opened next. Its readers still get the rest
-  of the body, except a reader that had fallen behind the others and
+  returns, which waits 5 seconds at most). When the store cannot delete
+  that file, it can stay until the store is opened next, and nothing is
+  told: the cache never returns what such a file holds. When a store does
+  not end the write of a body within `responseTimeout` + `idleTimeout`,
+  the call goes on without it, and the temporary file is deleted when that
+  write ends, or when the store is opened next. Its readers still get the
+  rest of the body, except a reader that had fallen behind the others and
   would have read the rest from the store, which fails.
 - A file that a reader is still reading stays until the reader has read
   it, or let go of it (with a response whose body is never read and that
   the app still holds: until the store is opened next; closing the cache
-  does not delete that file). This holds for the
-  body of a stored response, and for the part of an earlier download that
-  such a request continues.
+  does not delete that file), for the body of a stored response and for
+  the part of an earlier download that such a request continues. A read
+  whose stream was cancelled closes the file a moment later, later on
+  Windows: the call, `flush` and `close` wait for that, 1 second at most,
+  so that the file is gone when they return. They do not wait for the
+  read of an encrypted body that still waits for a file slot (all
+  `maxOpenFiles` in use): its file goes once that read has one, or as the
+  store closes (on Windows, when the store is opened next).
+- The files that `getFile` returned for such requests are deleted, also
+  a stored file that it protects, and a `getFile` of such a request that
+  is still in progress fails with `NetCacheCancelledException` (see
+  [Files](#files)).
+- A `NetCacheProxy` of the cache takes a new token: from the call on, it
+  refuses the URLs that it made before, also those made without headers
+  (see [Video and audio players](#video-and-audio-players)).
 - A stored response that an authorized request revalidates, and a
   download that an authorized request started and another one continues,
   count as authorized too.
 - `clear` does the same, also when the store cannot be emptied: it then
-  throws what the store threw, and has removed the responses of
+  throws what the store threw, `onError` gets it as well (once, as a
+  `NetCacheStoreException` whose `incompleteClear` is
+  `CacheClearScope.all`), and it has removed the responses of
   authorized requests all the same (if a `DiskStore` cannot write to its
   directory at all and the app ends before it can again, the next start
   may still find them: call `clear` again).
 
-A store keeps, with each entry, the values of the request headers that
-its response names in `Vary`, to match later requests. With
-`Vary: Authorization` or `Vary: Cookie`, that value is the credential
-itself: a `DiskStore` without a `cipher` writes it to its index file as it
-is, and it stays in that file after the entry is removed (by
-`clearAuthorized` too) until the store writes its index anew, which a
-`clear` does. Give the store a `cipher` (see [Encryption](#encryption))
-when the cache directory must not hold credentials.
+A store keeps, with each entry, the SHA-256 hash of each value of the
+request headers that its response names in `Vary`, to match later
+requests, and never the value: with `Vary: Authorization` or
+`Vary: Cookie`, that value is the credential itself. The hash is not
+salted, so a value that can be guessed (a short or common one) can be
+found from it by trying values. It can be found in the same way from
+the id of the entry, which is made from its key and those values, and
+which names the files of a `DiskStore` and the records of an
+`IndexedDbStore` without a `cipher`. A `DiskStore` keeps the record of
+a removed entry (by `clearAuthorized` too) in its index file until it
+writes the file anew: its key and URL (with the query), its status,
+times, size and body digest, the headers kept in the index (such as
+`ETag`, `Last-Modified` and `Content-Type`), the hashes, the id and a
+few other fields (such as its file extension and whether its request
+was authorized). It
+writes the file anew at a `clear`, when it compacts it (once the file
+holds more than twice the records it needs plus 1,000) and after some
+failures: a cache that changes little can keep such a record for a long
+time. Its response is deleted, and is not returned. Give the store a
+`cipher` (see [Encryption](#encryption)) when its files must not show
+these either.
+
+Before 0.2.1 the values themselves were kept. A `DiskStore` or an
+`IndexedDbStore` of an earlier version is written anew with the hashes
+when 0.2.1 opens it. When it cannot be written (a full disk, for
+example), the values stay in it until it can be: a `DiskStore` tries
+again at each flush, an `IndexedDbStore` at the next page load. A
+`clearAuthorized` or `clear` that finds such a `DiskStore` index file
+still there tries once more to write it anew, and deletes it when it
+cannot: a start of the app before the store writes its index then finds
+none, and starts empty (the lock and owner files stay). When it cannot
+delete the file either, `onError` gets a `NetCacheStoreException` whose
+`incompleteClear` is set, and the store tries to delete it again when it
+closes. A tab of an earlier version that stays open
+(not loaded again since 0.2.1 came) still writes the values into an
+`IndexedDbStore` database of 0.2.1: a store writes such a record anew
+with the hashes when it opens the database, and when it reads its index
+again before a sign-out; when it cannot, `onError` gets a
+`NetCacheStoreException`, and the store tries again then. A store of
+your own keeps what an earlier version gave it until each entry is
+replaced or removed, and such an entry no longer matches a request.
 
 `storeAuthorizedResponses` chooses where these responses go:
 `AuthorizedStorage.store` (the default; on disk with a `DiskStore`),
@@ -275,8 +424,8 @@ call leaves:
   the page, and to those to other origins when the `withCredentials` of
   the `BrowserClient` is true; a client that keeps cookies of its own
   can add them as well.
-- What `put` and `putStream` stored: it is not marked, also when it
-  replaces a response that was.
+- What `put` and `putStream` stored without `authorized: true`, unless
+  it replaced a response that was marked: it keeps that mark.
 - A response to a request without credentials that is stored with its
   `Set-Cookie` header (`storeSetCookie: true`).
 
@@ -285,15 +434,19 @@ counts as well (for a client that adds the credentials by itself,
 `isAuthorized: (_) => true` marks every response to a request), give
 each user's responses a `cacheKey` of their own, or remove them when the
 user signs out (`remove` and then `flush`, which writes the removal, or
-`clear`). What `put` and `putStream` stored needs a `cacheKey` for each
-user or that removal: a header does not mark it. `remove` and `clear` do
+`clear`). What `put` and `putStream` store for one user takes
+`authorized: true` (or a `cacheKey` for each user, or that removal): a
+header does not mark it. `remove` and `clear` do
 not stop a request of that kind whose body is still arriving: its
 response is stored when it ends. Cancel such requests first
 (`abortTrigger`), or remove again once they have ended; a `cacheKey` for
-each user needs neither. Wait for these calls before you close the
-cache: followed by `close` in the same turn, a `remove` can leave some of
-the responses of its URL or fail with a `StateError`, and a `removeWhere`
-fails with a `StateError` and removes nothing.
+each user needs neither. `close` waits for the `remove` and
+`removeWhere` calls in progress before it closes the store, also for
+those called right before it in the same turn and not waited for, for
+5 seconds at most: one that has not ended then stops, and returns what
+it removed, with a warning in the log (but for a store whose removal
+never ends, under the id of an entry that a response or a `put` is to
+replace: see `close`).
 
 ## Freshness and retention
 
@@ -313,7 +466,12 @@ the store is at 90% of the limit, so that the next writes do not have to
 evict again. A response larger than 90% of `maxBytes` is not stored, since
 the store could not get back below that. The 90% is fixed. The store keeps
 its entries in the order of use, so eviction only reads the entries it
-removes, and works in steps of about half a millisecond.
+removes, and works in steps of about half a millisecond. `trim` (also the
+automatic one, which first removes the entries not used for
+`maxUnusedAge`) lets the responses being stored, `put`, `clear`, the
+sign-outs and `close` in between its steps, so they wait for one step,
+not for the whole trim. The eviction that a write starts runs within that
+write, and the next writes wait for it.
 
 By default the cache follows the server. When the server sends no caching
 headers, heuristic freshness applies: 10% of the time since
@@ -475,9 +633,16 @@ await cache.clear();
 await cache.close();
 ```
 
-What `put` and `putStream` store is not marked as the response of an
-authorized request: see [Signing out](#signing-out) for what that means
-when the user signs out.
+What `put` and `putStream` store is marked as the response of an
+authorized request with `authorized: true`, and when it replaces one that
+was marked, also one with `Vary` values (to store one without the mark,
+`remove` the key first): `clearAuthorized` removes it, and
+`storeAuthorizedResponses` applies to it (with `AuthorizedStorage.none`,
+and in a shared cache, it is not stored, and the `CacheInfo` returned
+says so). Such an entry is not stored when `clearAuthorized` or `clear`
+runs while the call is in progress; with `AuthorizedStorage.memoryOnly`
+and a store other than a `MemoryStore`, nor is one that took the mark
+only while the call ran. See [Signing out](#signing-out) for the others.
 
 A response ends as soon as its whole body arrived, and is stored right
 after. The methods above and the next requests for the same response
@@ -563,16 +728,27 @@ for other requests and does not count toward the store's size. **So a
 read the body as a stream with `cache.send` instead. `release()` deletes
 the temporary file; files left over are deleted after 24 hours
 (`temporaryFileLifetime`) by a later call, and when a `DiskStore` on the
-same directory opens. `clearAuthorized` and `clear` do not delete
-temporary files: one of an authorized request stays until `release()`,
-until the 24 hours have passed, or until the store is opened next. Call
-`release()` on the files of a user before the sign-out. A `getFile` of an
-authorized request whose download is still in progress at the sign-out
-downloads the body again afterwards, with the headers it was given: wait
-for such calls, or cancel them (`abortTrigger`), before the sign-out.
-`AuthorizedStorage.memoryOnly` does not change this: `getFile` writes the
-body of such a response to a temporary file too. Without a `DiskStore`,
-temporary files go to
+same directory opens. `AuthorizedStorage.memoryOnly` does not change this:
+`getFile` writes the body of such a response to a temporary file too.
+
+`clearAuthorized` (which does nothing in a shared cache) deletes the files
+that `getFile` returned for authorized requests: a temporary file at once,
+and a stored file with its entry, also while it is protected. `clear`
+deletes every file that `getFile` returned. To free space and keep the
+files that the app still uses, call `removeWhere` (or `remove`) instead: a
+file that `getFile` returned stays until it is released, also when its
+entry is removed (with `forSignOut` too: release the files of the user
+who signs out). (While the store is within its limits, `trim` removes
+only the entries not used for `maxUnusedAge`.) A `getFile` of an
+authorized request that is still in progress when one of them starts
+throws `NetCacheCancelledException`, and what it wrote is deleted before
+the call returns; it does not download the body again with the headers it
+was given. A file that cannot be deleted (one that a player holds open on
+Windows, for example) goes to `onError` as a `NetCacheStoreException` with
+`incompleteClear`, and deleting it is tried again at the next `flush`,
+`clearAuthorized`, `clear` and `close`. The files that an earlier run left
+without a `DiskStore` are not known to a sign-out: they go as other files
+left over do. Without a `DiskStore`, temporary files go to
 `net_cache_files` in the user's cache directory on Linux
 (`$XDG_CACHE_HOME`, or `~/.cache`), where the system's temporary directory
 is shared by every user, and in the system's temporary directory elsewhere
@@ -617,28 +793,32 @@ the end plays again without the network.
   chooses. Each URL contains a random token (32 bytes from
   `Random.secure()`), and requests without it get 403, since other apps on
   the device can connect to the port. The token is the same in all the
-  URLs of a proxy, also after a sign-out, and the origins of the URLs (a
-  scheme, host and port with their headers) are numbered in order:
-  whoever has one URL can ask the proxy for any path of any of these
-  origins, with its headers. Give the URLs to the player only. The proxy
-  fetches only from the origins registered with `urlFor` (or found in an
-  HLS playlist), and `headers` stay in the proxy instead of the URL.
-- **Signing out.** `clearAuthorized` and `clear` of the cache (of a
-  shared cache, `clear` alone: `clearAuthorized` does nothing there) make
-  the URLs that `urlFor` made with `headers` unusable. Stop the players
-  of the previous user before the call. A player that still uses such a
-  URL sees this: from the call on, the proxy answers its new requests
-  with 403 and sends nothing for them, and the proxy closes the
-  connections of the requests that it had accepted before the call, once
-  the call has removed the responses from the store. A download that
-  another request of the app shares goes on for that request. Until they
-  are ended, the requests of the proxy can still reach the server with
-  those headers (such as one that waited to be sent, a retry or a
+  URLs of a proxy until a sign-out, which gives the proxy a new one (see
+  **Signing out**). The origins of the URLs (a scheme, host and port with
+  their headers) are numbered in order: whoever has one URL with the
+  current token can ask the proxy for any path of any origin that it
+  keeps, with its headers, also of the origins registered without headers
+  before a sign-out. Give the URLs to the player only. The proxy fetches
+  only from the origins registered with `urlFor` (or found in an HLS
+  playlist), and `headers` stay in the proxy instead of the URL.
+- **Signing out.** `clearAuthorized` and `clear` of the cache (of a shared
+  cache, `clear` alone: `clearAuthorized` does nothing there) make the
+  URLs that `urlFor` made before unusable, also those made without
+  `headers`: the proxy takes a new token in the call. Stop the players of
+  the previous user before the call. A player that still uses such a URL
+  sees this: from the call on, the proxy answers its new requests with 403
+  and sends nothing for them, and the proxy closes the connections of the
+  requests for URLs made with `headers` that it had accepted before the
+  call, once the call has removed the responses from the store. A download
+  that another request of the app shares goes on for that request. Until
+  they are ended, the requests of the proxy can still reach the server
+  with those headers (such as one that waited to be sent, a retry or a
   revalidation), and a request to the server for one of them can also
   start afterwards (such as a revalidation in the background):
   [Signing out](#signing-out) says what becomes of the responses of
   requests in progress. Make the URLs anew, with the headers of the next
-  user, and use them when the call has returned.
+  user (and those without `headers` too), and use them when the call has
+  returned.
 
   Headers that tell users apart but that the cache does not take for
   credentials (by default it takes `Authorization` and `Cookie`) need the
@@ -648,12 +828,13 @@ the end plays again without the network.
   that the proxy ended stays after either call: a request of the next
   user for that URL can get them.
 
-  A URL made without `headers` goes on working, and its requests in
-  progress are not ended (also one that is being answered from a stored
-  response of an authorized request). **HLS** below says which URLs of a
-  playlist get the headers of the playlist (`headersForOtherHosts`). The
-  responses of those that do not are not those of an authorized request,
-  so `clearAuthorized` leaves them, and `clear` removes them.
+  The requests in progress for a URL made without `headers` are not ended
+  (also one that is being answered from a stored response of an authorized
+  request), and the URLs of the proxy in a playlist that one of them gets
+  have the earlier token, and are refused. **HLS** below says which URLs
+  of a playlist get the headers of the playlist (`headersForOtherHosts`).
+  The responses of those that do not are not those of an authorized
+  request, so `clearAuthorized` leaves them, and `clear` removes them.
 - **URLs.** A proxy URL is
   `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, with the
   original path and query, so relative URLs in playlists and manifests
@@ -676,7 +857,15 @@ the end plays again without the network.
   playlist's headers unless `headersForOtherHosts` is true, and headers of
   an https playlist are never sent to an http URL. The proxy keeps the
   1,024 origins (with their headers) used last; URLs made for older ones
-  are refused with 403.
+  are refused with 403. A playlist that a redirect led to is stored under
+  the URL that was asked for, and when it comes from the cache, its URLs
+  are resolved against that URL, not against the one that the redirect
+  led to. When the redirect of a playlist that you pass to `urlFor` leads
+  to another folder or host, pass the URL that the redirect leads to
+  instead, with only the headers that its host should get. When a
+  playlist that another playlist names is redirected that way, this does
+  not help: from the cache, its URLs are asked for at the wrong place
+  (most often with a 404).
 - **Other formats.** DASH and other manifests are not rewritten: their
   relative URLs go through the proxy, but absolute URLs go to the server
   directly and are not cached. DRM license requests do not go through the
@@ -990,34 +1179,90 @@ rules of RFC 9111 for shared caches:
     whose body another tab removed is a miss and leaves the index. When
     another tab upgrades the database, the store closes it and opens it
     again.
-  - For a sign-out, this means that `clearAuthorized` in one tab removes
-    only the entries that this tab's copy of the index knows: what another
-    tab stored since this tab opened the store stays in the database
-    unless that tab removes it itself (a tab that was closed since
-    cannot), and a later page load finds it. `clear` empties the
-    database, with what every tab stored; a store that is opened for the
-    sign-out reads the index as it is then, so its `clearAuthorized`
-    removes what every tab stored until then. A tab that stays open can
-    still answer with what it holds in memory until it signs out itself
-    or is loaded again. Where several tabs can be open, sign out with
-    `clear`, in each open tab.
+  - A sign-out reaches every tab. Before `clearAuthorized` removes, the
+    store reads the index of the database again, so that the call also
+    removes what the other tabs stored since this tab read it (tabs that
+    have closed since too). With 1,000 entries, this took 93 to 127 ms
+    (in Chrome 158, compiled to JavaScript, on the Linux VM of
+    [Performance](#performance) with nothing else running), and 787 to
+    863 ms with 10,000, in slices. `clear` empties the database, with
+    what every tab stored.
+  - When the call starts, the store tells the other open tabs of the
+    site whose store uses the same database (with a
+    [`BroadcastChannel`](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API)).
+    Each of them signs out as well, and its `updates` get a `cleared`
+    change: at a `clearAuthorized`, it no longer returns what it holds in
+    memory of the user, and removes what its copy of the index lists of
+    authorized requests (a cache with `shared` does nothing then, as at
+    its own `clearAuthorized`); at a `clear`, it forgets its copy of the
+    index and what it holds in memory. A request that it starts once it
+    learnt of the call waits for its removal, as during a sign-out of its
+    own. The call does not wait for the other tabs: until the message
+    reaches a tab, it may still answer from what it holds in memory. A
+    tab that Chrome froze in the background runs no timers (see the
+    [Page Lifecycle API](https://developer.chrome.com/docs/web-platform/page-lifecycle-api));
+    in Chrome 158, such a tab (frozen through the DevTools protocol) ran
+    no database callbacks either, still got the message at once, and
+    removed once it ran again. Where the browser gives no
+    `BroadcastChannel` (some browsers released before March 2022, such as
+    Safari before 15.4), the other tabs learn of nothing: one that stays
+    open can still answer with what it holds in memory until it signs out
+    itself or is loaded again. What such a tab stores of authorized
+    requests after the call stays in the database, as does a write of an
+    authorized request that another tab ends after the call read the
+    index again, when that tab closes before the message reaches it: the
+    next `clearAuthorized` or `clear` removes it. After a `clear`, a write
+    that another tab ends after the database was emptied and before the
+    message reaches that tab stays there too, also while the tab stays
+    open (it forgets its copy of the index then): the next `clear`
+    removes it (and the next `clearAuthorized`, when it is of an
+    authorized request).
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
-    page loads stored in the database stays there: see
+    page loads stored in the database is emptied at a sign-out only when
+    the database can be opened then: see
     [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
   - It takes a `cipher` like `DiskStore` (see [Encryption](#encryption)).
 
 ## Disk store
 
+Give the store a directory of its own. Once it uses a directory, it
+deletes from the folders that it uses there (`data`, `files`, `headers`,
+`partial`, `tmp`) the files that are not its own when it opens (in `tmp`
+and `files`, folders too), and at a clear all that `data` and `headers`
+hold and the files in `partial`. It does not use a directory that no store
+has used yet (it has no `index` file) when it holds an `index` that is not
+a file, or when one of these folders is not a folder, or holds a folder or
+a file whose name is not of the forms of its files: it deletes nothing
+there (it writes only its lock file, `lock`), and its operations throw a
+`NetCacheStoreException` that names the folder (with, when it holds what
+is not the store's, how many such items there are and the name of one;
+with `fallbackToMemory`, the store works in memory). Give the store a
+directory of its own then, or empty that folder (or move away what is not
+a folder, or the `index`). The files that a system writes in the folders
+that it shows (`.DS_Store`, those whose names start with `._`, `Thumbs.db`
+and `desktop.ini`) do not count: the store deletes them as it deletes the
+other files there.
+
 - Bodies are files named by the SHA-256 of the key and a version, and
   the full response headers of each entry are in a small file of their
   own, read together with the body. Memory and the append-only index hold only what caching
-  decisions need (the status, the headers that freshness, validation and
-  `Vary` use, times, size), a few hundred bytes per entry.
+  decisions need (the key and URL, the status, the headers that
+  freshness, validation and `Vary` use and the `Content-Type`, times,
+  size), a few hundred bytes per entry.
 - Each index record has a length and a checksum, so a record cut off by
   a crash is dropped. The index is compacted when it has more than twice
   the records it needs plus 1,000; reads and writes continue meanwhile.
+- The index file is synced to the device (`fsync`; `FlushFileBuffers`
+  on Windows) at `flush`, at `close` and at a sign-out (see
+  [Signing out](#signing-out) for the limits), and a new index file
+  before it takes the place of the index; not at the flushes that the
+  store starts by itself after a change. Bodies and their files of
+  headers are not synced: after a power loss, an entry whose body file
+  is missing or has another length than stored, or whose file of
+  headers is missing, empty or cut off, is not returned, and the
+  response is downloaded again.
 - After a write to the index file that failed (a full disk), or when the
   file cannot be opened again to add to it, nothing is added to that
   file: the next flush writes the index anew from the entries in memory,
@@ -1031,15 +1276,17 @@ rules of RFC 9111 for shared caches:
     changes next.
   - `flush`, a sign-out and `close` try at once; an attempt of theirs
     that fails widens the interval too, and the store goes on from there.
-    A flush that was waiting for a write of the index when that write
-    failed (the one of a sign-out too) returns without trying. The
-    failure goes where the failure of that write goes: to the `onError`
-    of the store when the store had started that flush by itself, to the
-    `onError` of the cache when `flush()` or `clearAuthorized()` of the
-    cache had, and only to the caller when the app had called `flush()`
-    of the store itself. The store's own flush writes the index anew
-    after `flushDelay`; when that fails, the `onError` of the store gets
-    it.
+    The failure of a flush goes to the `onError` of the store when the
+    store had started that flush by itself (or when it is the flush of
+    `close`), to the `onError` of the cache when `flush()` or
+    `clearAuthorized()` of the cache had, and only to the caller when the
+    app had called `flush()` of the store itself. A `flush`, a sign-out or
+    a `close` that was waiting for a write of the index when that write
+    failed writes the index anew before it returns; when that fails too,
+    its own failure goes the same way. A flush that the store had started
+    by itself and that was waiting returns without trying: the store's
+    own flush writes the index anew at its next attempt (see the first
+    point above); when that fails, the `onError` of the store gets it.
   - The store flushes again in the same way after a flush that could not
     tell whose the directory is (its owner file could not be read), while
     something waits to be written.
@@ -1069,11 +1316,17 @@ rules of RFC 9111 for shared caches:
 - One store per directory: a second store fails with `NetCacheStoreLockedException`, or,
   with `fallbackToMemory: true`, works in memory, logs a warning and calls
   `onError`; `await store.isDiskAvailable()` tells which. Within an
-  isolate, a list of open directories catches a second store (and keeps
-  the lock file open once, because closing any handle of it would release
-  a POSIX lock). Between processes, a file lock does. On Android, iOS,
-  macOS and Linux the file lock is per process, so it cannot tell isolates
-  of one app apart: give each isolate its own directory and its own cache.
+  isolate, a list of open directories catches a second store (and keeps the
+  lock file open once, because closing any handle of it would release a
+  POSIX lock). Between processes, a file lock does. A second store of this
+  isolate waits for a store whose `close` started (from the start of the
+  `close` of its cache; also for one that took the directory while it
+  waited, and is closing) until it released the directory, 10 seconds at most
+  in all, and then fails as above. A store whose `close` started before it
+  took its directory is not waited for: the second store can take the
+  directory first. On Android, iOS, macOS and Linux the file lock is per
+  process, so it cannot tell isolates of one app apart: give each isolate its
+  own directory and its own cache.
 - During development on Windows, a hot restart can leave the old isolate
   holding the lock until the app restarts; with `fallbackToMemory: true`
   the store works in memory meanwhile, and the warning says why.
@@ -1086,12 +1339,14 @@ rules of RFC 9111 for shared caches:
   Linux the store locks the directory again, and works in memory until
   the app restarts if a store of another process holds it now (or it
   cannot write its owner file there, as on a full disk, or a `clear`
-  cannot lock it again, which then fails):
-  - It stores nothing more in the directory, tries once to delete each
-    file of its own entries and writes there (no file that the other
-    store wrote; an entry of this store that the other took from the
-    index is then downloaded again), and passes on the responses being
-    written without storing them.
+  cannot lock it again, which then fails, with `incompleteClear` when
+  files of its own could not be deleted):
+  - It stores nothing more in the directory, deletes each file of its
+    own entries and writes there (no file that the other store wrote; an
+    entry of this store that the other took from the index is then
+    downloaded again; those that cannot be deleted are tried again, see
+    [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory)),
+    and passes on the responses being written without storing them.
   - This starts once the store finds the directory gone or another
     store's: at an operation that fails on a missing file, or before it
     writes its index (within `flushDelay` after a change) or clears.
@@ -1108,38 +1363,99 @@ rules of RFC 9111 for shared caches:
 A `DiskStore` that works in memory since it opened (with
 `fallbackToMemory: true`, its directory held by another store or not
 usable at that moment) did not read what earlier runs stored in the
-directory, and does not change it: `clear`, `clearAuthorized`, `remove`
-and `removeWhere` remove nothing there, and return as usual. The
-responses of authorized requests that earlier runs stored are found again
-by the next run that can use the directory. An `IndexedDbStore` that
-could not open its database is in the same case, for what earlier page
-loads stored in it.
+directory, and its removals do not reach it. So at `clearAuthorized` and
+`clear` of the cache, the store tries to take the directory, as opening it
+does, and deletes all that earlier runs stored there, whatever the call:
+the responses of requests that were not authorized too. It then gives the
+directory up, and works in memory until the app restarts. `remove` and
+`removeWhere` do not do this, except `removeWhere` with `forSignOut`
+(part of a sign-out), which does it as `clear` does. A store of this
+isolate that opens the directory meanwhile waits for that deletion (and the
+deletion waits for a store of this isolate that is closing the directory, 10
+seconds at most); a store of another process that opens it then cannot take
+it, and works in memory (or throws) as when another store holds it. A
+`DiskStore` without `fallbackToMemory` (the default) that cannot open its
+directory does the same at those calls; it keeps no entries (a removal finds
+none), and its other operations throw what opening threw (a
+`NetCacheStoreLockedException` when another store holds the directory),
+so `onError` gets those errors during the call too, and `clear` throws
+what the clear of the store throws, as it does for any store.
 
-A `DiskStore` without `fallbackToMemory` (the default) that cannot open
-its directory removes nothing there either, and tells it in another way:
-its operations throw, so `clearAuthorized` removes nothing there and
-`onError` gets the error (a `NetCacheStoreLockedException` when another
-store holds the directory), and `isDiskAvailable()` throws instead of
-returning false.
+When the store cannot take the directory (another store still holds it,
+or there is no directory at its path then, as on storage that is not
+mounted: it can come back with what earlier runs stored there), or cannot
+delete its index file or the file that describes the part of an
+interrupted download, that does not make the call throw: the `onError` of
+the cache gets a `NetCacheStoreException` whose `incompleteClear` is set.
+The store tries again at the next `clearAuthorized` or `clear`, and when
+it closes (the `onError` of the store gets a failure then). If the app
+ends before one of them worked, the next run that can use the directory
+finds those responses. The other files there (bodies, headers) are no
+longer named by anything once those two kinds are gone: those that cannot
+be deleted are told to the `onError` of the store, with their number, at
+each such deletion, and the next store that opens the directory deletes
+them while it opens.
 
-After a sign-out, check `await store.isDiskAvailable()` (`isAvailable()`
-of an `IndexedDbStore`). When it is false, or throws, the cache cannot do
-the rest:
-the app has to note, in storage of its own that outlasts a restart, that
-the sign-out did not reach what earlier runs stored, and to call
-`clearAuthorized` at the next start where it is true, before it sends a
-request.
+An `IndexedDbStore` that could not open its database does the same with
+the database: at those calls it opens it, if it can at that moment, and
+empties it (for every tab of the site), and it works in memory until the
+page reloads. It tells the other tabs of those calls, and learns of
+theirs, as a store that uses the database does (see
+[On the web](#on-the-web)); a `removeWhere` with `forSignOut` empties it
+too, and is told to the other tabs as a `clear`, so that they empty their
+caches as well.
 
 A store that left its directory while it ran deletes the files of its
-entries there, those of earlier runs included, once each. Files that
-could not be deleted then stay (a warning in the log of the store tells
-of each; the store of the default disk cache of `net_image` has its log
-turned off), and when both files of an entry stay, a later run that can
-use the directory may find that response. A body file that a reader
-still reads is deleted when the reader has read it or let go of it, with
-no warning. If the app ends before that, the file stays, and a later run
-does not find it as a response. The check above is for such a store too:
-`isDiskAvailable()` is false for it as well.
+entries there, those of earlier runs included, and no other file (the
+directory may be another store's now). Those that could not be deleted
+then are tried again at each `flush`, `clearAuthorized` and `clear`, and
+when it closes; while some are left, the `onError` of the cache gets an
+error with `incompleteClear` at `clearAuthorized` and `clear` (a `flush`
+tells nothing; a warning in the log of the store tells of each file the
+first time, and of their number at a later `flush` or close; the store of
+the default disk cache of `net_image` has its log turned off). When both
+files of an entry stay, a later run that can use the directory may find
+that response. An entry whose files it deleted is still named in the
+index file there, which it does not delete: a later run that can use the
+directory can list it in `entries()`, with its URL, until it is first
+read; its response is not returned. A body file that a reader still
+reads is deleted when the reader has read it or let go of it, with no
+warning. If the app ends before that, the file stays, and a later run
+does not find it as a response.
+
+`isDiskAvailable()` (`isAvailable()` of an `IndexedDbStore`) returns false
+for all of these stores, and does not throw. When the `onError` of the
+cache gets an error with `incompleteClear` during a sign-out, the app has
+to note, in storage of its own that outlasts a restart, that the sign-out
+did not reach what earlier runs stored, and to call `clearAuthorized` at
+the next start, before it sends a request. A store that could not open its
+directory gives that error at each sign-out while there is no directory at
+its path, since it cannot tell whether one comes back with what earlier
+runs stored: the call of `clearAuthorized` at the next start is all it
+takes. A `removeWhere` with `forSignOut` tells the `onError` of the cache
+of such a failure only when its test matched an entry that the store holds
+in this run (none of what earlier runs stored, for these stores); the
+`onError` of the store gets it when the store closes. And
+`clearAuthorized` does not remove what such a call is for: when a sign-out
+uses one, note it as well when `isDiskAvailable()` is false after it, and
+call it again at the next start with the same test (or call `clear`).
+
+All of this goes through `CacheStore.beforeClear`, which the cache calls
+on its store. A store of your own that wraps a `DiskStore` or an
+`IndexedDbStore` has to pass that call on: one written for an earlier
+version does not, and then neither deletes nor tells anything. With such
+a store, treat `isDiskAvailable()` that is false after a sign-out as a
+sign-out that did not reach what earlier runs stored, as above. It has
+to pass `CacheStore.clearsDone` on as well, which the cache calls once
+its removals are written: without it, a `DiskStore` keeps the file
+`pending-clear` of a removal (see [Signing out](#signing-out)) until its
+next start, which removes that scope again, and what was stored after
+the sign-out in that scope is downloaded again. And it has to pass
+`CacheStore.clearedElsewhere` on, through which an `IndexedDbStore` tells
+the sign-outs of the other tabs: without it, the cache of this tab does
+not sign out with them (see [On the web](#on-the-web)). See
+[Custom stores](#custom-stores) for `CloseAwareStore`, which one that
+wraps a `DiskStore` implements too.
 
 ### Encryption
 
@@ -1225,54 +1541,59 @@ there, and otherwise on the app's isolate in short steps.
 ## Performance
 
 Measured with the benchmarks in `benchmark/`, compiled ahead of time with
-Dart 3.14: on a Linux cloud VM (Intel Xeon 2.30 GHz, 4 vCPUs, 15 GB of
+Dart 3.14: on a Linux cloud VM (Intel Xeon 2.10 GHz, 4 vCPUs, 15 GB of
 memory), and as profile builds on a Galaxy A53 5G (Android 14) and an
-iPhone 17 (iOS 27.2.1). Each entry has a 55-character URL and six typical
-response headers. Times are medians of repeated measurements; on the
-phones, the medians of 3 runs. The tables of this section were measured
-with version 0.1.0, and not again with 0.2.0.
+iPhone SE (3rd generation) (iOS 18.7.1). Each entry has a 55-character URL
+and six typical response headers. Times are the medians of 3 runs, each
+the median of its repeated measurements (for the slices, see [Pauses of
+the event loop](#pauses-of-the-event-loop)). The figures of this section
+were measured with version 0.2.1, which syncs the index file to the device
+at `flush`, `close` and the sign-outs, and a new index file before it
+takes the place of the index (see [Disk store](#disk-store)).
 
 | Index | 1,000 entries | 10,000 entries | 50,000 entries |
 | --- | ---: | ---: | ---: |
-| Load when the store opens, Linux VM | 4.3 ms | 31 ms | 143 ms |
-| Load when the store opens, Galaxy A53 5G | 9.1 ms | 95 ms | 341 ms |
-| Load when the store opens, iPhone 17 | 2.0 ms | 18 ms | 87 ms |
-| Memory | 0.4 MB | 4.0 MB | 19.1 MB |
-| Memory per entry | 459 B | 415 B | 400 B |
-| Index file | 0.3 MB | 3.3 MB | 16.3 MB |
+| Load when the store opens, Linux VM | 6.1 ms | 46 ms | 234 ms |
+| Load when the store opens, Galaxy A53 5G | 14 ms | 120 ms | 515 ms |
+| Load when the store opens, iPhone SE (3rd generation) | 4.3 ms | 37 ms | 202 ms |
+| Memory | 0.4 MB | 4.0 MB | 19.4 MB |
+| Memory per entry | 459 B | 423 B | 408 B |
+| Index file | 0.3 MB | 3.3 MB | 16.7 MB |
 
 The memory is the same on the three machines. It grows with the length of
 the URL and of the stored headers, about one byte per character: with a
 signed URL of several hundred characters, an entry takes more than 500 B.
 
-| Operation | Linux VM | Galaxy A53 5G | iPhone 17 |
+| Operation | Linux VM | Galaxy A53 5G | iPhone SE (3rd generation) |
 | --- | ---: | ---: | ---: |
-| Metadata lookup on a hit, among 100 recently used entries | 0.99 µs | 1.5 µs | 0.69 µs |
-| Metadata lookup on a hit, any of 10,000 entries | 2.5 µs | 3.7 µs | 1.3 µs |
-| For reference: a lookup in a `Map` of the same keys | 0.01 µs | 0.04 µs | 0.01 µs |
-| For reference: the same lookup, awaited | 0.08 µs | 0.23 µs | 0.10 µs |
-| Hit read from disk, 50 KB body | 0.40 ms | 1.5 ms | 0.33 ms |
-| For reference: reading the 50 KB file alone | 0.17 ms | 0.61 ms | 0.14 ms |
-| Hit read from disk, 500 KB body | 1.2 ms | 2.9 ms | 0.61 ms |
-| For reference: reading the 500 KB file alone | 0.59 ms | 1.4 ms | 0.33 ms |
-| Hit read from disk, 5 MB body | 5.5 ms | 17 ms | 2.6 ms |
-| For reference: reading the 5 MB file alone | 4.6 ms | 14 ms | 1.3 ms |
-| Write of a new 50 KB entry | 1.0 ms | 2.1 ms | 0.75 ms |
-| Write to a full store of 5,000 entries, median | 0.73 ms | 1.7 ms | 0.48 ms |
-| Write to a full store, slowest (evicts down to 90%) | 29 ms | 223 ms | 50 ms |
-| Eviction of 5,500 of 10,000 entries, with their files | 381 ms | 1,892 ms | 571 ms |
-| Compaction of the index to 4,500 entries | 7.9 ms | 23 ms | 7.3 ms |
-| `entries()` of 10,000 entries | 30 ms | 95 ms | 25 ms |
-| `remove(url)` of a URL not stored, among 10,000 entries | 8.4 ms | 23 ms | 4.7 ms |
-| `clearAuthorized()` with nothing authorized, among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 2.1 ms | 3.8 ms | 0.48 ms |
+| Metadata lookup on a hit, among 100 recently used entries | 1.1 µs | 1.5 µs | 1.0 µs |
+| Metadata lookup on a hit, any of 10,000 entries | 2.4 µs | 3.4 µs | 2.0 µs |
+| For reference: a lookup in a `Map` of the same keys, the same 100 entries | 0.01 µs | 0.02 µs | 0.01 µs |
+| For reference: a lookup in a `Map` of the same keys, any of 10,000 entries | 0.02 µs | 0.04 µs | 0.02 µs |
+| For reference: the same lookup, awaited | 0.09 µs | 0.22 µs | 0.14 µs |
+| Hit read from disk, 50 KB body | 0.43 ms | 1.7 ms | 0.46 ms |
+| For reference: reading the 50 KB file alone | 0.17 ms | 0.67 ms | 0.19 ms |
+| Hit read from disk, 500 KB body | 0.98 ms | 2.4 ms | 0.81 ms |
+| For reference: reading the 500 KB file alone | 0.61 ms | 1.3 ms | 0.42 ms |
+| Hit read from disk, 5 MB body | 3.8 ms | 17 ms | 3.4 ms |
+| For reference: reading the 5 MB file alone | 4.0 ms | 15 ms | 1.7 ms |
+| Write of a new 50 KB entry | 0.47 ms | 1.9 ms | 1.1 ms |
+| Write to a full store of 5,000 entries, median | 0.39 ms | 1.9 ms | 1.1 ms |
+| Write to a full store, slowest (evicts down to 90%) | 26 ms | 214 ms | 71 ms |
+| Eviction of 5,500 of 10,000 entries, with their files | 363 ms | 1,989 ms | 854 ms |
+| Compaction of the index to 4,500 entries | 14 ms | 45 ms | 15 ms |
+| `entries()` of 10,000 entries | 38 ms | 92 ms | 38 ms |
+| `remove(url)` of a URL not stored, among 10,000 entries | 10 ms | 32 ms | 11 ms |
+| `clearAuthorized()` with nothing authorized, among 10,000 entries | 5.3 ms | 6.1 ms | 5.2 ms |
 | `count()` | under 0.01 ms | under 0.01 ms | under 0.01 ms |
 
 With `InsecureTestCipher` from `testing.dart` (a cipher for tests in pure
-Dart, slower than AES with hardware support), loading an encrypted index of
-10,000 entries took 106 ms on the Linux VM, 189 ms on the Galaxy A53 5G and
-62 ms on the iPhone 17; a hit read of a 500 KB body 6.9, 13 and 4.3 ms; a
-write of a new 50 KB entry 1.7, 3.2 and 1.1 ms. A real cipher's cost
-depends on its implementation: measure it with the benchmark.
+Dart, slower than AES with hardware support), loading an encrypted index
+of 10,000 entries took 112 ms on the Linux VM, 228 ms on the Galaxy A53 5G
+and 101 ms on the iPhone SE (3rd generation); a hit read of a 500 KB body
+7.4, 13 and 6.4 ms; a write of a new 50 KB entry 1.3, 2.8 and 1.6 ms. A
+real cipher's cost depends on its implementation: measure it with the
+benchmark.
 
 ### Pauses of the event loop
 
@@ -1295,33 +1616,30 @@ VM's garbage collection, which takes several milliseconds at a time on a
 phone whatever the cache does, and, for an index parsed in another
 isolate, starting that isolate.
 
-| Slices: 99th percentile (longest pause, for reference) | Galaxy A53 5G | iPhone 17 |
+| Slices: 99th percentile (longest pause, for reference) | Galaxy A53 5G | iPhone SE (3rd generation) |
 | --- | ---: | ---: |
-| Index load, 1,000 entries | 1.1 ms (1.1 ms) | 0.77 ms (0.99 ms) |
-| Index load, 10,000 entries | under 0.1 ms (11 ms) | under 0.1 ms (0.81 ms) |
-| Index load, 50,000 entries | under 0.1 ms (13 ms) | under 0.1 ms (1.1 ms) |
-| Index load, 10,000 entries, encrypted with the test cipher | under 0.1 ms (14 ms) | under 0.1 ms (0.98 ms) |
-| Eviction of 5,500 of 10,000 entries | 4.5 ms (8.4 ms) | 1.4 ms (1.2 ms) |
-| Compaction of the index | 0.53 ms (2.0 ms) | 0.42 ms (0.90 ms) |
-| `entries()` of 10,000 entries, for reference | 7.2 ms (7.7 ms) | 2.3 ms (2.4 ms) |
-| `remove(url)` among 10,000 entries | 0.94 ms (2.1 ms) | 0.50 ms (1.3 ms) |
-| `clearAuthorized()` among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0) | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
+| Index load, 1,000 entries | 2.1 ms (1.3 ms) | 1.5 ms (1.2 ms) |
+| Index load, 10,000 entries | 0.60 ms (13 ms) | under 0.1 ms (1.0 ms) |
+| Index load, 50,000 entries | 0.11 ms (19 ms) | 0.36 ms (2.2 ms) |
+| Index load, 10,000 entries, encrypted with the test cipher | 0.10 ms (13 ms) | under 0.1 ms (1.3 ms) |
+| Eviction of 5,500 of 10,000 entries | 5.3 ms (6.6 ms) | 1.8 ms (1.4 ms) |
+| Compaction of the index | 0.54 ms (3.0 ms) | 0.56 ms (1.4 ms) |
+| `entries()` of 10,000 entries, for reference | 6.6 ms (7.6 ms) | 2.4 ms (2.3 ms) |
+| `remove(url)` among 10,000 entries | 2.1 ms (2.0 ms) | 1.7 ms (1.7 ms) |
+| `clearAuthorized()` among 10,000 entries | 0.51 ms (0.87 ms) | 0.50 ms (1.7 ms) |
 
-The phone figures were measured before the slices of the repetitions were
-pooled: each is the median, over the repetitions, of the 99th percentile
-of one repetition, or of its longest slice when it had fewer than 100
-slices. The `entries()` figures include the garbage collection that copies
-its 10,000 `CacheEntry` objects (6 to 8 ms at a time on the Galaxy A53
-5G), about once per repetition. A slice of the eviction also counts the
-time it waits for the queue of file deletions (when more than 64 files
-wait), so these figures are an upper bound of its own work. On the Linux
-VM, the longest pauses were 1.0 to 1.1 ms during the index load, 1.0 ms
-during the compaction and 3.8 ms during the eviction (the VM's garbage
-collection, which takes 1 to 6 ms at times on this machine), and 1.9, 1.4
-and 0.9 ms during `entries()`, `remove(url)` and `clearAuthorized()`. On a
-Mac with an Apple M3, the 99th percentiles of the slices over the
-repetitions were 1.3 ms or less (`entries()`, for reference: 1.6 to 2.6 ms
-from run to run).
+The `entries()` figures include the garbage collection that copies its
+10,000 `CacheEntry` objects, about once per repetition. A slice of the
+eviction also counts the time it waits for the queue of file deletions
+(when more than 64 files wait), so these figures are an upper bound of its
+own work. On the Galaxy A53 5G, the longest pauses of the loads of an
+index parsed in another isolate were 13 to 19 ms. On the Linux VM, the
+99th percentiles of the slices of these operations were 1.8 ms or less
+(`entries()`, for reference: 4.8 ms), except for `remove(url)`: 3.7 ms,
+over its limit of 2 ms (0.99, 3.7 and 13 ms in the 3 runs). The longest
+pauses there were 0.63 to 4.4 ms during the index load, 0.94 ms during the
+compaction and 3.1 ms during the eviction, and 4.2, 1.8 and 0.74 ms during
+`entries()`, `remove(url)` and `clearAuthorized()`.
 
 To run them, see the
 [benchmark README](https://github.com/metal-president/flutter_net/tree/main/packages/net_cache/benchmark).
@@ -1572,14 +1890,29 @@ final class MyStore extends CacheStore {
 ```
 
 `clearAuthorized` does not throw when the store fails to list or to
-remove an entry: the error goes to `onError`, and the call returns the
-number of entries that it asked the store to remove (with the responses
-of authorized requests that were read and are not stored yet). A store
-of your own that keeps an
-entry whose removal failed returns it again afterwards. Treat an error
-that `onError` gets during a sign-out as a sign-out that is not done:
-call `clearAuthorized` again, or `clear`, which throws when the store
-fails.
+remove an entry: `onError` gets one `NetCacheStoreException` whose
+`incompleteClear` is set, and the call returns the number of entries
+that it removed (not those that the store could not remove), with the
+responses of authorized requests that were read and are not stored yet.
+While the app runs, the cache does not return an entry whose removal
+failed, and asks the store to remove it again at the next `flush`,
+`clearAuthorized`, `clear` and `close`; a store of your own that still
+keeps it when the app ends returns it again at the next start. Treat an
+error that `onError` gets during a sign-out as a sign-out that is not
+done: call `clearAuthorized` again, or `clear`, which throws when the
+store fails.
+
+A store that wraps another one passes on `beforeClear`, `clearsDone` and
+`clearedElsewhere`, and, when the store behind it is a `CloseAwareStore`
+(a `DiskStore` is one), implements `CloseAwareStore` and passes on its
+`closeStarted` (without it, a `DiskStore` of the same isolate that opens
+the directory of a `DiskStore` behind it waits only from the `close` of
+that store, and finds the directory held while the cache ends its own work
+before it). Without `beforeClear`, a `DiskStore` behind it marks no
+sign-out (the next start does not remove it again) and tries no part file
+again that an earlier removal left, and an `IndexedDbStore` neither reads
+its index again nor tells the other tabs; see
+[A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 `CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`
 as the body arrives), as 16 lower-case hex digits, the same in every store

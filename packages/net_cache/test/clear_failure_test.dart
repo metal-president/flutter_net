@@ -57,7 +57,7 @@ void main() {
 
     test('the responses of authorized requests are removed all the same, '
         'which is told as a sign-out is; the failure goes to the caller, '
-        'and not to onError as well', () async {
+        'and to onError as well, once, as an incomplete clear', () async {
       await expectLater(
         cache.clear(),
         throwsA(isA<StateError>().having((e) => e.message, 'message', 'full')),
@@ -68,7 +68,7 @@ void main() {
       expect(changes.map((c) => (c.type, c.scope)), [
         (CacheChangeType.cleared, CacheClearScope.authorized),
       ]);
-      expect(errors, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
       // The next user's request goes to the network.
       final own = await cache.get(mine, headers: {'authorization': 'Bearer B'});
       expect(own.body, 'of Bearer B');
@@ -81,7 +81,7 @@ void main() {
         cache.clear(),
         throwsA(isA<StateError>().having((e) => e.message, 'message', 'full')),
       );
-      expect(errors, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
       expect(
         logs.where(
           (log) =>
@@ -105,7 +105,7 @@ void main() {
         throwsA(isA<StateError>().having((e) => e.message, 'message', 'full')),
       );
       expect(await stored(mine), isFalse);
-      expect(errors, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
       expect(
         logs.where(
           (log) =>
@@ -119,7 +119,8 @@ void main() {
     });
 
     test('one response that cannot be removed does not keep the others: '
-        'each is tried, and the log has the failures once', () async {
+        'each is tried, the one left is not returned, and the log has the '
+        'failures once', () async {
       final more = [
         for (var i = 0; i < 3; i++) Uri.parse('https://example.com/more$i'),
       ];
@@ -132,15 +133,20 @@ void main() {
       failing.failRemovals = {'first'};
       await expectLater(cache.clear(), throwsA(isA<StateError>()));
       expect(failing.removals, 4);
+      // The store keeps one; the cache does not return it.
+      expect(
+        (await failing.entries()).where((entry) => entry.authorized),
+        hasLength(1),
+      );
       final left = [
         for (final url in [mine, ...more])
           if (await stored(url)) url,
       ];
-      expect(left, hasLength(1));
+      expect(left, isEmpty);
       expect(changes.map((c) => (c.type, c.scope)), [
         (CacheChangeType.cleared, CacheClearScope.authorized),
       ]);
-      expect(errors, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
       expect(
         logs.where(
           (log) =>
@@ -188,8 +194,9 @@ void main() {
       expect(changes.map((c) => (c.type, c.scope)), [
         (CacheChangeType.cleared, CacheClearScope.authorized),
       ]);
-      expect(errors, isEmpty);
-      expect(logs, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
+      // Only that report is logged: the removal and its write worked.
+      expect(logs.map((log) => log.error), [_toldAsIncomplete]);
     });
 
     test('in a shared cache, which stores no response of an authorized '
@@ -225,8 +232,19 @@ void main() {
       await pumpEventQueue();
       expect(store.calls, ['clear']);
       expect(seen, isEmpty);
-      expect(errors, isEmpty);
-      expect(logs, isEmpty);
+      expect(errors, [_toldAsIncomplete]);
+      expect(logs.map((log) => log.error), [_toldAsIncomplete]);
+    });
+
+    test('a store that throws an incomplete clear itself has it go to '
+        'onError as it is', () async {
+      final thrown = NetCacheStoreException.incompleteClear(
+        'left',
+        CacheClearScope.all,
+      );
+      failing.failure = thrown;
+      await expectLater(cache.clear(), throwsA(same(thrown)));
+      expect(errors, [same(thrown)]);
     });
 
     test('a clear that succeeds tells of the clear alone', () async {
@@ -242,11 +260,24 @@ void main() {
   });
 }
 
+/// What onError gets for a clear that the store failed: the failure that
+/// the caller gets too, as an incomplete clear of all.
+final _toldAsIncomplete = isA<NetCacheStoreException>()
+    .having((e) => e.incompleteClear, 'incompleteClear', CacheClearScope.all)
+    .having(
+      (e) => e.cause,
+      'cause',
+      isA<StateError>().having((e) => e.message, 'message', 'full'),
+    );
+
 /// A store in memory whose clear fails, and clears nothing.
 final class _FailingClear extends CacheStore {
   final _inner = MemoryStore(maxBytes: 1 << 20);
 
   var failClear = true;
+
+  /// What the clear throws.
+  Object failure = StateError('full');
 
   /// Which removals of an entry fail as well: 'all', or the 'first'.
   var failRemovals = <String>{};
@@ -304,7 +335,7 @@ final class _FailingClear extends CacheStore {
   @override
   Future<void> clear() async {
     calls.add('clear');
-    if (failClear) throw StateError('full');
+    if (failClear) throw failure;
     await _inner.clear();
   }
 

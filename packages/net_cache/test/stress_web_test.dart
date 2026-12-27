@@ -36,11 +36,12 @@ final class _IndexedDb extends StressPlatform {
   }
 
   @override
-  CacheStore openStore(Random random) => IndexedDbStore(
+  CacheStore openStore(Random random, {LogHandler? onLog}) => IndexedDbStore(
     name: name,
     maxBytes: stressMaxBytes,
     flushDelay: Duration(milliseconds: random.nextInt(3)),
     cipher: _cipher,
+    onLog: onLog,
   );
 
   /// The store opens again with the same entries.

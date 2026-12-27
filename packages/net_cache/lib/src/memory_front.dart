@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'cache_entry.dart';
+import 'cache_info.dart';
 import 'staged_writer.dart' as staged;
 import 'staged_writer.dart' show StagedCacheWriter;
 import 'store.dart';
@@ -12,7 +13,7 @@ import 'store.dart';
 /// Bodies of up to 1/8 of [memoryMaxBytes] are kept, least recently used
 /// first out, up to [memoryMaxBytes] in total. Everything else, including
 /// the limits, comes from [inner].
-final class MemoryFrontStore extends CacheStore {
+final class MemoryFrontStore extends CacheStore implements CloseAwareStore {
   /// Creates a memory layer of [memoryMaxBytes] over [inner].
   MemoryFrontStore(this.inner, {required this.memoryMaxBytes})
     : assert(memoryMaxBytes > 0, 'memoryMaxBytes must be positive');
@@ -116,17 +117,35 @@ final class MemoryFrontStore extends CacheStore {
     return inner.readHeaders(entry);
   }
 
+  // Not an async* with await for, which passes a cancel on to the read
+  // when the next chunk comes (a read that waits for a file slot would keep
+  // its file until it has one), nor with yield*, which does not listen to
+  // the read when the cancel comes in the step of the listen (nothing would
+  // tell the read that it was let go). The transform listens to the read
+  // when the body is listened to, and passes a cancel on at once.
   Stream<List<int>> _keepWhileReading(
     Stream<List<int>> stream,
     CacheEntry entry,
     Map<String, String> headers,
-  ) async* {
+  ) {
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in stream) {
-      builder.add(chunk);
-      yield chunk;
-    }
-    _keep(entry, headers, builder.takeBytes());
+    var failed = false;
+    return stream.transform(
+      StreamTransformer.fromHandlers(
+        handleData: (chunk, sink) {
+          builder.add(chunk);
+          sink.add(chunk);
+        },
+        handleError: (error, stackTrace, sink) {
+          failed = true;
+          sink.addError(error, stackTrace);
+        },
+        handleDone: (sink) {
+          if (!failed) _keep(entry, headers, builder.takeBytes());
+          sink.close();
+        },
+      ),
+    );
   }
 
   @override
@@ -205,6 +224,30 @@ final class MemoryFrontStore extends CacheStore {
   }
 
   @override
+  Future<void> beforeClear(CacheClearScope scope) => inner.beforeClear(scope);
+
+  @override
+  void closeStarted() {
+    if (inner case final CloseAwareStore inner) inner.closeStarted();
+  }
+
+  @override
+  Future<void> clearsDone() => inner.clearsDone();
+
+  /// Those of [inner]; the bodies of their scope that this layer keeps are
+  /// forgotten first.
+  @override
+  Stream<CacheClearScope> get clearedElsewhere =>
+      inner.clearedElsewhere.map((scope) {
+        for (final MapEntry(key: id, value: body) in _bodies.entries.toList()) {
+          if (scope == CacheClearScope.all || body.authorized) {
+            _forget(id);
+          }
+        }
+        return scope;
+      });
+
+  @override
   bool get keepsEvictionOrder => inner.keepsEvictionOrder;
 
   @override
@@ -234,12 +277,16 @@ final class MemoryFrontStore extends CacheStore {
 final class _Body {
   _Body(CacheEntry entry, this.headers, this.bytes)
     : storedAt = entry.storedAt.millisecondsSinceEpoch,
-      digest = entry.digest;
+      digest = entry.digest,
+      authorized = entry.authorized;
 
   /// The version of the entry that the body is of: when it was stored (to
   /// the millisecond, as the stores keep it), and the digest of the body.
   final int storedAt;
   final String? digest;
+
+  /// Whether the entry is of an authorized request.
+  final bool authorized;
   final Map<String, String> headers;
   final Uint8List bytes;
 

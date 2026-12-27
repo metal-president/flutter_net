@@ -36,8 +36,10 @@ export 'src/store_conformance.dart'
 ///
 /// A cache does long work in slices, and returns to the event loop
 /// between them on timers of zero duration, so that an app goes on
-/// drawing: when it stores 512 KB or more of a body that came at once,
-/// removes or evicts many entries, lists them. A fake clock runs no timer
+/// drawing: when it stores 512 KB or more of a body that came at once, and
+/// each time a slice that removes, evicts or lists entries has lasted half
+/// a millisecond (as a rule with many entries, and now and then with a
+/// few, when the machine is slow at that moment). A fake clock runs no timer
 /// until the test elapses time, so that work would wait, and a timer left
 /// at the end fails a widget test. After this call the same work is done
 /// in the same order with no timer (the microtasks still run between the
