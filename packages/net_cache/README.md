@@ -1541,56 +1541,59 @@ there, and otherwise on the app's isolate in short steps.
 ## Performance
 
 Measured with the benchmarks in `benchmark/`, compiled ahead of time with
-Dart 3.14: on a Linux cloud VM (Intel Xeon 2.30 GHz, 4 vCPUs, 15 GB of
+Dart 3.14: on a Linux cloud VM (Intel Xeon 2.10 GHz, 4 vCPUs, 15 GB of
 memory), and as profile builds on a Galaxy A53 5G (Android 14) and an
-iPhone 17 (iOS 27.2.1). Each entry has a 55-character URL and six typical
-response headers. Times are medians of repeated measurements; on the
-phones, the medians of 3 runs. The tables of this section were measured
-with version 0.1.0, and not again with 0.2.0 or 0.2.1 (0.2.1 syncs the
-index file to the device at `flush`, `close` and the sign-outs: see
-[Disk store](#disk-store)).
+iPhone SE (3rd generation) (iOS 18.7.1). Each entry has a 55-character URL
+and six typical response headers. Times are the medians of 3 runs, each
+the median of its repeated measurements (for the slices, see [Pauses of
+the event loop](#pauses-of-the-event-loop)). The figures of this section
+were measured with version 0.2.1, which syncs the index file to the device
+at `flush`, `close` and the sign-outs, and a new index file before it
+takes the place of the index (see [Disk store](#disk-store)).
 
 | Index | 1,000 entries | 10,000 entries | 50,000 entries |
 | --- | ---: | ---: | ---: |
-| Load when the store opens, Linux VM | 4.3 ms | 31 ms | 143 ms |
-| Load when the store opens, Galaxy A53 5G | 9.1 ms | 95 ms | 341 ms |
-| Load when the store opens, iPhone 17 | 2.0 ms | 18 ms | 87 ms |
-| Memory | 0.4 MB | 4.0 MB | 19.1 MB |
-| Memory per entry | 459 B | 415 B | 400 B |
-| Index file | 0.3 MB | 3.3 MB | 16.3 MB |
+| Load when the store opens, Linux VM | 6.1 ms | 46 ms | 234 ms |
+| Load when the store opens, Galaxy A53 5G | 14 ms | 120 ms | 515 ms |
+| Load when the store opens, iPhone SE (3rd generation) | 4.3 ms | 37 ms | 202 ms |
+| Memory | 0.4 MB | 4.0 MB | 19.4 MB |
+| Memory per entry | 459 B | 423 B | 408 B |
+| Index file | 0.3 MB | 3.3 MB | 16.7 MB |
 
 The memory is the same on the three machines. It grows with the length of
 the URL and of the stored headers, about one byte per character: with a
 signed URL of several hundred characters, an entry takes more than 500 B.
 
-| Operation | Linux VM | Galaxy A53 5G | iPhone 17 |
+| Operation | Linux VM | Galaxy A53 5G | iPhone SE (3rd generation) |
 | --- | ---: | ---: | ---: |
-| Metadata lookup on a hit, among 100 recently used entries | 0.99 µs | 1.5 µs | 0.69 µs |
-| Metadata lookup on a hit, any of 10,000 entries | 2.5 µs | 3.7 µs | 1.3 µs |
-| For reference: a lookup in a `Map` of the same keys | 0.01 µs | 0.04 µs | 0.01 µs |
-| For reference: the same lookup, awaited | 0.08 µs | 0.23 µs | 0.10 µs |
-| Hit read from disk, 50 KB body | 0.40 ms | 1.5 ms | 0.33 ms |
-| For reference: reading the 50 KB file alone | 0.17 ms | 0.61 ms | 0.14 ms |
-| Hit read from disk, 500 KB body | 1.2 ms | 2.9 ms | 0.61 ms |
-| For reference: reading the 500 KB file alone | 0.59 ms | 1.4 ms | 0.33 ms |
-| Hit read from disk, 5 MB body | 5.5 ms | 17 ms | 2.6 ms |
-| For reference: reading the 5 MB file alone | 4.6 ms | 14 ms | 1.3 ms |
-| Write of a new 50 KB entry | 1.0 ms | 2.1 ms | 0.75 ms |
-| Write to a full store of 5,000 entries, median | 0.73 ms | 1.7 ms | 0.48 ms |
-| Write to a full store, slowest (evicts down to 90%) | 29 ms | 223 ms | 50 ms |
-| Eviction of 5,500 of 10,000 entries, with their files | 381 ms | 1,892 ms | 571 ms |
-| Compaction of the index to 4,500 entries | 7.9 ms | 23 ms | 7.3 ms |
-| `entries()` of 10,000 entries | 30 ms | 95 ms | 25 ms |
-| `remove(url)` of a URL not stored, among 10,000 entries | 8.4 ms | 23 ms | 4.7 ms |
-| `clearAuthorized()` with nothing authorized, among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0, and its sync since 0.2.1) | 2.1 ms | 3.8 ms | 0.48 ms |
+| Metadata lookup on a hit, among 100 recently used entries | 1.1 µs | 1.5 µs | 1.0 µs |
+| Metadata lookup on a hit, any of 10,000 entries | 2.4 µs | 3.4 µs | 2.0 µs |
+| For reference: a lookup in a `Map` of the same keys, the same 100 entries | 0.01 µs | 0.02 µs | 0.01 µs |
+| For reference: a lookup in a `Map` of the same keys, any of 10,000 entries | 0.02 µs | 0.04 µs | 0.02 µs |
+| For reference: the same lookup, awaited | 0.09 µs | 0.22 µs | 0.14 µs |
+| Hit read from disk, 50 KB body | 0.43 ms | 1.7 ms | 0.46 ms |
+| For reference: reading the 50 KB file alone | 0.17 ms | 0.67 ms | 0.19 ms |
+| Hit read from disk, 500 KB body | 0.98 ms | 2.4 ms | 0.81 ms |
+| For reference: reading the 500 KB file alone | 0.61 ms | 1.3 ms | 0.42 ms |
+| Hit read from disk, 5 MB body | 3.8 ms | 17 ms | 3.4 ms |
+| For reference: reading the 5 MB file alone | 4.0 ms | 15 ms | 1.7 ms |
+| Write of a new 50 KB entry | 0.47 ms | 1.9 ms | 1.1 ms |
+| Write to a full store of 5,000 entries, median | 0.39 ms | 1.9 ms | 1.1 ms |
+| Write to a full store, slowest (evicts down to 90%) | 26 ms | 214 ms | 71 ms |
+| Eviction of 5,500 of 10,000 entries, with their files | 363 ms | 1,989 ms | 854 ms |
+| Compaction of the index to 4,500 entries | 14 ms | 45 ms | 15 ms |
+| `entries()` of 10,000 entries | 38 ms | 92 ms | 38 ms |
+| `remove(url)` of a URL not stored, among 10,000 entries | 10 ms | 32 ms | 11 ms |
+| `clearAuthorized()` with nothing authorized, among 10,000 entries | 5.3 ms | 6.1 ms | 5.2 ms |
 | `count()` | under 0.01 ms | under 0.01 ms | under 0.01 ms |
 
 With `InsecureTestCipher` from `testing.dart` (a cipher for tests in pure
-Dart, slower than AES with hardware support), loading an encrypted index of
-10,000 entries took 106 ms on the Linux VM, 189 ms on the Galaxy A53 5G and
-62 ms on the iPhone 17; a hit read of a 500 KB body 6.9, 13 and 4.3 ms; a
-write of a new 50 KB entry 1.7, 3.2 and 1.1 ms. A real cipher's cost
-depends on its implementation: measure it with the benchmark.
+Dart, slower than AES with hardware support), loading an encrypted index
+of 10,000 entries took 112 ms on the Linux VM, 228 ms on the Galaxy A53 5G
+and 101 ms on the iPhone SE (3rd generation); a hit read of a 500 KB body
+7.4, 13 and 6.4 ms; a write of a new 50 KB entry 1.3, 2.8 and 1.6 ms. A
+real cipher's cost depends on its implementation: measure it with the
+benchmark.
 
 ### Pauses of the event loop
 
@@ -1613,33 +1616,30 @@ VM's garbage collection, which takes several milliseconds at a time on a
 phone whatever the cache does, and, for an index parsed in another
 isolate, starting that isolate.
 
-| Slices: 99th percentile (longest pause, for reference) | Galaxy A53 5G | iPhone 17 |
+| Slices: 99th percentile (longest pause, for reference) | Galaxy A53 5G | iPhone SE (3rd generation) |
 | --- | ---: | ---: |
-| Index load, 1,000 entries | 1.1 ms (1.1 ms) | 0.77 ms (0.99 ms) |
-| Index load, 10,000 entries | under 0.1 ms (11 ms) | under 0.1 ms (0.81 ms) |
-| Index load, 50,000 entries | under 0.1 ms (13 ms) | under 0.1 ms (1.1 ms) |
-| Index load, 10,000 entries, encrypted with the test cipher | under 0.1 ms (14 ms) | under 0.1 ms (0.98 ms) |
-| Eviction of 5,500 of 10,000 entries | 4.5 ms (8.4 ms) | 1.4 ms (1.2 ms) |
-| Compaction of the index | 0.53 ms (2.0 ms) | 0.42 ms (0.90 ms) |
-| `entries()` of 10,000 entries, for reference | 7.2 ms (7.7 ms) | 2.3 ms (2.4 ms) |
-| `remove(url)` among 10,000 entries | 0.94 ms (2.1 ms) | 0.50 ms (1.3 ms) |
-| `clearAuthorized()` among 10,000 entries (measured with 0.1.0, without the flush of the store that the call does since 0.2.0, and its sync since 0.2.1) | 0.50 ms (1.2 ms) | 0.26 ms (0.00 ms) |
+| Index load, 1,000 entries | 2.1 ms (1.3 ms) | 1.5 ms (1.2 ms) |
+| Index load, 10,000 entries | 0.60 ms (13 ms) | under 0.1 ms (1.0 ms) |
+| Index load, 50,000 entries | 0.11 ms (19 ms) | 0.36 ms (2.2 ms) |
+| Index load, 10,000 entries, encrypted with the test cipher | 0.10 ms (13 ms) | under 0.1 ms (1.3 ms) |
+| Eviction of 5,500 of 10,000 entries | 5.3 ms (6.6 ms) | 1.8 ms (1.4 ms) |
+| Compaction of the index | 0.54 ms (3.0 ms) | 0.56 ms (1.4 ms) |
+| `entries()` of 10,000 entries, for reference | 6.6 ms (7.6 ms) | 2.4 ms (2.3 ms) |
+| `remove(url)` among 10,000 entries | 2.1 ms (2.0 ms) | 1.7 ms (1.7 ms) |
+| `clearAuthorized()` among 10,000 entries | 0.51 ms (0.87 ms) | 0.50 ms (1.7 ms) |
 
-The phone figures were measured before the slices of the repetitions were
-pooled: each is the median, over the repetitions, of the 99th percentile
-of one repetition, or of its longest slice when it had fewer than 100
-slices. The `entries()` figures include the garbage collection that copies
-its 10,000 `CacheEntry` objects (6 to 8 ms at a time on the Galaxy A53
-5G), about once per repetition. A slice of the eviction also counts the
-time it waits for the queue of file deletions (when more than 64 files
-wait), so these figures are an upper bound of its own work. On the Linux
-VM, the longest pauses were 1.0 to 1.1 ms during the index load, 1.0 ms
-during the compaction and 3.8 ms during the eviction (the VM's garbage
-collection, which takes 1 to 6 ms at times on this machine), and 1.9, 1.4
-and 0.9 ms during `entries()`, `remove(url)` and `clearAuthorized()`. On a
-Mac with an Apple M3, the 99th percentiles of the slices over the
-repetitions were 1.3 ms or less (`entries()`, for reference: 1.6 to 2.6 ms
-from run to run).
+The `entries()` figures include the garbage collection that copies its
+10,000 `CacheEntry` objects, about once per repetition. A slice of the
+eviction also counts the time it waits for the queue of file deletions
+(when more than 64 files wait), so these figures are an upper bound of its
+own work. On the Galaxy A53 5G, the longest pauses of the loads of an
+index parsed in another isolate were 13 to 19 ms. On the Linux VM, the
+99th percentiles of the slices of these operations were 1.8 ms or less
+(`entries()`, for reference: 4.8 ms), except for `remove(url)`: 3.7 ms,
+over its limit of 2 ms (0.99, 3.7 and 13 ms in the 3 runs). The longest
+pauses there were 0.63 to 4.4 ms during the index load, 0.94 ms during the
+compaction and 3.1 ms during the eviction, and 4.2, 1.8 and 0.74 ms during
+`entries()`, `remove(url)` and `clearAuthorized()`.
 
 To run them, see the
 [benchmark README](https://github.com/metal-president/flutter_net/tree/main/packages/net_cache/benchmark).

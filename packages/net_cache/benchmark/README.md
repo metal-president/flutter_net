@@ -59,8 +59,9 @@ before: they measure the store, not the start of a process.
 ### Measuring for the README
 
 The phone columns of the tables in the README of `net_cache` come from a
-Galaxy A53 5G and an iPhone 17, each the median of 3 runs of a profile
-build:
+Galaxy A53 5G and an iPhone SE (3rd generation), two phones of the same
+class (the iPhone column came from an iPhone 17 until 0.2.0), each the
+median of 3 runs of a profile build:
 
 1. Check out the commit to measure, and run `flutter pub get` at the root
    of the repository.
@@ -77,6 +78,14 @@ build:
    On an iPhone, the first build needs a development team: open
    `ios/Runner.xcworkspace` in Xcode, and choose the team in Signing &
    Capabilities of the Runner target.
+
+   Once the app is open, leave the phone idle for a few minutes before the
+   first run. For 0.2.1, a first set of runs on the Galaxy A53 5G started
+   right after the install, and the first results of its first run were
+   much slower (an index of 1,000 entries loaded in 60 ms, against 11 and
+   10 ms in the next runs); the 3 runs were done again once the phone had
+   been idle for 3 minutes, and the README has those. A first run can
+   still be slower at its start after such a wait.
 4. Tap Run with Quick off, and wait for the results (several minutes; the
    button shows the step that runs). Tap Run twice more, for 3 runs, then
    stop with `q`. In case the log loses a part of a run (step 5), copy

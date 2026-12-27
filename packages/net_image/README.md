@@ -158,13 +158,13 @@ const photo = NetImage(
 );
 ```
 
-- The string is decoded in plain Dart in the first frame (about 0.15 ms
-  for 4 × 3 components on the phones of the table below), to
-  32 pixels on the longer side with the aspect ratio of `width` and
-  `height` (square when they are not both given), and stretched over the
-  space of the image with its `fit` (`BoxFit.fill` when there is none) and
-  `alignment`, with smooth color between the pixels. The 200 most recently
-  decoded BlurHash images are kept in memory.
+- The string is decoded in plain Dart in the first frame (up to 0.21 ms
+  for 4 × 3 components on the phones of the table below), to 32 pixels on
+  the longer side with the aspect ratio of `width` and `height` (square
+  when they are not both given), and stretched over the space of the image
+  with its `fit` (`BoxFit.fill` when there is none) and `alignment`, with
+  smooth color between the pixels. The 200 most recently decoded BlurHash
+  images are kept in memory.
 - It is a placeholder: it appears after `placeholderDelay` like any other,
   and it wins over `placeholder` and `placeholderBuilder` (a debug warning
   says so when both are set).
@@ -201,17 +201,18 @@ Future<String> blurHashOf(Uint8List bytes) async {
 `BlurHash.decode` returns the pixels of a string, for drawing it
 elsewhere. The times are measured by the benchmarks in
 [`benchmark/`](https://github.com/metal-president/flutter_net/tree/main/packages/net_image/benchmark),
-as profile builds on a Galaxy A53 5G (Android 14) and an iPhone 17
-(iOS 27.2.1), medians of 3 runs. Decoding a string to 32 × 32 pixels has a
-limit of 1 ms, since it runs in the first frame.
+with version 0.2.1, as profile builds on a Galaxy A53 5G (Android 14) and
+an iPhone SE (3rd generation) (iOS 18.7.1), medians of 3 runs. Decoding a
+string to 32 × 32 pixels has a limit of 1 ms, since it runs in the first
+frame.
 
-| BlurHash | Galaxy A53 5G | iPhone 17 |
+| BlurHash | Galaxy A53 5G | iPhone SE (3rd generation) |
 | --- | ---: | ---: |
-| Decode 4 × 3 components to 32 × 32 pixels | 0.15 ms | 0.16 ms |
-| Decode 4 × 3 components to 32 × 18 pixels | 0.08 ms | 0.06 ms |
-| Decode 9 × 9 components to 32 × 32 pixels | 0.39 ms | 0.23 ms |
-| Encode 64 × 64 pixels, 4 × 3 components | 1.1 ms | 0.34 ms |
-| Encode 64 × 64 pixels, 9 × 9 components | 6.4 ms | 1.5 ms |
+| Decode 4 × 3 components to 32 × 32 pixels | 0.15 ms | 0.21 ms |
+| Decode 4 × 3 components to 32 × 18 pixels | 0.09 ms | 0.08 ms |
+| Decode 9 × 9 components to 32 × 32 pixels | 0.38 ms | 0.29 ms |
+| Encode 64 × 64 pixels, 4 × 3 components | 1.1 ms | 0.48 ms |
+| Encode 64 × 64 pixels, 9 × 9 components | 6.4 ms | 2.5 ms |
 
 ## Memory: decoding at the displayed size
 
