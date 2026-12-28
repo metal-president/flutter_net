@@ -245,11 +245,104 @@ while it opens (see "A sign-out while the store works in memory" in the
   and the weekly workflow also builds them with CocoaPods.
 <!-- /repo-specific -->
 
+## Security
+
+### Promises
+
+What the packages protect, the places where that data is kept or passes
+through, and the test, or the place in the code, that holds each promise.
+A promise, in bold, is what every change is reviewed against. Its rows name
+the places, failures, overlaps and restarts that are covered; the README of
+the package tells the limits. Add a row with every change that adds a place
+or a situation. This document is public:
+report a weakness that is not fixed yet as `SECURITY.md` says, not here.
+
+<!-- repo-specific: security-promises -->
+Test files are in `packages/net_cache/test/` unless another package is
+named. The `net_cache` README says which responses the cache marks as those
+of an authorized request, when another tab learns of a sign-out, and what an
+app does after an error with `incompleteClear`.
+
+**Once `clearAuthorized` or `clear` has returned, and no error with
+`incompleteClear` came, a new request, lookup, file, proxy URL or image of
+that cache gets no response that was stored or requested before the call and
+is marked as one of an authorized request.** The `net_cache` README names
+the limits, such as a power loss right after the call, a write that another
+tab ends during it, and a store of your own that does not pass `beforeClear`
+on. The tables of tests that hold the promise are described in
+[Sign-out rules](#sign-out-rules).
+
+| Place and situation | Held by |
+| --- | --- |
+| Stored responses, revalidation, stale answers, lookups and prefetches, with each kind of store; the memory layer before a `DiskStore` and an `IndexedDbStore`; requests that start during the call | `sign_out_rules.dart`, run by `sign_out_rules_test.dart` (`MemoryStore`), `sign_out_rules_io_test.dart` (`DiskStore`) and `sign_out_rules_web_test.dart` (`IndexedDbStore`) |
+| Kept parts of downloads, and `getFile`, with a `DiskStore` | `sign_out_rules_io_test.dart` |
+| The next start, also when the app is killed right after the call, with a `DiskStore` and an `IndexedDbStore` | `sign_out_rules_io_test.dart`, `sign_out_rules_web_test.dart` |
+| Downloads in progress: at each step from the request to the commit, nothing of them is stored | `sign_out_test.dart` |
+| A file operation of the sign-out of a `DiskStore` that fails or waits | `sign_out_file_failures_test.dart`, `sign_out_part_left_test.dart` |
+| A store that cannot remove a response, or whose clear fails | `sign_out_leftovers_test.dart`, `clear_failure_test.dart` |
+| A `DiskStore` whose app is killed before the removal is written, once the mark of the sign-out is | `sign_out_marker_test.dart` |
+| Files that `getFile` returned | `get_file_sign_out_test.dart` |
+| Entries that `put` stored with `authorized`, or in place of a marked response | `put_authorized_test.dart` |
+| Other caches and tabs with the same storage, once they learn of the call | `cleared_elsewhere_test.dart`, `indexed_db_tabs_test.dart` |
+| URLs of the media proxy | `proxy_test.dart`, group `a sign-out` |
+| Decoded images, images on screen and loads in progress, after `NetImage.clearAuthorized` or `NetImage.clearAll` | `packages/net_image/test/`: `sign_out_rules_test.dart`, `sign_out_test.dart`, `sign_out_cases_test.dart`, `sign_out_put_images_test.dart` |
+| Images that the cache stored, after a sign-out of another tab, or after the app's own `clearAuthorized` or `clear` of the cache | `packages/net_image/test/cleared_outside_test.dart` |
+| Widgets with fixed headers, also after a restart without a network | `packages/net_image/test/sign_out_fixed_headers_io_test.dart` |
+| A default image cache that was replaced, and that the app did not close itself | `packages/net_image/test/replaced_default_cache_io_test.dart` |
+
+**The value of a request's `Authorization` header is not stored or logged as
+it is.**
+
+| Place and situation | Held by |
+| --- | --- |
+| What a `DiskStore` and an `IndexedDbStore` hold, before and after a sign-out | `sign_out_rules.dart`, promise 4 |
+| A response with `Vary: Authorization`: files, database records, log and errors; also what an earlier version stored, once the store has written it anew | `vary_hash_io_test.dart`, `vary_hash_web_test.dart` |
+| Headers given to the media proxy: not in its URLs | `proxy_test.dart`: "sends the headers of urlFor, which are not in the URL" |
+
+**With a cipher that authenticates, a body that was swapped with that of
+another entry is not returned as that of the entry, and one that was changed
+is a miss or ends with an error.**
+
+| Place and situation | Held by |
+| --- | --- |
+| Files of a `DiskStore` | `disk_cipher_test.dart` |
+| Bodies swapped in an `IndexedDbStore` | `indexed_db_store_test.dart` |
+
+**The media proxy listens on 127.0.0.1, and answers only requests that have
+its token, for origins that were registered with `urlFor` or found in an HLS
+playlist.**
+
+| Place and situation | Held by |
+| --- | --- |
+| Address, token, origins that were not registered, other methods, URLs that are not http(s) or have credentials | `proxy_test.dart`, group `security` |
+| Tokens and origins of before a sign-out | `proxy_test.dart`, group `a sign-out` |
+
+**A `DiskStore` does not open a directory without an index whose folders
+hold files of others, and does not delete those files, also at a sign-out.**
+`foreign_folders_io_test.dart` holds it.
+<!-- /repo-specific -->
+
+### Review
+
+- Every pull request gets a security review by a reviewer who did not write
+  the change. A change that touches a promise gets two.
+- The review ends with the commit status `security-review` on the reviewed
+  commit, which the `main` branch requires. It does not carry over to a new
+  commit: review that one again.
+- Any open finding, or anything that could not be checked, keeps the pull
+  request from being merged. Documenting a weakness, leaving it for the next
+  version or skipping its test does not close it.
+- A fix comes with a test that fails without it.
+- One pull request has one purpose and stays small enough to be read in
+  full: split it when it changes more than about 1,000 lines besides tests
+  and generated files.
+
 ## Pull requests and CI
 
 - Work on a branch, open a pull request and squash-merge it once every CI
-  job passes. The squash commit takes the pull request's title and
-  description, so write them as the commit message.
+  job and the [security review](#review) pass. The squash commit takes the
+  pull request's title and the messages of its commits, so write each
+  commit message as it should read on main.
 - Workflows run with read-only repository permissions (`contents: read`)
   and use no secrets. Pull requests from forks use the `pull_request`
   event, never `pull_request_target`. Workflows of first-time contributors
