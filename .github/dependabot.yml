@@ -16,8 +16,14 @@ updates:
       actions:
         patterns: ["*"]
 
+  # increase-if-necessary updates only the lock file while the constraint
+  # allows the new version. The default would raise the lower bounds of the
+  # published packages, since the root pubspec has no version.
+  # That holds for security updates too: raise the lower bound by hand when
+  # the vulnerability affects the packages (docs/development.md).
   - package-ecosystem: pub
     directory: /
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
     cooldown:
