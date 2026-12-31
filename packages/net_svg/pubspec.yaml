@@ -18,9 +18,11 @@ resolution: workspace
 dependencies:
   flutter:
     sdk: flutter
-  flutter_svg: ^2.3.3
-  net_cache: ^0.2.0
-  net_image: ^0.2.0
+  flutter_svg: ^2.6.0
+  net_cache: ^0.2.1
+  net_image: ^0.2.1
+  vector_graphics_compiler: ^1.3.10
+  xml: ^7.2.0
 
 dev_dependencies:
   flutter_lints: ^6.0.0

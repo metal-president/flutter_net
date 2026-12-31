@@ -1,11 +1,14 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter_svg/flutter_svg.dart' show BytesLoader, vg;
 import 'package:net_image/net_image.dart';
+import 'package:vector_graphics_compiler/vector_graphics_compiler.dart'
+    as compiler;
 
+import 'compile_svg.dart';
 import 'gunzip.dart';
 import 'svg_exception.dart';
 
@@ -35,6 +38,9 @@ const svgFormat = SvgFormat();
 /// isolate for large files) or, on the web, with the browser's
 /// `DecompressionStream`, and fail to decode once the decompressed body
 /// grows past [maxBytes].
+///
+/// "Limits and errors" in the README lists what else makes an SVG fail to
+/// decode.
 @immutable
 class SvgFormat extends NetImageFormat {
   /// Creates the SVG format.
@@ -98,25 +104,25 @@ class SvgFormat extends NetImageFormat {
     for (final own in options.whereType<SvgOptions>()) {
       settings = own._over(settings);
     }
-    final loader = SvgBytesLoader(
-      _withDefaultSize(bytes),
-      theme: SvgTheme(
-        currentColor: settings.currentColor ?? const Color(0xFF000000),
-        fontSize: settings.fontSize ?? 14,
+    final fontSize = settings.fontSize ?? 14;
+    final theme = compiler.SvgTheme(
+      currentColor: compiler.Color(
+        (settings.currentColor ?? const Color(0xFF000000)).toARGB32(),
       ),
+      fontSize: fontSize,
+      xHeight: fontSize / 2,
     );
-    try {
-      final info = await vg.loadPicture(
-        loader,
-        null,
-        clipViewbox: settings.clipToViewBox ?? true,
-      );
-      return _ParsedSvg(info.picture, info.size);
-    } finally {
-      // The picture is kept by net_image: the intermediate data in the
-      // cache of flutter_svg is not needed.
-      svg.cache.evict(loader.cacheKey(null));
-    }
+    final sized = _withDefaultSize(bytes);
+    // Not away in debug builds: a widget test then needs no `runAsync`.
+    final compiled = kDebugMode
+        ? compileSvg(sized, theme)
+        : await compute((job) => compileSvg(job.$1, job.$2), (sized, theme));
+    final info = await vg.loadPicture(
+      _CompiledSvg(ByteData.sublistView(compiled)),
+      null,
+      clipViewbox: settings.clipToViewBox ?? true,
+    );
+    return _ParsedSvg(info.picture, info.size);
   }
 
   static bool _isGzip(Uint8List bytes) =>
@@ -188,6 +194,17 @@ class SvgOptions extends NetImageFormatOptions {
   String toString() =>
       'SvgOptions(currentColor: $currentColor, fontSize: $fontSize, '
       'clipToViewBox: $clipToViewBox)';
+}
+
+/// An SVG in the format of `vector_graphics`.
+class _CompiledSvg extends BytesLoader {
+  const _CompiledSvg(this._bytes);
+
+  final ByteData _bytes;
+
+  @override
+  Future<ByteData> loadBytes(BuildContext? context) =>
+      SynchronousFuture(_bytes);
 }
 
 final _quoted = RegExp(
