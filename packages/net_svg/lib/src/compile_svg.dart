@@ -14,7 +14,8 @@ import 'svg_limits.dart';
 ///
 /// Calls [onChecked] with about what it needs before the parsing.
 ///
-/// Runs in another isolate, except on the web.
+/// Runs in another isolate or, on the web, in a worker. Must not import
+/// Flutter, because the worker is compiled without it.
 Uint8List compileSvg(
   Uint8List bytes,
   SvgTheme theme, {

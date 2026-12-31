@@ -47,6 +47,8 @@ jobs:
       - run: dart analyze --fatal-infos
       - name: Check README code examples
         run: dart run tool/check_readme_snippets.dart
+      - name: Compile the web worker of net_svg and compare
+        run: dart run tool/build_svg_worker.dart --check
       - name: Test every package, example and benchmark that has tests
         run: |
           for dir in packages/*/ packages/*/example/ packages/*/benchmark/; do
@@ -144,8 +146,10 @@ jobs:
         include:
           - name: js
             args: --platform chrome
+            build: ""
           - name: wasm
             args: --platform chrome --wasm
+            build: --wasm
     name: net-svg-web (${{ matrix.name }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,6 +169,13 @@ jobs:
       - run: flutter test ${{ matrix.args }} test/web_cache_test.dart
         if: env.CODE == 'true'
         working-directory: packages/net_image
+      - name: Build the net_svg example, with the web worker
+        if: env.CODE == 'true'
+        run: |
+          flutter create --platforms=web .
+          flutter build web ${{ matrix.build }}
+          test -s build/web/assets/packages/net_svg/src/worker/svg_worker.js
+        working-directory: packages/net_svg/example
 
   build-android:
     needs: changes

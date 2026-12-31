@@ -12,6 +12,21 @@ class SvgFormatException implements Exception {
   String toString() => 'SvgFormatException: $message';
 }
 
+/// The web worker that parses SVG did not start: the reason is not the SVG. "On
+/// the web" in the README tells what to check.
+class SvgWorkerException extends SvgFormatException {
+  /// Creates an exception with [message].
+  const SvgWorkerException(super.message, {this.needsReload = false});
+
+  /// Whether the server has no script for the worker (it answers 404 or 410, or
+  /// sends HTML), or that of another version of `net_svg` than this page. After
+  /// an update of the app, SVG images show again when the page was loaded again.
+  final bool needsReload;
+
+  @override
+  String toString() => 'SvgWorkerException: $message';
+}
+
 /// What to do with an SVG that takes too much, at the end of a message.
 const convertIt = 'Convert it to PNG or WebP, or simplify it';
 

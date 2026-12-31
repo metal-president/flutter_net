@@ -9,5 +9,5 @@
 /// ```
 library;
 
-export 'src/svg_exception.dart' show SvgFormatException;
+export 'src/svg_exception.dart' show SvgFormatException, SvgWorkerException;
 export 'src/svg_format.dart';

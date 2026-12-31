@@ -1,12 +1,14 @@
 import 'dart:js_interop';
 import 'dart:typed_data';
 
+import 'gzip_size.dart';
 import 'svg_exception.dart';
 
-/// Decompresses the gzip [bytes] with the browser's `DecompressionStream`,
-/// failing with an [SvgFormatException] once the result grows past
-/// [maxBytes].
-Future<Uint8List> gunzip(Uint8List bytes, int maxBytes) async {
+/// Decompresses the gzip [bytes] with the browser's `DecompressionStream`, to
+/// the [size] that they state (their [statedSize]). Fails with an
+/// [SvgFormatException] once the result grows past it, or when it is not
+/// reached.
+Future<Uint8List> gunzip(Uint8List bytes, int size) async {
   final _Reader reader;
   try {
     reader = _Blob(<JSAny>[bytes.toJS].toJS)
@@ -27,14 +29,13 @@ Future<Uint8List> gunzip(Uint8List bytes, int maxBytes) async {
     if (result.done) break;
     final chunk = result.value?.toDart;
     if (chunk == null) continue;
-    if (builder.length + chunk.length > maxBytes) {
+    if (builder.length + chunk.length > size) {
       reader.cancel().toDart.ignore();
-      throw SvgFormatException(
-        'The decompressed SVG has more than maxBytes ($maxBytes) bytes',
-      );
+      throw wrongSize;
     }
     builder.add(chunk);
   }
+  if (builder.length != size) throw wrongSize;
   return builder.takeBytes();
 }
 
