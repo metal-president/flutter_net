@@ -21,6 +21,13 @@ Every release of the packages in this repository follows these steps.
    advisories (the package's GitHub repository and the GitHub Advisory
    Database). If a known bug or vulnerability affects the packages, raise
    the lower bound to the fixed version in this release.
+   <!-- repo-specific: dependency-review -->
+   The web worker of `net_svg` contains compiled code of the packages in
+   `svg_worker_licenses.txt` (next to it) and of the Dart SDK. An app does
+   not get a fix in them for the web by updating them: update
+   `pubspec.lock` or `.fvmrc`, compile the worker again
+   (`dart run tool/build_svg_worker.dart`), and release `net_svg`.
+   <!-- /repo-specific -->
 3. **README review.** Read the README of each package as a new user would:
    - Is it clear what the package is for, what it can do and when to use it?
    - Can a new user follow the setup (prerequisites, platform settings,
@@ -44,7 +51,13 @@ Every release of the packages in this repository follows these steps.
    - The `net_http` example on iOS and Android shows the native client.
    - The `net_image` example on the web, including an image without CORS.
    - The `net_svg` example on a device and on the web: the SVG, the
-     tinted SVG and the `DecorationImage`.
+     tinted SVG and the `DecorationImage`. On the web, as release builds
+     with JavaScript and with WebAssembly (`flutter build web --base-href
+     /app/`, also with `--wasm`), served below `/app/`. `flutter create
+     --platforms=web .` in the example makes its web files first; do not
+     commit them.
+   - Many random SVG files, with a new seed (see "Random SVG files" in
+     [development.md](development.md#random-svg-files)).
    <!-- /repo-specific -->
 5. **Pull request.** Bump the versions (`pubspec.yaml`, and the podspec and
    the `version` of `android/build.gradle.kts` where a package has them) and
@@ -54,6 +67,8 @@ Every release of the packages in this repository follows these steps.
    When `net_cache` gets a new minor version, raise the `net_cache`
    constraint of `net_image` and `net_svg` in the same PR; when
    `net_image` does, raise the `net_image` constraint of `net_svg`.
+   With each new version of `net_svg`, change `worker_version.dart` too, and
+   compile the web worker again (`dart run tool/build_svg_worker.dart`).
    <!-- /repo-specific -->
 6. **Security review ×3.** On the last commit of the release PR, brought up
    to date with `main`, three independent reviewers, none of whom wrote the

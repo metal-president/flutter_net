@@ -3,7 +3,8 @@ name: Weekly
 # The analysis, the tests, the README code examples and the example builds
 # on the latest Flutter beta, once a week and on demand, to find breaking
 # changes before they reach a stable release (pull request CI runs on the
-# stable version in .fvmrc only); the stress test of net_cache with many
+# stable version in .fvmrc only); the tests of net_svg with the newest
+# versions of its dependencies; the stress test of net_cache with many
 # seeds; the tests of net_cache and net_image on Linux with every CPU kept
 # busy; and the tests of net_cache on Windows, five times. On a release
 # branch, start it by hand (workflow_dispatch): a schedule runs on the
@@ -62,9 +63,45 @@ jobs:
         working-directory: packages/net_svg
       - name: Build the examples (JavaScript and WebAssembly)
         run: |
-          for dir in packages/net_http/example packages/net_image/example; do
+          (cd packages/net_svg/example && flutter create --platforms=web .)
+          for dir in packages/{net_http,net_image,net_svg}/example; do
             (cd "$dir" && flutter build web && flutter build web --wasm)
           done
+
+  # net_svg reads SVG files and counts what they cost the way the packages of
+  # flutter_svg do. A new version of them can add something that net_svg does
+  # not know yet (docs/development.md, "What an SVG costs"): apps get it
+  # before pubspec.lock has it.
+  net-svg-newest-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # A new version can need a newer Dart than that of .fvmrc.
+        channel: [stable, beta]
+    name: net-svg-newest-dependencies (${{ matrix.channel }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-flutter
+        with:
+          channel: ${{ matrix.channel }}
+          flutter-version-file: .fvmrc
+          # Not the versions in pubspec.lock: the other jobs do not get them.
+          cache: false
+      - run: flutter --version
+      - run: flutter pub upgrade
+      - name: Show which versions are not the newest ones
+        run: flutter pub outdated
+      - run: dart analyze --fatal-infos packages/net_svg
+      - run: flutter test
+        working-directory: packages/net_svg
+      # As in an app: the page has the newest versions, and the worker those of
+      # pubspec.lock, with which it was compiled.
+      - run: flutter test --platform chrome test/web
+        working-directory: packages/net_svg
 
   # The randomized concurrency test of net_cache with many seeds, on the
   # Flutter version of .fvmrc. A failure prints the seed that replays it
