@@ -85,17 +85,21 @@ void fastClock() {
   );
 }
 
-/// Makes timers come a hundred times sooner.
-void fastTimers() {
+/// Makes timers come a hundred times sooner: all, or those of at most [most].
+void fastTimers({Duration? most}) {
   final setTimeout = globalContext.getProperty<JSFunction>('setTimeout'.toJS);
   replace(
     globalContext,
     'setTimeout',
-    ((JSAny run, JSNumber? time) => setTimeout.callAsFunction(
-      globalContext,
-      run,
-      ((time?.toDartDouble ?? 0) / 100).toJS,
-    )).toJS,
+    ((JSAny run, JSNumber? time) {
+      final real = time?.toDartDouble ?? 0;
+      final isFast = most == null || real <= most.inMilliseconds;
+      return setTimeout.callAsFunction(
+        globalContext,
+        run,
+        (isFast ? real / 100 : real).toJS,
+      );
+    }).toJS,
   );
 }
 
@@ -384,9 +388,12 @@ void main() {
 
     test('its worker is kept when another one takes long to start', () async {
       await parse([large]);
-      fastTimers();
+      // With `flutter test --wasm`, the first one was refused at the URL of the
+      // package, and came from a blob. Only the late one counts here.
+      failed = 0;
       // The time for it is 5 seconds, 100 times faster here. The time to load it
-      // is 30 seconds.
+      // is still 30 seconds: this test must not end before the late one.
+      fastTimers(most: const Duration(seconds: 5));
       final late = scriptOf(
         "setTimeout(() => postMessage('$workerVersion'), 150)",
       );
