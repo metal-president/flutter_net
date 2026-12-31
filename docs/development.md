@@ -24,17 +24,43 @@ A [pub workspace](https://dart.dev/tools/pub/workspaces) with one
 | `packages/net_image` | Network images for Flutter, cached with `net_cache`. |
 | `packages/net_svg` | SVG images for `net_image`, drawn with `flutter_svg`. |
 
-`net_image` depends on `net_cache`; `net_svg` depends on both and on
-`flutter_svg`; `net_http` depends on none of them. Each package has an
-`example` (Flutter apps for `net_http`, `net_image` and `net_svg`, a Dart
-program for `net_cache`), a `README.md` and a `CHANGELOG.md`; `net_cache`,
-`net_http` and `net_image` have a `lib/testing.dart` with test doubles.
+`net_image` depends on `net_cache`; `net_svg` depends on both, on
+`flutter_svg` and the packages that it parses with; `net_http` depends on
+none of them. Each package has an `example` (Flutter apps for `net_http`,
+`net_image` and `net_svg`, a Dart program for `net_cache`), a `README.md`
+and a `CHANGELOG.md`; `net_cache`, `net_http` and `net_image` have a
+`lib/testing.dart` with test doubles.
 
 Package rules:
 
 - Dependencies come only from the Dart and Flutter teams. The one
-  exception: `net_svg` gets `xml` and `petitparser` through `flutter_svg`.
-  No package has native code of its own.
+  exception: `net_svg` uses `xml` (and `petitparser` through it), which
+  `flutter_svg` depends on too. No package has native code of its own.
+- `svg_limits.dart`, `svg_work.dart` and `svg_dashes.dart` in
+  `packages/net_svg/lib/src` read elements, attributes, references and
+  dashes the way `vector_graphics_compiler` does, and `svg_output.dart`
+  counts what `vector_graphics` draws (see
+  [What an SVG costs](#what-an-svg-costs)). Of elements with the same id, each
+  reference counts all of them. When a new version of these packages
+  comes out, compare them (`parser.dart`, `parsers.dart`, `node.dart`,
+  `resolver.dart`, `visitor.dart`, `numbers.dart`, `colors.dart` and
+  `constants.dart` in `lib/src/svg`, and `lib/src/geometry/path.dart`, of the
+  first; `lib/src/listener.dart` of the second), and update the versions in
+  the comments. Lengths of dashes are written into the SVG as they were
+  counted: when a check has to calculate with another value, write that one
+  too, so that the parser cannot read it in another way.
+- `net_svg` lets `net_image` keep fewer parsed SVG images when all of them
+  need much: `SvgFormat.maxCachedImages` is 1 while `net_image` takes a new
+  one, which is when it asks (`svg_parsing.dart`). `svg_needs_test.dart` fails
+  when it asks at another time.
+- `packages/net_svg/lib/src/worker/svg_worker.js` is compiled from
+  `svg_worker.dart` next to it. After a change to that file or to the code
+  that it imports, to `pubspec.lock` or to `.fvmrc`, compile it again with
+  `dart run tool/build_svg_worker.dart`, in the same pull request. The
+  result is the same on every computer; CI compiles it too and compares. The
+  worker tells the page its version: with each new version of `net_svg`, change
+  `worker_version.dart` too (`worker_version_test.dart` compares it), and
+  compile the worker again.
 - No synchronous I/O on the main isolate, with one exception: the setters
   of `NetImage.defaultCache` and `NetImage.memoryCache` compare the
   directory of the new cache with those of the caches that they replace
@@ -68,6 +94,7 @@ dart analyze --fatal-infos
 (cd packages/net_image && flutter test && flutter test --platform chrome test/web_cache_test.dart)
 (cd packages/net_svg && flutter test && flutter test --platform chrome && flutter test --platform chrome --wasm)
 dart run tool/check_readme_snippets.dart
+dart run tool/build_svg_worker.dart --check
 ```
 
 `tool/check_readme_snippets.dart` compiles the Dart blocks of each package
@@ -109,6 +136,99 @@ STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 dart test -t stress
 
 The browser test (`test/stress_web_test.dart`) runs fixed seeds. The
 weekly workflow runs many seeds on Linux, macOS and Windows.
+
+### Random SVG files
+
+`packages/net_svg/test/svg_random_test.dart` parses SVG files that
+`random_svg.dart` makes: each must be refused or parsed in a short time,
+with little memory, a small result, and no more dashes than were counted.
+`svg_frame_test.dart` draws those that `random_drawing.dart` makes, each as
+often as the limits allow, or rather a part of that, and finds what takes much
+longer, or much more memory, than was counted. The files of a seed are always
+the same, and `flutter test` runs a few. Run many others before a release, and
+after a change to the limits, to `vector_graphics_compiler` or to Flutter:
+
+```sh
+cd packages/net_svg
+flutter test test/svg_random_test.dart --dart-define=svgs=20000 --dart-define=seed=2
+flutter test test/svg_frame_test.dart --dart-define=drawings=300 --dart-define=seed=2
+flutter test test/svg_frame_test.dart --dart-define=drawings=300 --dart-define=seed=2 --enable-impeller
+```
+
+Handle a file that fails as a weakness of the published versions until it is
+shown that they do not have it (see
+[releasing.md](releasing.md#fixing-a-vulnerability)).
+
+### What an SVG costs
+
+`countOutput` (`packages/net_svg/lib/src/svg_output.dart`) reads the parsed
+SVG with `vector_graphics_codec`, as `vector_graphics` does when it draws,
+and adds up what a frame takes. This is every command of the codec 1.2.0:
+
+| Command | What counts | What makes no difference |
+| --- | --- | --- |
+| `onSize` | All sizes are compared with a square as wide as the shorter side of the SVG, which counts as about 1,000 × 1,000 pixels: a part of the SVG can fill the screen, for example with `BoxFit.cover`. A side that is infinite, zero or negative is 300 or 150, as it is shown and cut off (`SvgSize`) | |
+| `onPathStart`, `onPathMoveTo`, `onPathLineTo`, `onPathCubicTo`, `onPathClose` | The lines, the parts into which a renderer divides a curve, their length, the ways between them, how far they turn, and the box around them | The fill type |
+| `onPathFinished` | | It has no number |
+| `onPaintObject` | The width of a line, how far its corners go, round ends and corners, the gradient, and the blend mode: for a layer, one that clears what is around it counts as `onMask` | The color, and other ends |
+| `onPaintBlur` | Three images as large as what is drawn, two for a layer, also outside of the SVG and of the open clips, and the work to fill them and what is around | |
+| `onLinearGradient`, `onRadialGradient` | The number of colors | The colors and where they are: a pixel goes through all of them |
+| `onDrawPath` | Each time: the lines of the path, more for the curves of a wide line, and for the parts of a stroke that go through all of the SVG; how often its triangles, with the pixels at their sides, and the box around it fill the SVG, a line as one pixel wide at least and each triangle as some pixels; the colors, once and for each of these pixels; the blur of the paint, and for its blend mode a copy of what is below, with an image of all that has a pattern, 2.25 times as large | |
+| `onSaveLayer`, `onRestoreLayer` | A layer as large as what is in it, in the open clips, on the screen of a phone that is 2.25 times as long as wide, and around it as far as the open layers are blurred; how many are in each other; the change to another image | |
+| `onMask` | Two layers as large as the open clips, whatever is in them | |
+| `onClipPath` | Its lines and what it fills, now and again for each layer in it | |
+| `onPatternStart` | The pixels of its image, with those of the other patterns and the embedded images, and how many times longer than wide it is. One that is less than half a pixel wide or high is refused. What is drawn in it, and its layers, count as many times as its image is larger than 1,000 × 1,000 pixels | Where it is |
+| `onTextConfig`, `onDrawText` | Each time, for the fill and for the line: the characters, each as one that is drawn on its own, and their kind, the number of the font names for each character and their length, the dots or waves under them, the size of the letters, their images or their curves, and the colors for each pixel. A blur or a blend mode counts for each part that can have another font or direction than the one before, as far as the characters show it | The weight, the color of the decoration and the anchor |
+| `onTextPosition`, `onUpdateTextPosition` | How much larger the letters are, and that the text before is drawn only now, in the layers and clips that are open here | Where they are |
+| `onImage` | The pixels of the image, the largest size that its file states (`image_header.dart`, `svg_images.dart`) | The format that the SVG states |
+| `onDrawImage` | Each time: it fills the SVG once, also in a pattern | Where it is |
+| `onDrawVertices` | Refused: the compiler makes none | |
+
+Layers are also counted one by one, however small they are: one for each
+layer, two for a mask, one for what is drawn with a blend mode (two with a
+pattern), and three for what is drawn with a blur (two more for a layer), in a
+text for each of its parts. An SVG can use all of one of the two limits and a
+quarter of the other.
+
+A number that is counted and is infinite, not a number or past 1,000,000,000
+is refused before it is counted, and so is an SVG with a command that is not
+in the table. Only the positions of a gradient can be any number, since good
+SVG files have such ones: `gradient_positions_test.dart` draws them. When a
+new version of the codec has another command,
+`svg_output_test.dart` does not compile any more, here and in the weekly
+workflow, which takes the newest versions: count it, and add it to the table
+and the test.
+
+`SvgLayout` (`svg_layout.dart`) follows the codec. It refuses a parsed SVG whose
+commands are not in the order in which the compiler writes them, whose numbers
+are not 0, 1, 2 and so on, that uses what is not there, or that has more or
+fewer bytes. `format_test.dart` reads the source of the codec and of the
+compiler. When it fails, a new version writes something else: correct
+`svg_layout.dart` and the tables here, then the test.
+
+Until then, all SVG files can be refused in an app that has this version. So the
+error says whether the reason is the SVG: one with all kinds of parts
+(`svg_sample.dart`) is read too, and when that fails, `net_svg` does not know the
+format of the packages. The page has no compiler, so the file has what the
+worker makes of it. `web/svg_worker_test.dart` compares the two: when it fails
+after a change to the worker, put the bytes that it prints there.
+
+The codec has 16 bits for some of what it writes. Each has a limit here:
+
+| 16 bits for | The most | What refuses more |
+| --- | --- | --- |
+| The number of a path, of a gradient, of a text, of a text position, of an image and of a pattern, and one for fills and lines together | 65,535 of each kind, from 0: the number 65,535 means that there is none | `SvgLayout` in `svg_layout.dart`, after the parsing, before anything is drawn |
+| The length of a text | 65,535 bytes in UTF-8, one of them for the space that the parser can put before it | `svg_limits.dart`, before the parsing |
+| The length of a `font-family` | 65,535 bytes in UTF-8 | `svg_limits.dart`, before the parsing |
+| The number of the colors of a gradient, and of their positions | 65,535 elements in it | `svg_limits.dart`, before the parsing |
+| The numbers of the points of triangles | The compiler makes none | `onDrawVertices` |
+
+The other lengths, those of a path and of the data of an image, have 32 bits,
+and the other limits are far below that. What has 8 bits is one of a few
+values of the compiler, such as a blend mode. A path has 16 bits for a
+coordinate only with an option of the compiler that `net_svg` does not set.
+`svg_order_test.dart` reads what was written, and compares all values with those
+of the parsed SVG, also of the longest texts and gradients that a limit allows.
 
 ### Sign-out rules
 
@@ -320,6 +440,56 @@ playlist.**
 **A `DiskStore` does not open a directory without an index whose folders
 hold files of others, and does not delete those files, also at a sign-out.**
 `foreign_folders_io_test.dart` holds it.
+
+**An SVG from any source is parsed away from the main isolate, or from the
+page (not in debug builds, except on the web), and its parser is ended when
+its time is over. One that is past a limit of the `net_svg` README is not
+drawn, and others wait for it no longer than its time, once the parser
+runs, or than twice its time when the memory grew too much, and 30 seconds
+more for its embedded images. Of those that wait, one place takes the smallest
+file, and the other one the file that has waited longest. On the web, files of
+more than 64 KB get only the second one, in turn with the smallest of them. One
+that waits is not decompressed, and a worker that parsed a large file is
+replaced before the next one. The limits of the memory, and of the work for a
+frame that does not depend on the size, are for all parsed SVG images
+together. The limits of the layers and of the rest of the work are for each
+SVG, however often it is shown. Those of the layers and of the work do not
+apply to an image that the app shows with `SvgOptions(trusted: true)`.** The
+checks before the parsing limit the memory for what they count. As a second
+limit, except on the web, the parser is ended when the memory of the app has
+grown too much, and runs once more on its own. Test files are in
+`packages/net_svg/test/`.
+
+| Place and situation | Held by |
+| --- | --- |
+| The size of the body, and of a compressed one, which is not decompressed past the size that it states | `net_svg_test.dart`, group `svgz` and "bodies larger than maxBytes fail to decode"; `svgz_test.dart` |
+| The declarations of a DOCTYPE | `doctype_test.dart` |
+| Before the parsing: elements and attributes, also those that are not drawn, values and references, filters and dashes | `svg_limits_test.dart`, `svg_dashes_test.dart` |
+| Random elements, attributes, values and references | `svg_random_test.dart` |
+| The time, the memory, SVG images that wait for others (their order, and that they are not decompressed) or that failed before, and errors between them | `svg_queue_test.dart` |
+| A web worker that does not start: nothing is parsed on the page; one that dies or whose time is over, the one of a large file, one of another version of the package (the page asks the server for the script once more), and the numbers for the time | `web/svg_worker_test.dart` |
+| Parsed away from the main isolate in profile and release builds, and what the parser prints is not in their log, except on the web | Not a test: tests run in debug mode. `parseSvgAway` in `svg_queue.dart`, `_compile` in `svg_job_io.dart` |
+| A page with Trusted Types | `web/svg_trusted_types_test.dart` |
+| After the parsing: the size, patterns, layers, the work for a frame, gradients without colors, very wide lines, and more shapes, colors or texts than the format of the renderer can count | `svg_output_test.dart`, `gradient_positions_test.dart`; from a file, in the worker, `web/svg_worker_test.dart` |
+| After the parsing: that all is in the form that the compiler writes, and whether the error says that the SVG is the reason | `svg_layout_test.dart`, `svg_order_test.dart`; for new versions of the packages, `format_test.dart` |
+| Random drawings, really drawn | `svg_frame_test.dart` |
+| All parsed SVG images together, shown or kept, in any order, their raster images in the image cache, and those that failed for the others, once there is room | `svg_needs_test.dart` |
+| How many of them `net_image` keeps | `svg_parsing_test.dart` |
+| Embedded images, before they are decoded | `svg_images_test.dart` |
+| A raster image with more pixels than a screen has | `net_svg_test.dart`, "toImage refuses a size that no screen has" |
+
+**An SVG makes no requests of its own.** `svg_requests_test.dart` holds it, and
+"external references are not loaded" in `net_svg_test.dart`.
+
+**An SVG is cut off at the size in which it is shown, unless `clipToViewBox`
+is false, whatever size it states.** The edge is smoothed, so the pixel next to
+it can get some of the color. `net_svg_test.dart` holds it: the group "the size
+in which an SVG is shown".
+
+**What an image with `SvgOptions(trusted: true)` may do does not apply to the
+same SVG without it**, in whatever order they are loaded. While the one without
+it loads, `net_image` can show the drawing of the trusted one for it.
+`svg_trusted_test.dart` holds it, also that the other limits stay.
 <!-- /repo-specific -->
 
 ### Review
@@ -359,18 +529,20 @@ CI (`.github/workflows/ci.yaml`) runs these jobs on the stable Flutter in
 `release / <job>`, until the branch has an open pull request; from then on
 only the pull request's run checks each push.
 
-- `analyze-test`: format, analyze, the README code examples, the tests of
-  every package, example and benchmark, and `dart pub publish --dry-run` of
-  every package. It always runs.
+- `analyze-test`: format, analyze, the README code examples, the compiled
+  web worker of `net_svg`, the tests of every package, example and
+  benchmark, and `dart pub publish --dry-run` of every package. It always
+  runs.
 - `analyze-test-lowest`: analyze and the tests after `flutter pub
   downgrade`. The root `pubspec.yaml` raises two lower bounds of tools
   (`frontend_server_client`, `platform`) whose oldest versions do not run
   on the current Dart SDK.
 - `net-cache-platforms`: the `net_cache` tests on macOS and Windows, and in
   Chrome with JavaScript and WebAssembly.
-- `net-svg-web`: the `net_svg` widget tests in Chrome with JavaScript and
-  WebAssembly. Tests that decode raster images are skipped there, since
-  decoding does not finish in browser widget tests.
+- `net-svg-web`: the `net_svg` tests in Chrome with JavaScript and
+  WebAssembly, and a web build of its example. Tests that decode raster
+  images are skipped there, since decoding does not finish in browser widget
+  tests.
 - `build-android`, `build-web` and `build-apple` (iOS simulator and macOS):
   the `net_http` and `net_image` examples.
 - `build-desktop` (Linux and Windows): the `net_http` example, with the
@@ -420,8 +592,12 @@ iOS builds (with Swift Package Manager, and with CocoaPods for the example
 that has iOS plugins) on the latest Flutter beta. On the Flutter version of
 `.fvmrc`, it also runs the stress test of `net_cache` with many seeds, the
 tests of `net_cache` and `net_image` on Linux with as many busy processes as
-CPUs, and the tests of `net_cache` on Windows five times. To run it on a
-release branch, start it by hand (a schedule runs on the default branch only):
+CPUs, the tests of `net_cache` on Windows five times, and the tests of
+`net_svg` with the newest versions of its dependencies, that one on the beta
+too. GitHub tells only the user who last changed the time of the schedule that
+a run failed, as that user has set for "Actions" in the notification settings.
+To run it on a release branch, start it by hand (a schedule runs on the default
+branch only):
 
 ```sh
 gh workflow run weekly.yaml --ref release/<version>

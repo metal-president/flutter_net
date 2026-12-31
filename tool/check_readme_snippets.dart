@@ -49,6 +49,14 @@ const _given = {
   'net_cache': ['late final NetCache cache;'],
 };
 
+/// Files that README examples import.
+const _files = {
+  'net_svg': {
+    'reload_none.dart': 'bool reloadOnce() => false;',
+    'reload_web.dart': 'bool reloadOnce() => false;',
+  },
+};
+
 Future<void> main() async {
   var failed = false;
   for (final dir in Directory('packages').listSync().whereType<Directory>()) {
@@ -68,6 +76,9 @@ Future<void> main() async {
     if (out.existsSync()) out.deleteSync(recursive: true);
     out.createSync(recursive: true);
     try {
+      (_files[name] ?? const <String, String>{}).forEach(
+        (file, code) => File('${out.path}/$file').writeAsStringSync(code),
+      );
       for (final (index, (line, code)) in snippets.indexed) {
         final buffer = StringBuffer()
           ..writeln('// README.md line $line.')

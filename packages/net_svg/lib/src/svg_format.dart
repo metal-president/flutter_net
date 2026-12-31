@@ -1,13 +1,23 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter_svg/flutter_svg.dart' show BytesLoader, vg;
 import 'package:net_image/net_image.dart';
+import 'package:vector_graphics_codec/vector_graphics_codec.dart'
+    show ImageFormatTypes;
+import 'package:vector_graphics_compiler/vector_graphics_compiler.dart'
+    as compiler;
 
 import 'gunzip.dart';
+import 'gzip_size.dart';
+import 'svg_cost.dart';
 import 'svg_exception.dart';
+import 'svg_needs.dart';
+import 'svg_parsing.dart';
+import 'svg_queue.dart';
 
 /// The SVG format with the default settings. Register it before `runApp`:
 ///
@@ -21,10 +31,10 @@ const svgFormat = SvgFormat();
 ///
 /// A response is SVG when its `Content-Type` is `image/svg+xml` or its body
 /// starts with an `<svg>` element (after an XML declaration, comments and a
-/// DOCTYPE), whatever its URL. SVG images are parsed away from the main
-/// isolate in profile and release builds, kept parsed in memory so that
-/// they show in the first frame when displayed again, and drawn as
-/// vectors by `NetImage`. `NetImageProvider` rasterizes them.
+/// DOCTYPE), whatever its URL. SVG images are parsed in another isolate in
+/// profile and release builds, and in a web worker on the web, kept parsed
+/// in memory so that they show in the first frame when displayed again, and
+/// drawn as vectors by `NetImage`. `NetImageProvider` rasterizes them.
 ///
 /// External references in an SVG (such as `<image href="https://...">`)
 /// are not loaded.
@@ -35,6 +45,9 @@ const svgFormat = SvgFormat();
 /// isolate for large files) or, on the web, with the browser's
 /// `DecompressionStream`, and fail to decode once the decompressed body
 /// grows past [maxBytes].
+///
+/// "Limits and errors" in the README lists what else makes an SVG fail to
+/// decode.
 @immutable
 class SvgFormat extends NetImageFormat {
   /// Creates the SVG format.
@@ -47,7 +60,7 @@ class SvgFormat extends NetImageFormat {
   ///   `formatOptions` override the values they set.
   const SvgFormat({
     this.maxBytes = defaultMaxBytes,
-    this.maxCachedImages = 100,
+    this._maxCachedImages = 100,
     this.options = const SvgOptions(),
   });
 
@@ -57,8 +70,14 @@ class SvgFormat extends NetImageFormat {
   /// The largest body that is parsed, in bytes.
   final int maxBytes;
 
+  final int _maxCachedImages;
+
+  /// How many parsed SVG images are kept in memory: only the newest one while
+  /// they need much memory, or much time to draw.
   @override
-  final int maxCachedImages;
+  int get maxCachedImages => SvgParsing.isTaken && areSvgNeedsHigh
+      ? math.min(_maxCachedImages, 1)
+      : _maxCachedImages;
 
   /// The settings of every SVG image.
   final SvgOptions options;
@@ -80,43 +99,71 @@ class SvgFormat extends NetImageFormat {
   Future<ParsedNetImage> parse(
     Uint8List bytes, {
     List<NetImageFormatOptions> options = const [],
-  }) async {
-    if (_isGzip(bytes)) {
-      bytes = await gunzip(bytes, maxBytes);
-      final head = bytes.length <= NetImageFormat.headBytes
-          ? bytes
-          : Uint8List.sublistView(bytes, 0, NetImageFormat.headBytes);
-      if (!NetImageFormat.looksLikeSvg(null, head)) {
-        throw const SvgFormatException('The decompressed body is not SVG');
-      }
-    } else if (bytes.length > maxBytes) {
+  }) => SvgParsing(_parse(bytes, options));
+
+  Future<ParsedNetImage> _parse(
+    Uint8List bytes,
+    List<NetImageFormatOptions> options,
+  ) async {
+    // One that has another size than it states fails in [_read].
+    final size = _isGzip(bytes) ? statedSize(bytes) : bytes.length;
+    if (size == null) throw wrongSize;
+    if (size > maxBytes) {
       throw SvgFormatException(
-        'The SVG has ${bytes.length} bytes, more than maxBytes ($maxBytes)',
+        _isGzip(bytes)
+            ? 'The compressed SVG states a size of $size bytes, more than '
+                  'maxBytes ($maxBytes), or it is cut off'
+            : 'The SVG has $size bytes, more than maxBytes ($maxBytes)',
       );
     }
     var settings = this.options;
     for (final own in options.whereType<SvgOptions>()) {
       settings = own._over(settings);
     }
-    final loader = SvgBytesLoader(
-      _withDefaultSize(bytes),
-      theme: SvgTheme(
-        currentColor: settings.currentColor ?? const Color(0xFF000000),
-        fontSize: settings.fontSize ?? 14,
+    final fontSize = settings.fontSize ?? 14;
+    final theme = compiler.SvgTheme(
+      currentColor: compiler.Color(
+        (settings.currentColor ?? const Color(0xFF000000)).toARGB32(),
       ),
+      fontSize: fontSize,
+      xHeight: fontSize / 2,
     );
+    final share = SvgShare(size, isTrusted: settings.trusted ?? false);
     try {
-      final info = await vg.loadPicture(
-        loader,
-        null,
-        clipViewbox: settings.clipToViewBox ?? true,
-      );
-      return _ParsedSvg(info.picture, info.size);
-    } finally {
-      // The picture is kept by net_image: the intermediate data in the
-      // cache of flutter_svg is not needed.
-      svg.cache.evict(loader.cacheKey(null));
+      return await parseSvgAway(bytes, theme, share, size: size, read: _read, (
+        output,
+      ) async {
+        final loader = _CompiledSvg(ByteData.sublistView(output.bytes));
+        try {
+          final isCutOff = settings.clipToViewBox ?? true;
+          final info = await vg.loadPicture(
+            loader,
+            null,
+            // At the size that the SVG states, which can be infinite.
+            clipViewbox: isCutOff && output.size.isAsStated,
+          );
+          return _ParsedSvg(info.picture, output.size, share, isCutOff);
+        } finally {
+          loader.evictImages(output.images.length);
+        }
+      });
+    } on Object {
+      share.end();
+      rethrow;
     }
+  }
+
+  /// The SVG in a body. One that waits is not decompressed before its turn.
+  static Future<Uint8List> _read(Uint8List bytes) async {
+    if (!_isGzip(bytes)) return _withDefaultSize(bytes);
+    final svg = await gunzip(bytes, statedSize(bytes)!);
+    final head = svg.length <= NetImageFormat.headBytes
+        ? svg
+        : Uint8List.sublistView(svg, 0, NetImageFormat.headBytes);
+    if (!NetImageFormat.looksLikeSvg(null, head)) {
+      throw const SvgFormatException('The decompressed body is not SVG');
+    }
+    return _withDefaultSize(svg);
   }
 
   static bool _isGzip(Uint8List bytes) =>
@@ -126,11 +173,11 @@ class SvgFormat extends NetImageFormat {
   bool operator ==(Object other) =>
       other is SvgFormat &&
       other.maxBytes == maxBytes &&
-      other.maxCachedImages == maxCachedImages &&
+      other._maxCachedImages == _maxCachedImages &&
       other.options == options;
 
   @override
-  int get hashCode => Object.hash(maxBytes, maxCachedImages, options);
+  int get hashCode => Object.hash(maxBytes, _maxCachedImages, options);
 }
 
 /// Settings of SVG images: of every image with `SvgFormat(options: ...)`,
@@ -152,26 +199,61 @@ class SvgOptions extends NetImageFormatOptions {
   ///
   /// - [currentColor]: the color of `currentColor` in the SVG, for example
   ///   to draw an icon in the color of the text around it (black).
-  /// - [fontSize]: the font size for `em` units and text without a size,
-  ///   in logical pixels (14).
+  /// - [fontSize]: the font size for `em` units, in logical pixels (14),
+  ///   except in the position of a text, where it is that of the text. Text
+  ///   without a size has 16.
   /// - [clipToViewBox]: whether drawing outside the `viewBox` is cut off
-  ///   (true).
-  const SvgOptions({this.currentColor, this.fontSize, this.clipToViewBox});
+  ///   (true). Set it to false only for SVG images that you trust.
+  /// - [trusted]: whether the app's author chose the SVG and trusts it, which
+  ///   turns the drawing limits off (false). Read [SvgOptions.trusted] before
+  ///   you set it.
+  ///
+  /// With more than one in `formatOptions`, the last value that is not null
+  /// counts.
+  const SvgOptions({
+    this.currentColor,
+    this.fontSize,
+    this.clipToViewBox,
+    this.trusted,
+  });
 
   /// The color of `currentColor`.
   final Color? currentColor;
 
-  /// The font size for `em` units and text without a size.
+  /// The font size for `em` units, except in the position of a text.
   final double? fontSize;
 
-  /// Whether drawing outside the `viewBox` is cut off.
+  /// Whether drawing outside the `viewBox` is cut off. Set it to false only for
+  /// SVG images that you trust.
   final bool? clipToViewBox;
+
+  /// Whether the app's author chose this SVG and trusts it. Turns the drawing
+  /// limits off. Never set it for files that users upload, even from your own
+  /// server.
+  ///
+  /// A trusted SVG is drawn also when it is past a limit for layers, or takes
+  /// long to draw. A file of somebody else can then use all of the memory of
+  /// the device, or keep the app from responding.
+  ///
+  /// These stay for a trusted SVG too: the limits for parsing, the checks of
+  /// patterns, embedded images, gradients and very wide lines that not every
+  /// device can draw, the limit for the memory of all SVG images, and that it
+  /// is cut off at its edges (see [clipToViewBox]). "Limits and errors" in the
+  /// README has the details.
+  ///
+  /// It applies to the `thumbnailUrl` of the image too: never give such an image
+  /// a `thumbnailUrl` that a user can choose.
+  ///
+  /// Null takes the value of [SvgFormat.options], which is for the whole app.
+  /// Do not set it to true there.
+  final bool? trusted;
 
   /// These settings, with the values they leave null taken from [base].
   SvgOptions _over(SvgOptions base) => SvgOptions(
     currentColor: currentColor ?? base.currentColor,
     fontSize: fontSize ?? base.fontSize,
     clipToViewBox: clipToViewBox ?? base.clipToViewBox,
+    trusted: trusted ?? base.trusted,
   );
 
   @override
@@ -179,15 +261,42 @@ class SvgOptions extends NetImageFormatOptions {
       other is SvgOptions &&
       other.currentColor == currentColor &&
       other.fontSize == fontSize &&
-      other.clipToViewBox == clipToViewBox;
+      other.clipToViewBox == clipToViewBox &&
+      other.trusted == trusted;
 
   @override
-  int get hashCode => Object.hash(currentColor, fontSize, clipToViewBox);
+  int get hashCode =>
+      Object.hash(currentColor, fontSize, clipToViewBox, trusted);
 
   @override
   String toString() =>
       'SvgOptions(currentColor: $currentColor, fontSize: $fontSize, '
-      'clipToViewBox: $clipToViewBox)';
+      'clipToViewBox: $clipToViewBox, trusted: $trusted)';
+}
+
+/// An SVG in the format of `vector_graphics`.
+class _CompiledSvg extends BytesLoader {
+  const _CompiledSvg(this._bytes);
+
+  final ByteData _bytes;
+
+  @override
+  Future<ByteData> loadBytes(BuildContext? context) =>
+      SynchronousFuture(_bytes);
+
+  /// Removes the [count] images in the SVG from the image cache of Flutter:
+  /// `vector_graphics` decodes them there, with a key that nothing else has.
+  /// The picture keeps what it needs of them.
+  void evictImages(int count) {
+    // An app without a binding can parse the others.
+    if (count == 0) return;
+    final cache = PaintingBinding.instance.imageCache;
+    for (var id = 0; id < count; id++) {
+      for (var format = 0; format < ImageFormatTypes.values.length; format++) {
+        cache.evict(Object.hash(hashCode, id, format));
+      }
+    }
+  }
 }
 
 final _quoted = RegExp(
@@ -291,26 +400,74 @@ bool _endsName(int c) =>
     c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d || c == 0x3e || c == 0x2f;
 
 class _ParsedSvg extends ParsedNetImage {
-  _ParsedSvg(this._picture, this.size);
+  _ParsedSvg(this._picture, this._size, this._share, this._isCutOff) {
+    _finalizer.attach(this, _share);
+  }
+
+  /// Ends the share of an image that nobody disposed, with its memory.
+  static final _finalizer = Finalizer<SvgShare>((share) => share.end());
+
+  /// The most pixels of a raster image, and of its sides. `net_image` makes
+  /// none that is larger than the screen, once it knows its size. An 8K screen
+  /// has fewer pixels (7680 × 4320), and no renderer has longer sides.
+  static const _maxSide = 65536;
+  static const _maxPixels = 32 * 1024 * 1024;
 
   final ui.Picture _picture;
+  final SvgSize _size;
+  final SvgShare _share;
+  final bool _isCutOff;
+  var _isDisposed = false;
 
   @override
-  final Size size;
+  late final Size size = _size.layout;
+
+  /// Draws it, cut off at [size]: the size in which it is laid out.
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    if (_isCutOff) {
+      if (_size.isEmpty) {
+        canvas.clipRect(Rect.zero);
+      } else if (!_size.isAsStated || size != this.size) {
+        // Otherwise the picture is cut off there already. To do it twice would
+        // make the pixels at the edges lighter.
+        canvas.clipRect(Offset.zero & size);
+      }
+    }
+    canvas
+      ..scale(_size.scale)
+      ..drawPicture(_picture)
+      ..restore();
+  }
 
   @override
-  Widget build(BuildContext context) =>
-      CustomPaint(size: size, painter: _PicturePainter(_picture));
+  Widget build(BuildContext context) => _SvgPicture(this);
 
+  /// Fails when all SVG images together need too much: `net_image` calls it
+  /// before it shows the image, once it disposed those that are not shown.
   @override
   ui.Image toImage(int width, int height) {
+    if (_isDisposed) throw const SvgFormatException('The SVG is disposed');
+    try {
+      if (math.min(width, height) < 1 ||
+          math.max(width, height) > _maxSide ||
+          width * height > _maxPixels) {
+        throw const SvgFormatException(
+          'The SVG is too large, or too small, for an image of its size',
+        );
+      }
+      _share.keep();
+    } on SvgFormatException {
+      // `net_image` does not keep it then. One that it keeps can be on the
+      // screen.
+      if (!_share.isKept) dispose();
+      rethrow;
+    }
+    _share.draw();
     final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    final w = size.width > 0 ? size.width : 300.0;
-    final h = size.height > 0 ? size.height : 150.0;
-    canvas
-      ..scale(width / w, height / h)
-      ..drawPicture(_picture);
+    final canvas = Canvas(recorder)
+      ..scale(width / size.width, height / size.height);
+    paint(canvas, size);
     final scaled = recorder.endRecording();
     try {
       return scaled.toImageSync(width, height);
@@ -320,18 +477,58 @@ class _ParsedSvg extends ParsedNetImage {
   }
 
   @override
-  void dispose() => _picture.dispose();
+  void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    _picture.dispose();
+    _share.end();
+  }
 }
 
-class _PicturePainter extends CustomPainter {
-  _PicturePainter(this.picture);
+/// Draws [svg], and tells its share that it is shown.
+class _SvgPicture extends StatefulWidget {
+  const _SvgPicture(this.svg);
 
-  final ui.Picture picture;
-
-  @override
-  void paint(Canvas canvas, Size size) => canvas.drawPicture(picture);
+  final _ParsedSvg svg;
 
   @override
-  bool shouldRepaint(_PicturePainter oldDelegate) =>
-      !identical(oldDelegate.picture, picture);
+  State<_SvgPicture> createState() => _SvgPictureState();
+}
+
+class _SvgPictureState extends State<_SvgPicture> {
+  @override
+  void initState() {
+    super.initState();
+    widget.svg._share.shown++;
+  }
+
+  @override
+  void didUpdateWidget(_SvgPicture oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    oldWidget.svg._share.shown--;
+    widget.svg._share.shown++;
+  }
+
+  @override
+  void dispose() {
+    widget.svg._share.shown--;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      CustomPaint(size: widget.svg.size, painter: _SvgPainter(widget.svg));
+}
+
+class _SvgPainter extends CustomPainter {
+  _SvgPainter(this.svg);
+
+  final _ParsedSvg svg;
+
+  @override
+  void paint(Canvas canvas, Size size) => svg.paint(canvas, size);
+
+  @override
+  bool shouldRepaint(_SvgPainter oldDelegate) =>
+      !identical(oldDelegate.svg, svg);
 }
