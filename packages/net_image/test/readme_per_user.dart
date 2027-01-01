@@ -1,6 +1,5 @@
 // An app with a cache for each user, that shows its images with this package
 // (see readme_sign_out_io_test.dart).
-// ignore_for_file: depend_on_referenced_packages
 import 'dart:convert';
 import 'dart:io';
 
