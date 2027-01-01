@@ -123,21 +123,26 @@ extension NetCacheFiles on NetCache {
   /// later calls. So a `no-store` response is written to the device too; read
   /// it with [NetCache.send] as a stream when it must not be.
   ///
-  /// [NetCache.clearAuthorized] (which does nothing in a shared cache)
-  /// deletes the files that this returned for authorized requests (see [NetCache.isAuthorized]; also a response
-  /// that such a request stored, revalidated or continued): a temporary
-  /// file at once, and a stored file with its entry, also while it is
-  /// protected. [NetCache.clear] deletes every file that this returned. A
-  /// call for an authorized request that is still in progress when one of
-  /// them starts throws [NetCacheCancelledException], and what it wrote is
-  /// deleted before that call returns: it is not downloaded again with the
-  /// headers it was given. A file that cannot be deleted (one that is open
-  /// on Windows, for example) is told to `onError` as a
+  /// [NetCache.clearAuthorized] (which removes nothing in a shared cache)
+  /// deletes the files that this returned for authorized requests (see
+  /// [NetCache.isAuthorized]; also a response that such a request stored or
+  /// revalidated): a temporary file at once, and a stored file with its entry,
+  /// also while it is protected. [NetCache.clear] deletes every file that this
+  /// returned. A call for an authorized request that is still in progress when
+  /// one of them starts throws [NetCacheCancelledException], and what it wrote
+  /// is deleted before that call returns: it does not start over with the
+  /// headers it was given (nor after a [NetCache.removeWhere] with
+  /// `forSignOut`, when it throws as well where it would; a call with a
+  /// [headersBuilder] counts as one for an authorized request there, also when
+  /// the builder was not asked). Another call that is in progress then ends as
+  /// every request does ([NetCache.clearAuthorized] tells when), also one whose
+  /// body has arrived and is not stored yet. A file that cannot be deleted (one
+  /// that is open on Windows, for example) is told to `onError` as a
   /// [NetCacheStoreException] with [NetCacheStoreException.incompleteClear],
   /// and deleting it is tried again at the next [NetCache.flush],
   /// [NetCache.clearAuthorized], [NetCache.clear] and [NetCache.close]. The
-  /// files that an earlier run left without a `DiskStore` are not known to
-  /// a sign-out: they go as other temporary files left over do (above).
+  /// files that an earlier run left without a `DiskStore` are not known to a
+  /// sign-out: they go as other temporary files left over do (above).
   ///
   /// [onProgress] receives the bytes received while downloading. The other
   /// arguments are those of [NetCache.send]. Throws
@@ -157,13 +162,47 @@ extension NetCacheFiles on NetCache {
     Duration protectFor = const Duration(hours: 24),
     Duration temporaryFileLifetime = const Duration(hours: 24),
     void Function(DownloadProgress progress)? onProgress,
+  }) => _getFile(
+    url,
+    headers: headers,
+    policy: policy,
+    cacheKey: cacheKey,
+    resolveUrl: resolveUrl,
+    headersBuilder: headersBuilder,
+    extension: extension,
+    abortTrigger: abortTrigger,
+    protectFor: protectFor,
+    temporaryFileLifetime: temporaryFileLifetime,
+    onProgress: onProgress,
+  );
+
+  /// [getFile], also for the request that it makes again: with the [mark] of
+  /// the one before, so that an authorized request stays one.
+  Future<CachedFile> _getFile(
+    Uri url, {
+    required Map<String, String>? headers,
+    required CachePolicy policy,
+    required String? cacheKey,
+    required UrlResolver? resolveUrl,
+    required HeadersBuilder? headersBuilder,
+    required String? extension,
+    required Future<void>? abortTrigger,
+    required Duration protectFor,
+    required Duration temporaryFileLifetime,
+    required void Function(DownloadProgress progress)? onProgress,
+    AuthorizedMark? mark,
   }) async {
     final files = _filesFor(this);
     // A sign-out from here on stops the call when its response is that of
     // an authorized request (see _Files).
     final generation = signOutCount;
+    final made = signOuts;
     final request = http.Request('GET', url);
-    if (headers != null) request.headers.addAll(headers);
+    // Copied: the app may change its map before the request is made again.
+    final given = headers == null ? null : Map.of(headers);
+    if (given != null) request.headers.addAll(given);
+    final known = mark ?? AuthorizedMark();
+    markWith(request, known);
     final ext = fileExtension(preferred: extension);
     final response = await send(
       request,
@@ -186,14 +225,43 @@ extension NetCacheFiles on NetCache {
     }
     var authorized = fromAuthorizedRequest(response);
     bool signedOut() => authorized && signOutCount != generation;
+    // Makes the request again, with all that this call was given but the
+    // [policy]. Not after a sign-out, with the headers of the user who signed
+    // out, or with what the client adds for the next one. In a shared cache,
+    // only not when it is one of an authorized request (with a builder, which
+    // is not asked for a stored response, nothing tells that it is none).
+    Future<CachedFile> again(CachePolicy policy) {
+      if (endsSince(
+        made,
+        authorized: headersBuilder != null || (known.authorized ?? true),
+      )) {
+        throw NetCacheCancelledException(url);
+      }
+      return _getFile(
+        url,
+        headers: given,
+        policy: policy,
+        cacheKey: cacheKey,
+        resolveUrl: resolveUrl,
+        headersBuilder: headersBuilder,
+        extension: extension,
+        abortTrigger: abortTrigger,
+        protectFor: protectFor,
+        temporaryFileLifetime: temporaryFileLifetime,
+        onProgress: onProgress,
+        mark: known,
+      );
+    }
+
     final total = response.contentLength;
     final fromNetwork =
         info.source == CacheSource.network ||
         info.source == CacheSource.notModifiedPassthrough;
 
     if (fromNetwork && !info.isStored) {
-      // Not stored: write the body to a temporary file.
-      if (signedOut()) {
+      // Not stored: write the body to a temporary file. Not that of an
+      // authorized request made before a sign-out of any kind.
+      if (signedOut() || (authorized && endsSince(made, authorized: true))) {
         unawaited(response.stream.listen(null).cancel());
         throw NetCacheCancelledException(url);
       }
@@ -242,22 +310,12 @@ extension NetCacheFiles on NetCache {
     // body arrived, or failed to write), or removed or replaced meanwhile:
     // downloads again into a temporary file.
     Future<CachedFile> downloadAgain() async {
-      final again = await getFile(
-        url,
-        headers: headers,
-        policy: CachePolicy.networkOnly,
-        resolveUrl: resolveUrl,
-        headersBuilder: headersBuilder,
-        extension: extension,
-        abortTrigger: abortTrigger,
-        temporaryFileLifetime: temporaryFileLifetime,
-        onProgress: onProgress,
-      );
+      final file = await again(CachePolicy.networkOnly);
       return CachedFile._temporary(
-        again.file,
-        again.info,
+        file.file,
+        file.info,
         NotStoredReason.storeFailed,
-        again._release,
+        file._release,
       );
     }
 
@@ -326,25 +384,10 @@ extension NetCacheFiles on NetCache {
     final (body, stored) = opened;
     if (!identical(stored, entry) || signedOut()) {
       unawaited(body.listen(null).cancel());
-      // After a sign-out: not made again with the headers of the user who
-      // signed out.
-      if (signedOut()) throw NetCacheCancelledException(url);
       // Replaced meanwhile: the request is made again as it was, so that
       // the version stored now is used if it may be, and its progress
       // reported.
-      return getFile(
-        url,
-        headers: headers,
-        policy: policy,
-        cacheKey: cacheKey,
-        resolveUrl: resolveUrl,
-        headersBuilder: headersBuilder,
-        extension: extension,
-        abortTrigger: abortTrigger,
-        protectFor: protectFor,
-        temporaryFileLifetime: temporaryFileLifetime,
-        onProgress: onProgress,
-      );
+      return again(policy);
     }
     final target = await _temporaryFile(
       this,

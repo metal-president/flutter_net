@@ -11,6 +11,8 @@ import 'package:http/testing.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 void main() {
   final mine = Uri.parse('https://example.com/mine');
   final more = [
@@ -391,36 +393,47 @@ void main() {
     expect(await returned(mine), isTrue);
   });
 
-  test('a part that the next user keeps for the same URL takes the place '
-      'of the one that could not be removed', () async {
-    store.partials['$mine'] = _part(
-      '$mine',
-      authorized: true,
-      at: DateTime.now().toUtc(),
+  for (final keeps in [true, false]) {
+    test(
+      keeps
+          ? 'a part that the next user keeps for the same URL takes the '
+                'place of the one that could not be removed'
+          : 'no part of the next '
+                'user takes the place of the one that could not be removed, which is '
+                'removed later, when the cache keeps none',
+      () async {
+        if (keeps) continueDownloads();
+        store.partials['$mine'] = _part(
+          '$mine',
+          authorized: true,
+          at: DateTime.now().toUtc(),
+        );
+        store.refusePartials = true;
+        await cache.clearAuthorized();
+        final source = dropping = StreamController<List<int>>();
+        final reading = cache.get(
+          mine,
+          headers: {'authorization': 'Bearer B'},
+          policy: CachePolicy.reload,
+        );
+        source
+          ..add(List.filled(10, 1))
+          ..addError(const FormatException('cut'));
+        unawaited(source.close());
+        await expectLater(reading, throwsA(anything));
+        await cache.flush();
+        expect(store.kept, keeps ? ['$mine'] : isEmpty);
+        final attempts = store.partialRemovals;
+        errors.clear();
+        if (!keeps) store.refusePartials = false;
+        await cache.flush();
+        // Not removed: the next user's part.
+        expect(store.partialRemovals, keeps ? attempts : attempts + 1);
+        expect(store.partials.keys, keeps ? ['$mine'] : isEmpty);
+        expect(errors, isEmpty);
+      },
     );
-    store.refusePartials = true;
-    await cache.clearAuthorized();
-    final source = dropping = StreamController<List<int>>();
-    final reading = cache.get(
-      mine,
-      headers: {'authorization': 'Bearer B'},
-      policy: CachePolicy.reload,
-    );
-    source
-      ..add(List.filled(10, 1))
-      ..addError(const FormatException('cut'));
-    unawaited(source.close());
-    await expectLater(reading, throwsA(anything));
-    await cache.flush();
-    expect(store.kept, ['$mine']);
-    final attempts = store.partialRemovals;
-    errors.clear();
-    await cache.flush();
-    // Not removed: the next user's part.
-    expect(store.partialRemovals, attempts);
-    expect(store.partials.keys, ['$mine']);
-    expect(errors, isEmpty);
-  });
+  }
 
   test('after more than 1,000, close tells that some may still be there, '
       'also when all that the cache knows are removed', () async {

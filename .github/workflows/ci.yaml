@@ -132,7 +132,7 @@ jobs:
         if: env.CODE == 'true'
         working-directory: packages/net_cache
 
-  # net_svg widget tests and net_image's web cache test in a browser:
+  # net_svg widget tests and net_image's tests for the web in a browser:
   # CanvasKit with JavaScript, skwasm with WebAssembly.
   net-svg-web:
     needs: changes
@@ -166,7 +166,9 @@ jobs:
       - run: flutter test ${{ matrix.args }}
         if: env.CODE == 'true'
         working-directory: packages/net_svg
-      - run: flutter test ${{ matrix.args }} test/web_cache_test.dart
+      - run: >-
+          flutter test ${{ matrix.args }} test/web_cache_test.dart
+          test/readme_sign_out_web_test.dart test/readme_user_images_test.dart
         if: env.CODE == 'true'
         working-directory: packages/net_image
       - name: Build the net_svg example, with the web worker

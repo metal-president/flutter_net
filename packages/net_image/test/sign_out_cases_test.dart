@@ -2765,7 +2765,8 @@ void main() {
     expect(widths(tester), [16]);
     expect(cache.currentSize, 1);
     expect(cache.liveImageCount, 1);
-    expect(requests, 1);
+    // The load made after the sign-out shares none with the one before it.
+    expect(requests, 2);
   });
 
   group('a widget that waits after a sign-out does not load when its '

@@ -9,9 +9,12 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
 import 'sign_out_rules.dart';
 
 final class _Disk extends RulesPlatform {
+  _Disk({required this.keepsParts});
+
   late Directory _root;
   var _copies = 0;
 
@@ -19,13 +22,14 @@ final class _Disk extends RulesPlatform {
       Directory('${_root.path}${Platform.pathSeparator}cache');
 
   @override
-  String get name => 'DiskStore';
+  String get name =>
+      keepsParts ? 'DiskStore that keeps the parts of downloads' : 'DiskStore';
 
   @override
   bool get persists => true;
 
   @override
-  bool get keepsParts => true;
+  final bool keepsParts;
 
   @override
   bool get showsAKill => true;
@@ -38,6 +42,7 @@ final class _Disk extends RulesPlatform {
 
   @override
   Future<void> setUp() async {
+    if (keepsParts) continueDownloads();
     _root = Directory.systemTemp.createTempSync('net_cache_rules');
   }
 
@@ -124,4 +129,9 @@ final class _Disk extends RulesPlatform {
   }
 }
 
-void main() => defineSignOutRules(_Disk());
+/// The cache keeps no parts of downloads but in tests (see
+/// [continueDownloads]).
+void main() {
+  group('', () => defineSignOutRules(_Disk(keepsParts: false)));
+  group('', () => defineSignOutRules(_Disk(keepsParts: true)));
+}

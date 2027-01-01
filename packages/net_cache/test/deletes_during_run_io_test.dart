@@ -15,6 +15,8 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/staged_writer.dart' as staged;
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 final _t0 = DateTime.utc(2026);
 final _sep = Platform.pathSeparator;
 
@@ -456,6 +458,7 @@ void main() {
 
   test('a part kept again keeps its metadata file, which the flushes that '
       'the store starts by itself do not try to delete again', () async {
+    continueDownloads();
     final s = store(flushDelay: const Duration(milliseconds: 50));
     final meta = await partLeft(s);
     operations.clear();

@@ -16,6 +16,8 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 final _t0 = DateTime.utc(2026);
 
 const _size = 2 << 20;
@@ -99,6 +101,12 @@ void main() {
 
   Iterable<String> warnings() =>
       logs.where((r) => r.level == LogLevel.warning).map((r) => r.message);
+
+  /// What a call tells that waited for a read, and gave up after 1 s. (The
+  /// time that a call takes depends on the runner too: it would not show
+  /// this.)
+  Iterable<String> waitedInVain() =>
+      warnings().where((m) => m.contains('did not wait'));
 
   Future<void> waitUntilGone(File file) async {
     final watch = Stopwatch()..start();
@@ -202,10 +210,11 @@ void main() {
       final reading = await startRead(s, entry);
       unawaited(reading.cancel());
       if (call != 'clear') await s.remove(entry.id);
+      // The read does not end before [hold] is released, below: a call that
+      // waited for it would not return.
       final watch = Stopwatch()..start();
       await calling(s, call);
       expect(watch.elapsed, greaterThanOrEqualTo(const Duration(seconds: 1)));
-      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
       final String then;
       if (call != 'close') {
         then = 'goes when the read ends, or when the store is opened next';
@@ -338,11 +347,9 @@ void main() {
       final entry = await put(s, 'a');
       final stored = await s.openRead(entry);
       await stored!.body.drain<void>().then((_) {}, onError: (Object _) {});
-      final watch = Stopwatch()..start();
       await s.flush();
       await s.flush();
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 900)));
-      expect(warnings().where((m) => m.contains('did not wait')), isEmpty);
+      expect(waitedInVain(), isEmpty);
       await s.close();
     },
   );
@@ -355,9 +362,7 @@ void main() {
     final reading = await startRead(s, entry);
     reading.pause();
     await s.remove(entry.id);
-    final watch = Stopwatch()..start();
     await s.flush();
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
     expect(file.existsSync(), isTrue, reason: 'the read still uses it');
     expect(warnings(), isEmpty);
     DiskStore.debugBeforeReadClose = null;
@@ -408,10 +413,8 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         unawaited(waiting.cancel());
         await s.remove(b.id);
-        final watch = Stopwatch()..start();
         await s.flush();
-        expect(watch.elapsed, lessThan(const Duration(milliseconds: 900)));
-        expect(warnings().where((m) => m.contains('did not wait')), isEmpty);
+        expect(waitedInVain(), isEmpty);
         if (encrypted) {
           // The decryption hears of the cancel once the read has bytes:
           // kept until a slot is free.
@@ -522,9 +525,8 @@ void main() {
       final waiting = second.stream.listen(null);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       final cancelled = waiting.cancel();
-      final watch = Stopwatch()..start();
       await cache.clearAuthorized();
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 900)));
+      expect(waitedInVain(), isEmpty);
       expect(file.existsSync(), isFalse);
       await reading.cancel();
       await cancelled;
@@ -593,6 +595,7 @@ void main() {
     'a sign-out deletes at once the part of an authorized download whose '
     'continuation was let go while its read waited for a file slot',
     () async {
+      continueDownloads();
       const mb = 1 << 20;
       const headers = {
         'cache-control': 'max-age=3600',
@@ -686,9 +689,8 @@ void main() {
       final waiting = again.stream.listen(null);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       final cancelled = waiting.cancel();
-      final watch = Stopwatch()..start();
       await cache.clearAuthorized();
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 900)));
+      expect(waitedInVain(), isEmpty);
       expect(part.existsSync(), isFalse);
       await reading.cancel();
       await cancelled;

@@ -14,7 +14,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
+import 'package:net_cache/src/resuming.dart';
 import 'package:test/test.dart';
+
+import 'continue_downloads.dart';
 
 const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
@@ -22,11 +25,24 @@ const _length = 2000;
 final _part = Uri.parse('https://example.com/part');
 final _part2 = Uri.parse('https://example.com/part-2');
 
+/// The part is one that an earlier version left in the directory and that the
+/// store, which keeps none, could not delete as it opened; and one of the
+/// store itself (see [continueDownloads]).
 void main() {
+  group('a part of an earlier version:', () => _tests(ofEarlier: true));
+  group('a part of the store:', () => _tests(ofEarlier: false));
+}
+
+void _tests({required bool ofEarlier}) {
+  setUp(continueDownloads);
+
   late Directory root;
   late Directory directory;
   late List<Object> errors;
   late List<http.BaseRequest> requests;
+
+  /// The URLs whose first download broke off.
+  final broken = <Uri>{};
   var refused = false;
   var renameRefused = false;
   var ignoresRange = false;
@@ -39,7 +55,6 @@ void main() {
   var beforeDelete = <String, Future<void> Function()>{};
 
   NetCache open(Directory directory, {int maxBytes = 16 << 20}) {
-    final broken = <Uri>{};
     final cache = NetCache(
       store: DiskStore(
         directory,
@@ -174,6 +189,7 @@ void main() {
     directory = Directory('${root.path}${Platform.pathSeparator}cache');
     errors = [];
     requests = [];
+    broken.clear();
     refused = false;
     renameRefused = false;
     ignoresRange = false;
@@ -212,6 +228,16 @@ void main() {
       throwsA(isA<NetCacheNetworkException>()),
     );
     await cache.flush();
+    if (ofEarlier) {
+      await cache.close();
+      debugContinuesDownloads = false;
+      refused = true;
+      cache = open(directory);
+      expect(await cache.store.partialBodies(), isEmpty);
+      await cache.flush();
+      refused = false;
+    }
+    expect(errors, isEmpty);
     expect(Directory('${directory.path}/partial').listSync(), hasLength(2));
   });
 
@@ -277,52 +303,6 @@ void main() {
       expect(found, isEmpty);
     });
   }
-
-  test('a delete of the part that runs when the cache tells the store that '
-      'its removals ended, and fails then: the mark stays', () async {
-    final store = cache.store as DiskStore;
-    await store.beforeClear(CacheClearScope.authorized);
-    expect(marked(), isTrue);
-    refused = true;
-    refusedAfter = const Duration(milliseconds: 50);
-    final reached = refusing = Completer<void>();
-    final removing = expectLater(
-      store.removePartial(NetCache.keyOf(_part)),
-      throwsA(isA<NetCacheStoreException>()),
-    );
-    await reached.future;
-    await store.clearsDone();
-    await removing;
-    expect(marked(), isTrue);
-  });
-
-  test('a delete of the part that runs in the background (once a read let '
-      'go of its file) when a sign-out comes, and fails: told, and the mark '
-      'stays', () async {
-    final store = cache.store as DiskStore;
-    final key = NetCache.keyOf(_part);
-    final partial = (await store.partialBody(key))!;
-    // A read of the part keeps its body file: the remove deletes it once
-    // the read lets go, in the queue of deletes.
-    final reading = (await store.openReadPartial(partial))!.listen(null)
-      ..pause();
-    await store.removePartial(key);
-    refused = true;
-    refusedAfter = const Duration(milliseconds: 50);
-    await reading.cancel();
-    await expectLater(
-      store.beforeClear(CacheClearScope.authorized),
-      throwsA(
-        isA<NetCacheStoreException>().having(
-          (e) => e.incompleteClear,
-          'incompleteClear',
-          CacheClearScope.authorized,
-        ),
-      ),
-    );
-    await store.clearsDone();
-    expect(marked(), isTrue);
-  });
 
   test('a clear whose files of the part cannot be deleted, then the '
       'clearAuthorized that the README advises: told, or the next start '
@@ -480,6 +460,56 @@ void main() {
     expect(marked(), isTrue);
     never.complete();
     await removing;
+  });
+
+  if (ofEarlier) return;
+  // A remove deletes the files of a part of the store only: it has none of an
+  // earlier version, and reads none.
+
+  test('a delete of the part that runs when the cache tells the store that '
+      'its removals ended, and fails then: the mark stays', () async {
+    final store = cache.store as DiskStore;
+    await store.beforeClear(CacheClearScope.authorized);
+    expect(marked(), isTrue);
+    refused = true;
+    refusedAfter = const Duration(milliseconds: 50);
+    final reached = refusing = Completer<void>();
+    final removing = expectLater(
+      store.removePartial(NetCache.keyOf(_part)),
+      throwsA(isA<NetCacheStoreException>()),
+    );
+    await reached.future;
+    await store.clearsDone();
+    await removing;
+    expect(marked(), isTrue);
+  });
+
+  test('a delete of the part that runs in the background (once a read let '
+      'go of its file) when a sign-out comes, and fails: told, and the mark '
+      'stays', () async {
+    final store = cache.store as DiskStore;
+    final key = NetCache.keyOf(_part);
+    final partial = (await store.partialBody(key))!;
+    // A read of the part keeps its body file: the remove deletes it once
+    // the read lets go, in the queue of deletes.
+    final reading = (await store.openReadPartial(partial))!.listen(null)
+      ..pause();
+    await store.removePartial(key);
+    refused = true;
+    refusedAfter = const Duration(milliseconds: 50);
+    await reading.cancel();
+    await expectLater(
+      store.beforeClear(CacheClearScope.authorized),
+      throwsA(
+        isA<NetCacheStoreException>().having(
+          (e) => e.incompleteClear,
+          'incompleteClear',
+          CacheClearScope.authorized,
+        ),
+      ),
+    );
+    await store.clearsDone();
+    expect(marked(), isTrue);
   });
 
   test('a remove whose deletes of the part never end, then a '

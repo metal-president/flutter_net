@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:meta/meta.dart';
+
 import 'byte_range.dart';
 import 'cache_entry.dart';
 import 'cache_info.dart';
@@ -252,7 +254,8 @@ abstract class CacheStore {
   }
 
   // -------------------------------------------------------------------
-  // Partial bodies of interrupted downloads
+  // Partial bodies of interrupted downloads: the cache of this version
+  // keeps none, and only removes those that a store still holds
   // -------------------------------------------------------------------
 
   /// Whether the store keeps the received part of an interrupted download
@@ -260,6 +263,11 @@ abstract class CacheStore {
   /// request instead of downloading it again. False by default; a store
   /// that returns true implements the partial body methods below and is
   /// checked by the conformance checks.
+  ///
+  /// The cache of this version has no store keep one, and continues none:
+  /// it calls [partialBodies] and [removePartial] to remove those that a
+  /// store still holds from an earlier version. A store needs none of these
+  /// methods for it.
   ///
   /// A partial body is described by a [CacheEntry] whose
   /// [CacheEntry.size] is the number of bytes received. There is at most
@@ -272,21 +280,25 @@ abstract class CacheStore {
   /// key, and closes the writer. Returns whether it was kept: a store may
   /// discard it (for example while it works in memory).
   ///
-  /// By default, discards it with [CacheWriter.abort].
+  /// By default, discards it with [CacheWriter.abort]. Not called by the cache
+  /// of this version (see [keepsPartialBodies]).
   Future<bool> keepPartial(CacheWriter writer, CacheEntry partial) async {
     await writer.abort();
     return false;
   }
 
-  /// The partial body of [key], or null.
+  /// The partial body of [key], or null. Not called by the cache of this
+  /// version (see [keepsPartialBodies]).
   Future<CacheEntry?> partialBody(String key) async => null;
 
-  /// Every partial body.
+  /// Every partial body. The cache of this version only removes them (see
+  /// [keepsPartialBodies]).
   Future<List<CacheEntry>> partialBodies() async => const [];
 
   /// The bytes of [partial] ([CacheEntry.size] of them), or null when it is
   /// missing, or when the partial body kept for its key is another one (of
-  /// another download, kept since [partial] was read).
+  /// another download, kept since [partial] was read). Not called by the cache
+  /// of this version (see [keepsPartialBodies]).
   Future<Stream<List<int>>?> openReadPartial(CacheEntry partial) async => null;
 
   /// Starts writing the body of [entry] with the bytes of [partial]
@@ -297,13 +309,15 @@ abstract class CacheStore {
   ///
   /// [openReadPartial] of [partial] must have been called before, and may
   /// still be read while the writer writes. Throws a [StateError] when the
-  /// partial body kept for its key is not [partial] any more.
+  /// partial body kept for its key is not [partial] any more. Not called by
+  /// the cache of this version (see [keepsPartialBodies]).
   Future<CacheWriter> openWriteAfterPartial(
     CacheEntry entry,
     CacheEntry partial,
   ) => throw UnsupportedError('This store does not keep partial bodies');
 
-  /// Removes the partial body of [key], if any.
+  /// Removes the partial body of [key], if any: one that the store still holds
+  /// from an earlier version (see [keepsPartialBodies]).
   Future<void> removePartial(String key) async {}
 
   /// Writes pending metadata, such as access times.
@@ -342,6 +356,17 @@ abstract interface class CloseAwareStore {
   /// yet. What it throws goes to the `onError` of the cache, as a
   /// `NetCacheStoreException`, and the close goes on.
   void closeStarted();
+}
+
+/// What a store implements that tells the other stores of its storage of a
+/// sign-out (see [CacheStore.clearedElsewhere]) without a removal of its own:
+/// for a cache that has nothing to remove at a `NetCache.clearAuthorized` (one
+/// with `shared`).
+@internal
+abstract interface class SignOutTellingStore {
+  /// Tells the other stores of a sign-out ([CacheClearScope.authorized]), and
+  /// does nothing else.
+  Future<void> tellSignOut();
 }
 
 /// Writes one body into a [CacheStore].

@@ -7,7 +7,10 @@ import 'package:net_cache/src/staged_writer.dart';
 /// keeps partial bodies (their metadata only), for tests of what the cache
 /// does while a body is opened, written, committed, kept or discarded.
 final class HeldStore extends CacheStore {
-  final inner = MemoryStore(maxBytes: 64 << 20);
+  HeldStore({int maxBytes = 64 << 20, Duration? maxUnusedAge})
+    : inner = MemoryStore(maxBytes: maxBytes, maxUnusedAge: maxUnusedAge);
+
+  final MemoryStore inner;
 
   /// The writers opened, in order.
   final writers = <HeldWriter>[];
@@ -20,18 +23,66 @@ final class HeldStore extends CacheStore {
 
   /// What the writers wait for, by their place in [writers]: before the
   /// cache takes its write lock ([finishing], [preparing]), under it
-  /// ([committing], [keeping]), and when they are aborted ([aborting]).
+  /// ([committing], [keeping]), also once the body is stored ([storing]), and
+  /// when they are aborted ([aborting]).
   final finishing = <int, Completer<void>>{};
   final preparing = <int, Completer<void>>{};
   final committing = <int, Completer<void>>{};
+  final storing = <int, Completer<void>>{};
   final keeping = <int, Completer<void>>{};
   final aborting = <int, Completer<void>>{};
 
   /// The partial bodies kept, by key.
   final partials = <String, CacheEntry>{};
 
+  /// What [get] waits for once it has read.
+  Future<void> Function()? afterGet;
+
+  /// What [variants] waits for once it has read.
+  Future<void> Function()? afterFind;
+
+  /// What the next [get] of an id waits for once it has read, by id.
+  final getGates = <String, Completer<void>>{};
+
+  /// What [clear] waits for before it removes.
+  Future<void> Function()? beforeClearing;
+
+  /// The calls of [get].
+  var gets = 0;
+
+  /// What the calls of [get] wait for before they read, by their number
+  /// (from 0).
+  final getting = <int, Completer<void>>{};
+
+  /// The entries that [update] was given.
+  final updates = <CacheEntry>[];
+
+  /// The calls of [openRead].
+  var reads = 0;
+
+  /// The calls of [variants].
+  var finds = 0;
+
+  /// What the calls of [variants] wait for before they read, by their
+  /// number (from 0).
+  final finding = <int, Completer<void>>{};
+
+  /// What the calls of [openRead] wait for before they read, by their
+  /// number (from 0).
+  final reading = <int, Completer<void>>{};
+
   /// When set, [remove] waits for it before it removes.
   Completer<void>? removing;
+
+  /// When set, the next [remove] waits for it once it has removed the
+  /// entry, before it returns (as a store does that waits for a
+  /// transaction, or for the deletes of its files).
+  Completer<void>? removed;
+
+  /// When set, the next [remove] takes the entry away, waits for it, puts
+  /// the entry back (unless another one is stored in its place), and fails
+  /// (as a store does whose database refuses the removal).
+  Completer<void>? refused;
 
   /// What [remove] of an id waits for before it removes, by id.
   final removeGates = <String, Completer<void>>{};
@@ -46,9 +97,21 @@ final class HeldStore extends CacheStore {
   /// Whether the writers fail their commit.
   var failCommits = false;
 
+  /// Whether [remove] and [clear] fail.
+  var failRemovals = false;
+
+  /// Whether [get] fails.
+  var failGets = false;
+
+  /// What [clearedElsewhere] tells.
+  final elsewhere = StreamController<CacheClearScope>.broadcast();
+
   /// What changed the store as a whole, in order: `remove <id>`, `clear`
   /// and `close`.
   final events = <String>[];
+
+  /// Whether [close] does nothing.
+  var staysOpen = false;
 
   /// The writers that had not ended (committed, kept or aborted) when the
   /// store was closed: what a `DiskStore` would still have a temporary
@@ -59,12 +122,26 @@ final class HeldStore extends CacheStore {
   void releaseAll() {
     final opening = this.opening;
     if (opening != null && !opening.isCompleted) opening.complete();
+    final refused = this.refused;
+    if (refused != null && !refused.isCompleted) refused.complete();
     final removing = this.removing;
     if (removing != null && !removing.isCompleted) removing.complete();
-    for (final gate in removeGates.values) {
+    final removed = this.removed;
+    if (removed != null && !removed.isCompleted) removed.complete();
+    for (final gate in [...removeGates.values, ...getGates.values]) {
       if (!gate.isCompleted) gate.complete();
     }
-    for (final gates in [finishing, preparing, committing, keeping, aborting]) {
+    for (final gates in [
+      finishing,
+      preparing,
+      committing,
+      storing,
+      keeping,
+      aborting,
+      getting,
+      finding,
+      reading,
+    ]) {
       for (final gate in gates.values) {
         if (!gate.isCompleted) gate.complete();
       }
@@ -81,16 +158,31 @@ final class HeldStore extends CacheStore {
   Duration? get maxUnusedAge => inner.maxUnusedAge;
 
   @override
-  Future<List<CacheEntry>> variants(String key) => inner.variants(key);
+  Future<List<CacheEntry>> variants(String key) async {
+    await finding[finds++]?.future;
+    final found = await inner.variants(key);
+    await afterFind?.call();
+    return found;
+  }
 
   @override
-  Future<CacheEntry?> get(String id) => inner.get(id);
+  Future<CacheEntry?> get(String id) async {
+    await getting[gets++]?.future;
+    if (failGets) throw StateError('The database refuses.');
+    final entry = await inner.get(id);
+    await afterGet?.call();
+    await getGates.remove(id)?.future;
+    return entry;
+  }
 
   @override
   Future<List<CacheEntry>> entries() => inner.entries();
 
   @override
-  Future<StoredResponse?> openRead(CacheEntry entry) => inner.openRead(entry);
+  Future<StoredResponse?> openRead(CacheEntry entry) async {
+    await reading[reads++]?.future;
+    return inner.openRead(entry);
+  }
 
   @override
   Future<CacheWriter> openWrite(CacheEntry entry) async {
@@ -103,7 +195,10 @@ final class HeldStore extends CacheStore {
   }
 
   @override
-  Future<void> update(CacheEntry entry) => inner.update(entry);
+  Future<void> update(CacheEntry entry) {
+    updates.add(entry);
+    return inner.update(entry);
+  }
 
   @override
   Future<void> touch(String id, DateTime time) => inner.touch(id, time);
@@ -113,16 +208,42 @@ final class HeldStore extends CacheStore {
     removeCalls.add(id);
     await removing?.future;
     await removeGates[id]?.future;
+    if (failRemovals) throw StateError('The database refuses.');
+    final removed = this.removed;
+    final refused = this.refused;
+    this.removed = null;
+    this.refused = null;
+    if (refused != null) return _refuse(id, refused);
     await inner.remove(id);
     events.add('remove $id');
+    await removed?.future;
+  }
+
+  Future<void> _refuse(String id, Completer<void> refused) async {
+    final entry = (await inner.get(id))!;
+    final stored = (await inner.openRead(entry))!;
+    final body = [await for (final chunk in stored.body) ...chunk];
+    await inner.remove(id);
+    await refused.future;
+    if (await inner.get(id) == null) {
+      final writer = await inner.openWrite(entry);
+      writer.add(body);
+      await writer.commit(entry);
+    }
+    throw StateError('The database refuses.');
   }
 
   @override
   Future<void> clear() async {
+    if (failRemovals) throw StateError('The database refuses.');
+    await beforeClearing?.call();
     partials.clear();
     await inner.clear();
     events.add('clear');
   }
+
+  @override
+  Stream<CacheClearScope> get clearedElsewhere => elsewhere.stream;
 
   @override
   Future<int> totalBytes() => inner.totalBytes();
@@ -132,11 +253,13 @@ final class HeldStore extends CacheStore {
 
   @override
   Future<void> close() async {
+    if (staysOpen) return;
     openAtClose = [
       for (final writer in writers)
         if (!writer.committed && !writer.kept && !writer.aborted) writer,
     ];
     await inner.close();
+    await elsewhere.close();
     events.add('close');
   }
 
@@ -207,6 +330,7 @@ final class HeldWriter implements StagedCacheWriter {
     await store.committing[index]?.future;
     if (store.failCommits) throw StateError('The disk is full.');
     final stored = await inner.commit(entry);
+    await store.storing[index]?.future;
     committed = true;
     return stored;
   }

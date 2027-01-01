@@ -18,6 +18,7 @@ import '../errors.dart';
 import '../keys.dart';
 import '../logging.dart';
 import '../memory_store.dart';
+import '../resuming.dart';
 import '../slices.dart';
 import '../staged_writer.dart';
 import '../store.dart';
@@ -122,12 +123,11 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
   /// - [maxEntries]: the most entries, or null for no limit.
   /// - [maxUnusedAge]: how long an unused entry is kept (30 days).
   /// - [maxOpenFiles]: how many body files may be open at once (32). A
-  ///   writer that is committed, aborted or kept as a partial body while it
-  ///   waits for a file opens it at once, over the limit, so that the call
-  ///   never waits for the files of other writes; a writer whose body ended
-  ///   goes over it too, by at most [maxOpenFiles] files for all such
-  ///   writers, so that a download ends while reads that stopped keep every
-  ///   file.
+  ///   writer that is committed or aborted while it waits for a file opens
+  ///   it at once, over the limit, so that the call never waits for the files
+  ///   of other writes; a writer whose body ended goes over it too, by at most
+  ///   [maxOpenFiles] files for all such writers, so that a download ends
+  ///   while reads that stopped keep every file.
   /// - [fallbackToMemory]: keep working in memory when the directory cannot be
   ///   used (locked by another instance, not writable), with a warning in the
   ///   log and a call to [onError]. False by default: the operations throw the
@@ -146,14 +146,10 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
   ///   again for a [clear]), works in memory whatever this setting (on
   ///   Android, iOS, macOS and Linux). When it does so, it deletes the
   ///   files it wrote in the directory, by their names, and no other file:
-  ///   those of its entries (of authorized responses too), the bodies of
-  ///   its partial bodies and the temporary files of its writers. A file
-  ///   that cannot be deleted then is logged (a warning), and tried again
-  ///   at each [flush], at a sign-out or a clear of the cache (see
-  ///   [beforeClear]) and when the store closes. The small metadata file
-  ///   of a partial body, whose name is fixed, stays until a store opens
-  ///   the directory again (it holds the URL with its query, the response
-  ///   headers and whether the request was authorized, and no body).
+  ///   those of its entries (of authorized responses too) and the temporary
+  ///   files of its writers. A file that cannot be deleted then is logged (a
+  ///   warning), and tried again at each [flush], at a sign-out or a clear
+  ///   of the cache (see [beforeClear]) and when the store closes.
   /// - [flushDelay]: how long metadata changes may wait before they are written
   ///   (1 second). [flush] writes them at once.
   /// - [onError]: called for errors of background work, such as a failed index
@@ -168,8 +164,7 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
   /// - [cipher]: encrypts what the store writes (none by default). When
   ///   its [StoreCipher.id] differs from the one the directory was written
   ///   with, or the directory was written without one, the store empties
-  ///   it. The byte limit counts the encrypted sizes, and partial bodies
-  ///   of interrupted downloads are not kept.
+  ///   it. The byte limit counts the encrypted sizes.
   DiskStore(
     this.directory, {
     required int maxBytes,
@@ -1401,14 +1396,12 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
         'could not be deleted. No entry names them any more. The store '
         'tries again to delete them when the app calls flush, at a '
         'sign-out, when it closes, and up to 16 at a time at the flushes '
-        'that it starts by itself (not the metadata file of a part). Those '
-        'that are not parts of interrupted downloads and are still there '
-        'are deleted when the store is opened next; while a part is left, '
-        'the next start of the app may continue that download';
-    // Not complete: a part that is left may be continued, for the next
-    // user too; the files that no entry names are not returned, and stay
-    // on the disk until a delete tried again works, at the latest until
-    // the next start.
+        'that it starts by itself (not the metadata file of a part of a '
+        'download). Those that are still there are deleted when the store '
+        'is opened next';
+    // Not complete: the files that no entry names are not returned, and
+    // stay on the disk until a delete tried again works, at the latest
+    // until the next start.
     final error = NetCacheStoreException.incompleteClear(
       message,
       CacheClearScope.all,
@@ -3635,8 +3628,8 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
       await for (final item in Directory(_path('partial')).list()) {
         if (item is! File) continue;
         files.add(item.path);
-        // An encrypting store keeps none (they may be from before).
-        if (cipher != null || !item.path.endsWith('.json')) continue;
+        // Not when this store keeps none (they may be from before).
+        if (!keepsPartialBodies || !item.path.endsWith('.json')) continue;
         try {
           final json = jsonDecode(await item.readAsString()) as Map;
           // A part of a download of an earlier version, whose metadata
@@ -3704,7 +3697,7 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
   }
 
   @override
-  bool get keepsPartialBodies => cipher == null;
+  bool get keepsPartialBodies => continuesDownloads && cipher == null;
 
   @override
   Future<bool> keepPartial(CacheWriter writer, CacheEntry partial) async {
@@ -4401,11 +4394,9 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
   /// removal: this throws as below, once it has done the rest.
   ///
   /// A store that uses its directory tries once more to delete the files
-  /// of the partial bodies that it removed before (by a removal of the
-  /// cache, a [clear], a response that took the place of one, or to make
-  /// room) and could not delete then, whatever [scope] and the requests
-  /// of those partial bodies: while the metadata file of one is left, a
-  /// later run can continue that download, also for another user.
+  /// of the partial bodies that an earlier version kept there and that it
+  /// could not delete when it opened, whatever [scope] and the requests of
+  /// those partial bodies.
   ///
   /// A store whose index file is still of an earlier version, which it
   /// could not write anew when it opened (that file holds the values of
@@ -4833,9 +4824,9 @@ final class DiskStore extends CacheStore implements CloseAwareStore {
             'not end within ${_partsDroppedLimit.inSeconds} s',
     ].join(', and ');
     throw NetCacheStoreException.incompleteClear(
-      'In the disk cache in ${directory.path}, $what: while the metadata '
-      'file of one is left, a later start of the app may continue that '
-      'download',
+      'In the disk cache in ${directory.path}, $what. The store does not '
+      'continue those downloads, and tries again to delete the files at the '
+      'next sign-out or clear, when it closes and when it opens next',
       scope,
     );
   }

@@ -32,6 +32,8 @@ class Harness {
     int memoryMaxBytes = 0,
     bool shared = false,
     ResumeOptions resume = const ResumeOptions(),
+    LogHandler? onLog,
+    LogLevel? logLevel,
   }) {
     cache = NetCache(
       store: store,
@@ -52,7 +54,8 @@ class Harness {
       memoryMaxBytes: memoryMaxBytes,
       shared: shared,
       resume: resume,
-      logLevel: LogLevel.none,
+      logLevel: logLevel ?? (onLog == null ? LogLevel.none : LogLevel.warning),
+      onLog: onLog,
       onError: (error, _) => errors.add(error),
     );
   }

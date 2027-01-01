@@ -2,7 +2,8 @@
 // same_moment_versions_test.dart), in an IndexedDbStore: what a request
 // that started before a sign-out does with the one of the user who signed
 // out does not reach the other; and a 304 for a response read before a
-// 304 of an authorized request marked it does not take the mark off.
+// 304 of an authorized request marked it does not take the mark off. And a
+// response that a 304 confirms is returned with headers of its own.
 @TestOn('browser')
 library;
 
@@ -39,18 +40,23 @@ void main() {
     final cache = world.cache;
     await world.read(user: 'a');
     final before = world.holdNextRevalidation();
-    final first = cache.send(world.request());
+    // It returns nothing of the store after the sign-out.
+    final first = expectLater(
+      world.body(cache.send(world.request())),
+      throwsA(isA<NetCacheCancelledException>()),
+    );
     await before.arrived;
     await cache.clearAuthorized();
     await world.read(policy: CachePolicy.reload);
     final next = cache.send(world.request());
     await pumpEventQueue();
     before.release();
-    await world.body(first);
+    await first;
     final (:user, :bytes) = await world.body(next);
     expect(user, isNull);
     expect(bytes, world.bytes);
     expect(world.revalidations, 2);
+    expect(world.downloads, 2);
   });
 
   for (final cacheControl in ['max-age=600', 'no-cache']) {
@@ -88,6 +94,40 @@ void main() {
     addTearDown(world.cache.close);
     await expectMarkKept(world);
   });
+
+  for (final user in [null, 'a']) {
+    for (final other in ['b', if (user != null) null]) {
+      for (final signsOut in [false, true]) {
+        test(
+          'a response ${user == null ? 'without credentials' : 'of a user'} '
+          'whose 304 comes once one ${other == null ? 'without' : 'of b'} '
+          'took its place '
+          '${signsOut ? 'after a sign-out is not returned' : 'is returned with '
+                    'its own headers'}',
+          () async {
+            final world = SameMoment(
+              store(),
+              memoryMaxBytes: 8 * 29,
+              cacheControl: 'max-age=0',
+            );
+            addTearDown(world.cache.close);
+            await expectOwnHeaders(
+              world,
+              user: user,
+              other: other,
+              signsOut: signsOut,
+              // An IndexedDbStore has all headers of an entry in memory: the
+              // 304 reads none.
+              confirm: (revalidation, read) async {
+                await read();
+                revalidation.release();
+              },
+            );
+          },
+        );
+      }
+    }
+  }
 }
 
 Future<void> _deleteDatabase(String name) {

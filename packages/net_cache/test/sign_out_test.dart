@@ -43,6 +43,7 @@ import 'package:http/testing.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
 import 'held_store.dart';
 
 /// The body of a response, sent a chunk at a time by the test.
@@ -673,15 +674,22 @@ void main() {
       await _settle();
     }
 
-    for (final readerLeaves in [false, true]) {
+    for (final (readerLeaves, keeps) in [
+      (false, true),
+      (true, true),
+      (false, false),
+      (true, false),
+    ]) {
       test('before the lock, when the reader '
           '${readerLeaves ? 'left' : 'got an error'}, the writer is '
-          'discarded before clearAuthorized returns', () async {
+          'discarded before clearAuthorized returns'
+          '${keeps ? '' : ' (the cache keeps no part)'}', () async {
+        if (keeps) continueDownloads();
         open();
         final finishing = hold(store.finishing, 0);
         final discarding = hold(store.aborting, 0);
         await interrupted(readerLeaves: readerLeaves);
-        expect(cache.debugPendingKeys, 1);
+        expect(cache.debugPendingKeys, keeps ? 1 : 0);
         var returned = false;
         final clearing = cache.clearAuthorized().whenComplete(
           () => returned = true,
@@ -703,6 +711,7 @@ void main() {
 
     test('under the lock, it is left to end, and the removal that follows '
         'removes the part', () async {
+      continueDownloads();
       open();
       final keeping = hold(store.keeping, 0);
       await interrupted(readerLeaves: false);
@@ -1278,6 +1287,7 @@ void main() {
 
     test('a part whose writer still finishes its writes when the cache '
         'closes: the close waits for it to be dropped and discarded', () {
+      continueDownloads();
       fakeAsync((async) {
         var ready = false;
         var closed = false;
@@ -1322,6 +1332,31 @@ void main() {
         async.elapse(const Duration(milliseconds: 1));
         expect(closed, isTrue);
         expect(store.openAtClose, isEmpty);
+        expect(store.events, ['close']);
+        expect(errors, isEmpty);
+      });
+    });
+
+    test('a part that the cache does not keep, whose writer still finishes '
+        'its writes: the close waits for its discard', () {
+      fakeAsync((async) {
+        var ready = false;
+        var closed = false;
+        unawaited(arriving().then((_) => ready = true));
+        async.elapse(const Duration(seconds: 1));
+        expect(ready, isTrue);
+        final finishing = hold(store.finishing, 0);
+        unawaited(cache.close().then((_) => closed = true));
+        async.elapse(const Duration(seconds: 2));
+        expect(store.writers.single.abortCalls, 1);
+        expect(closed, isFalse);
+        expect(store.events, isEmpty);
+        store.aborting[0]!.complete();
+        finishing.complete();
+        async.elapse(const Duration(milliseconds: 1));
+        expect(closed, isTrue);
+        expect(store.openAtClose, isEmpty);
+        expect(store.writers.single.kept, isFalse);
         expect(store.events, ['close']);
         expect(errors, isEmpty);
       });

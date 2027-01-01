@@ -91,7 +91,7 @@ dart format --output=none --set-exit-if-changed .
 dart analyze --fatal-infos
 (cd packages/net_cache && dart test && dart test -p chrome && dart test -p chrome -c dart2wasm)
 (cd packages/net_http && flutter test)
-(cd packages/net_image && flutter test && flutter test --platform chrome test/web_cache_test.dart)
+(cd packages/net_image && flutter test && flutter test --platform chrome test/web_cache_test.dart test/readme_sign_out_web_test.dart test/readme_user_images_test.dart)
 (cd packages/net_svg && flutter test && flutter test --platform chrome && flutter test --platform chrome --wasm)
 dart run tool/check_readme_snippets.dart
 dart run tool/build_svg_worker.dart --check
@@ -136,6 +136,19 @@ STRESS_SEEDS=200 STRESS_FIRST_SEED=1000 STRESS_OPS=600 dart test -t stress
 
 The browser test (`test/stress_web_test.dart`) runs fixed seeds. The
 weekly workflow runs many seeds on Linux, macOS and Windows.
+
+### Interrupted downloads
+
+The cache continues no interrupted download and keeps no part of one,
+whatever the store and the `ResumeOptions`: before it would keep, read or
+continue one, it asks `continuesDownloads` in
+`packages/net_cache/lib/src/resuming.dart`, which is false in every app. The
+code that does it stays, with its tests, which turn it on while
+they run, by `debugContinuesDownloads` there
+(`packages/net_cache/test/continue_downloads.dart`). No library exports that
+switch, and it does nothing without assertions (`switches_io_test.dart`).
+The tests of a sign-out run without it, and those about a kept part with it
+too.
 
 ### Random SVG files
 
@@ -238,10 +251,11 @@ would use a response of the user before, with each store),
 `sign_out_file_failures_test.dart` (each kind of file operation that a
 `clearAuthorized` and a `clear` of one `DiskStore` do and that its hooks
 `debugBeforeFileOperation` and `debugBeforeIndexAppend` report, failing
-or waiting; the store holds responses of the user, the part of an
-interrupted download of that user and a response without credentials.
-Other states and calls, such as a write in progress, a compaction of the
-index or a close, do kinds that it has no rows for) and
+or waiting; the store holds responses of the user and a response without
+credentials, and in a second run of the table the part of an interrupted
+download of that user too. Other states and calls, such as a write in
+progress, a compaction of the index or a close, do kinds that it has no rows
+for) and
 `packages/net_image/test/sign_out_rules_test.dart` (the images). A row
 that does not hold yet is skipped with the work that it waits for;
 `--run-skipped` runs those too.
@@ -395,13 +409,27 @@ on. The tables of tests that hold the promise are described in
 | Place and situation | Held by |
 | --- | --- |
 | Stored responses, revalidation, stale answers, lookups and prefetches, with each kind of store; the memory layer before a `DiskStore` and an `IndexedDbStore`; requests that start during the call | `sign_out_rules.dart`, run by `sign_out_rules_test.dart` (`MemoryStore`), `sign_out_rules_io_test.dart` (`DiskStore`) and `sign_out_rules_web_test.dart` (`IndexedDbStore`) |
-| Kept parts of downloads, and `getFile`, with a `DiskStore` | `sign_out_rules_io_test.dart` |
+| Parts of interrupted downloads: none is kept or continued, and those that an earlier version left go | `interrupted_downloads_test.dart`, `interrupted_downloads_io_test.dart` (`DiskStore`) and `interrupted_downloads_web_test.dart` (`IndexedDbStore`) |
+| `getFile`, with a `DiskStore` | `sign_out_rules_io_test.dart` |
 | The next start, also when the app is killed right after the call, with a `DiskStore` and an `IndexedDbStore` | `sign_out_rules_io_test.dart`, `sign_out_rules_web_test.dart` |
 | Downloads in progress: at each step from the request to the commit, nothing of them is stored | `sign_out_test.dart` |
+| An answer that arrives after the call, or right before the store would get it: a response, a refresh in the background, a 304, a response to `HEAD`, a 404 or a 410, however the cache knows that the request is authorized. The file lists where such an answer can go | `sign_out_late_answer_test.dart` |
+| A request that is found to be authorized only later: by the headers of a builder, or by those with which the HTTP client sent it, as its response tells; and a test of the app that throws | `authorized_later_test.dart` |
+| Requests that share a download: none made after the call shares one with a request made before it, whatever it waits for. The file lists each kind of request | `sign_out_shared_fetch_test.dart`, `sign_out_shared_fetch_io_test.dart`, and `packages/net_image/test/sign_out_shared_load_test.dart` for images |
+| A request made before the call that waits for the server to confirm a stored response, for the store, for the app to give its headers or its URL, for a connection or for a retry, whether the cache knows it as an authorized one or not: it returns nothing of the store after the call, and is not sent any more, and neither is one for the rest of a body that was not read for a while. One made after the call goes on, also when several caches or tabs sign out together. A later step of a sign-out in steps (see `clearAuthorizedKeys`), also one that another tab tells, is a call of its own for an authorized one, and leaves the others alone. One place of the package sends requests, and asks first | `request_before_sign_out_test.dart`, `sign_out_steps_test.dart`, `waits_at_sign_out_test.dart`, `sign_out_paused_body_test.dart`, `one_place_that_sends_io_test.dart`, `request_before_sign_out_web_test.dart` (`IndexedDbStore`), and `packages/net_image/test/request_before_sign_out_test.dart` for images |
 | A file operation of the sign-out of a `DiskStore` that fails or waits | `sign_out_file_failures_test.dart`, `sign_out_part_left_test.dart` |
 | A store that cannot remove a response, or whose clear fails | `sign_out_leftovers_test.dart`, `clear_failure_test.dart` |
+| Removals of the same response that overlap | `stored_during_removal_test.dart`, `stored_during_removal_io_test.dart` |
 | A `DiskStore` whose app is killed before the removal is written, once the mark of the sign-out is | `sign_out_marker_test.dart` |
-| Files that `getFile` returned | `get_file_sign_out_test.dart` |
+| Files that `getFile` returned, and a `getFile` that would make its request again, or made it again before the call | `get_file_sign_out_test.dart`, `get_file_again_test.dart` |
+| An app with a cache for each user, with a `DiskStore`, also one that shows images: ids that are no names of a directory, calls that overlap, a close that fails, a directory that cannot be used at first, what other users and an earlier version of the app left, a server that does not confirm the end of a session or does not say who is signed in, a sign-in that fails or whose answer comes late, what the app has noted of its user when it ends, a start without a network, and images that are shown, load, wait, or are confirmed or fetched ahead while another user comes | `readme_per_user_test.dart`, and `packages/net_image/test/readme_sign_out_io_test.dart` for images |
+| A cache that keeps nothing of a user, for the cookies of a browser: users who change at any moment, also while requests are in progress, what an earlier version of the app stored, and a database for each user in tabs of different users | `readme_page_per_user_test.dart`, `readme_page_per_user_web_test.dart` (`IndexedDbStore`), and `packages/net_image/test/readme_sign_out_web_test.dart` for images |
+| An app whose credentials are in another header: an `isAuthorized` that counts it, for both caches of `NetImage` too, and what an earlier version stored without it | `readme_another_header_io_test.dart`, `readme_another_header_web_test.dart`, and `packages/net_image/test/readme_another_header_io_test.dart` for images |
+| The images of a user when the HTTP client adds the credentials, in an app that goes on when the user changes: bytes from that client, shown with `Image.memory` | `packages/net_image/test/readme_user_images_test.dart` |
+| The steps of a sign-out for a client that adds the credentials, with a cache for each user and each kind of store: the requests that wait, those that write at the server too, the files that `getFile` returned, several caches, two sign-outs at the same time, another tab that closes its cache and loads the page again, a late response, and another user without a sign-out before | `readme_sign_out.dart`, run by `readme_sign_out_test.dart`, `readme_sign_out_io_test.dart` and `readme_sign_out_web_test.dart` |
+| An app that ends, or a page that loads again, at any moment of a sign-out; and an app whose call at the start fails, which lets no user sign in until it works | `readme_sign_out_io_test.dart`, `readme_sign_out_web_test.dart`, and `packages/net_image/test/readme_sign_out_io_test.dart` for images |
+| Users whom only a `cacheKey` tells apart, in the forms that the README names | `cache_key_per_user_test.dart` |
+| A shared cache whose HTTP client adds the credentials, with an `isAuthorized` that tells so: the requests that wait end | `shared_client_credentials_test.dart` |
 | Entries that `put` stored with `authorized`, or in place of a marked response | `put_authorized_test.dart` |
 | Other caches and tabs with the same storage, once they learn of the call | `cleared_elsewhere_test.dart`, `indexed_db_tabs_test.dart` |
 | URLs of the media proxy | `proxy_test.dart`, group `a sign-out` |

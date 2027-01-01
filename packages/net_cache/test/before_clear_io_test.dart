@@ -13,9 +13,11 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
+import 'package:net_cache/src/resuming.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
 import 'helpers.dart';
 
 const _cacheable = {'cache-control': 'max-age=60'};
@@ -260,9 +262,10 @@ void main() {
       expect(await nextRunFinds(), isEmpty);
     });
 
-    test(
-      'deletes the parts of interrupted downloads of earlier runs',
-      () async {
+    for (final ofEarlier in [false, true]) {
+      test('deletes the parts of interrupted downloads of earlier runs'
+          '${ofEarlier ? ' of an earlier version' : ''}', () async {
+        continueDownloads();
         final first = store(fallbackToMemory: false);
         final time = DateTime.utc(2026);
         final partial = CacheEntry(
@@ -282,8 +285,10 @@ void main() {
         writer.add([1, 2, 3]);
         expect(await first.keepPartial(writer, partial), isTrue);
         await first.close();
+        expect(Directory(inDir('partial')).listSync(), hasLength(2));
+        if (ofEarlier) debugContinuesDownloads = false;
         final other = await holder();
-        expect(await other.partialBodies(), hasLength(1));
+        expect(await other.partialBodies(), hasLength(ofEarlier ? 0 : 1));
         final s = store(errors: []);
         final h = Harness(store: s);
         addTearDown(h.close);
@@ -296,8 +301,8 @@ void main() {
         addTearDown(next.close);
         expect(await next.partialBodies(), isEmpty);
         expect(Directory(inDir('partial')).listSync(), isEmpty);
-      },
-    );
+      });
+    }
 
     test('tells an index file that cannot be deleted, and deletes the bodies '
         'all the same', () async {

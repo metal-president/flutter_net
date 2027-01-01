@@ -17,6 +17,8 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 final _time = DateTime.utc(2026);
 
 /// The part of an interrupted download of [id]: 3 of 10 bytes.
@@ -542,6 +544,7 @@ void main() {
     });
 
     test('the parts are taken, and a damaged one deleted', () async {
+      continueDownloads();
       final damaged = await earlierRunWithParts();
       final s = store(fallbackToMemory: false);
       addTearDown(s.close);

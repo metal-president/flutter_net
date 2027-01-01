@@ -139,6 +139,7 @@ void main() {
   late NetCache cache;
   late String token;
   late List<String?> sent;
+  late FakeNetwork network;
 
   setUp(() {
     NetImageRegistry.takeAuthorized();
@@ -146,7 +147,7 @@ void main() {
     store = _Shared();
     token = 'Bearer a';
     sent = [];
-    final network = FakeNetwork(
+    network = FakeNetwork(
       fallback: (request) {
         final user = request.headers['authorization'];
         sent.add(user);
@@ -654,6 +655,52 @@ void main() {
       expect(sentFirst, contains('Bearer a'));
       expect(_widths(tester), [16, 4]);
       expect(sent, contains('Bearer b'));
+    });
+  }
+
+  for (final (name, signOut) in <(String, void Function(_Shared, NetCache))>[
+    (
+      'another tab signs out',
+      (store, _) => store.elsewhere.add(CacheClearScope.authorized),
+    ),
+    (
+      'the app calls clearAuthorized of the cache',
+      (_, cache) => unawaited(cache.clearAuthorized()),
+    ),
+  ]) {
+    testWidgets('a shared cache, when $name: an image that is shown after it '
+        'is the one of the next user', (tester) async {
+      final sharedStore = _Shared();
+      addTearDown(sharedStore.elsewhere.close);
+      final shared = NetCache(
+        store: sharedStore,
+        shared: true,
+        client: network,
+        retry: RetryOptions.none,
+        logLevel: LogLevel.none,
+      );
+      addTearDown(shared.close);
+      Widget image(String user) => _app([
+        NetImage(
+          _url,
+          key: ValueKey(user),
+          cache: shared,
+          headersBuilder: () async => {'authorization': user},
+        ),
+      ]);
+      await tester.pumpWidget(image('Bearer a'));
+      await _load(tester);
+      await tester.pumpAndSettle();
+      expect(_widths(tester), [8]);
+      await tester.pumpWidget(_app([]));
+      signOut(sharedStore, shared);
+      await afterRemoval(tester);
+      expect(PaintingBinding.instance.imageCache.currentSize, 0);
+      await tester.pumpWidget(image('Bearer b'));
+      await _load(tester);
+      await tester.pumpAndSettle();
+      expect(_widths(tester), [16]);
+      expect(sent, ['Bearer a', 'Bearer b']);
     });
   }
 

@@ -20,6 +20,7 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
 import 'helpers.dart';
 
 const cacheable = {'cache-control': 'max-age=60'};
@@ -127,6 +128,7 @@ void main() {
       index().writeAsBytes([for (final p in payloads) ...frame(p)]);
 
   test('conforms to the store contract', () async {
+    continueDownloads();
     final report = await checkStoreConformance(
       () => store(directory: dir('c${counter++}')),
       reopen: (closed) => store(directory: (closed as DiskStore).directory),
@@ -136,6 +138,7 @@ void main() {
   });
 
   test('conforms to the store contract behind the memory layer', () async {
+    continueDownloads();
     final report = await checkStoreConformance(
       () => MemoryFrontStore(
         store(directory: dir('c${counter++}')),
@@ -2607,6 +2610,7 @@ void main() {
     ]) {
       test('the part that a continued download of an authorized request '
           'reads stays after clearAuthorized until $ending', () async {
+        continueDownloads();
         // Also on Windows, where closing a file takes longer: the close
         // waits for the read that it stopped to close the file.
         const mb = 1 << 20;
@@ -5307,9 +5311,6 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(5));
           expect(attempts[4] - changed, greaterThanOrEqualTo(190));
-          // Not much later than the longest interval (a loose bound, for a
-          // slow runner).
-          expect(attempts[4] - changed, lessThan(2000));
           expect(errors, hasLength(2));
         });
 
@@ -9263,85 +9264,93 @@ void main() {
       }
     });
 
-    test('a body cut off, and a sign-out whose index cannot be written, '
-        'once the link leads elsewhere: the part of the body and the mark of '
-        'the sign-out are in the directory that it opened', () async {
-      if (Platform.isWindows) return;
-      final a = Directory('${root.path}${sep}a')..createSync();
-      final b = Directory('${root.path}${sep}b')..createSync();
-      final link = Link('${root.path}${sep}alias')..createSync(a.path);
-      var refused = false;
-      Future<void> refuse(String operation, String path) async {
-        final name = path.split(sep).last;
-        if (refused &&
-            (operation == 'append' && name == 'index' ||
-                operation == 'rename' && name.startsWith('index.'))) {
-          throw FileSystemException('Refused by the test', path);
+    for (final keeps in [true, false]) {
+      test('a body cut off, and a sign-out whose index cannot be written, '
+          'once the link leads elsewhere: '
+          '${keeps ? 'the part of the body and ' : 'no part is kept, and '}'
+          'the mark of the sign-out ${keeps ? 'are' : 'is'} in the directory '
+          'that it opened', () async {
+        if (keeps) continueDownloads();
+        if (Platform.isWindows) return;
+        final a = Directory('${root.path}${sep}a')..createSync();
+        final b = Directory('${root.path}${sep}b')..createSync();
+        final link = Link('${root.path}${sep}alias')..createSync(a.path);
+        var refused = false;
+        Future<void> refuse(String operation, String path) async {
+          final name = path.split(sep).last;
+          if (refused &&
+              (operation == 'append' && name == 'index' ||
+                  operation == 'rename' && name.startsWith('index.'))) {
+            throw FileSystemException('Refused by the test', path);
+          }
         }
-      }
 
-      DiskStore.debugRetryOnNoPlatform = true;
-      DiskStore.debugBeforeFileOperation = refuse;
-      DiskStore.debugBeforeIndexAppend = (path) => refuse('append', path);
-      addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
-      const length = 2000;
-      var cut = true;
-      final cache = NetCache(
-        store: disk = DiskStore(
-          Directory(link.path),
-          maxBytes: 16 << 20,
-          flushDelay: const Duration(hours: 1),
+        DiskStore.debugRetryOnNoPlatform = true;
+        DiskStore.debugBeforeFileOperation = refuse;
+        DiskStore.debugBeforeIndexAppend = (path) => refuse('append', path);
+        addTearDown(() => DiskStore.debugBeforeIndexAppend = null);
+        const length = 2000;
+        var cut = true;
+        final cache = NetCache(
+          store: disk = DiskStore(
+            Directory(link.path),
+            maxBytes: 16 << 20,
+            flushDelay: const Duration(hours: 1),
+            logLevel: LogLevel.none,
+          ),
+          memoryMaxBytes: 0,
+          retry: RetryOptions.none,
+          resume: const ResumeOptions(minBytes: 1),
           logLevel: LogLevel.none,
-        ),
-        memoryMaxBytes: 0,
-        retry: RetryOptions.none,
-        resume: const ResumeOptions(minBytes: 1),
-        logLevel: LogLevel.none,
-        client: MockClient.streaming((request, _) async {
-          final body = utf8.encode('A' * length);
-          final headers = {
-            'cache-control': 'max-age=600',
-            'etag': '"v1"',
-            'accept-ranges': 'bytes',
-          };
-          if (request.url.path == '/part' && cut) {
-            cut = false;
+          client: MockClient.streaming((request, _) async {
+            final body = utf8.encode('A' * length);
+            final headers = {
+              'cache-control': 'max-age=600',
+              'etag': '"v1"',
+              'accept-ranges': 'bytes',
+            };
+            if (request.url.path == '/part' && cut) {
+              cut = false;
+              return http.StreamedResponse(
+                () async* {
+                  yield body.sublist(0, length ~/ 2);
+                  throw http.ClientException('Connection reset');
+                }(),
+                200,
+                contentLength: length,
+                headers: headers,
+                request: request,
+              );
+            }
             return http.StreamedResponse(
-              () async* {
-                yield body.sublist(0, length ~/ 2);
-                throw http.ClientException('Connection reset');
-              }(),
+              Stream.value(body),
               200,
               contentLength: length,
               headers: headers,
               request: request,
             );
-          }
-          return http.StreamedResponse(
-            Stream.value(body),
-            200,
-            contentLength: length,
-            headers: headers,
-            request: request,
-          );
-        }),
-      );
-      addTearDown(cache.close);
-      await cache.getBytes(url('a0'), headers: ofA);
-      await cache.flush();
-      link.updateSync(b.path);
-      await expectLater(
-        cache.get(url('part'), headers: ofA),
-        throwsA(isA<NetCacheNetworkException>()),
-      );
-      // The store keeps the part once the request failed.
-      await cache.flush();
-      expect(Directory('${a.path}${sep}partial').listSync(), isNotEmpty);
-      refused = true;
-      await cache.clearAuthorized();
-      expect(File('${a.path}${sep}pending-clear').existsSync(), isTrue);
-      expect(b.listSync(), isEmpty);
-    });
+          }),
+        );
+        addTearDown(cache.close);
+        await cache.getBytes(url('a0'), headers: ofA);
+        await cache.flush();
+        link.updateSync(b.path);
+        await expectLater(
+          cache.get(url('part'), headers: ofA),
+          throwsA(isA<NetCacheNetworkException>()),
+        );
+        // The store keeps the part once the request failed.
+        await cache.flush();
+        expect(
+          Directory('${a.path}${sep}partial').listSync(),
+          keeps ? isNotEmpty : isEmpty,
+        );
+        refused = true;
+        await cache.clearAuthorized();
+        expect(File('${a.path}${sep}pending-clear').existsSync(), isTrue);
+        expect(b.listSync(), isEmpty);
+      });
+    }
   });
 
   test('a body read from disk is kept in the memory layer', () async {

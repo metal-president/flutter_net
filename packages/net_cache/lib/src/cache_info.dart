@@ -94,8 +94,9 @@ enum NotStoredReason {
   /// `Cookie` header) and `storeAuthorizedResponses` is
   /// `AuthorizedStorage.none`, or, in a shared cache, the response has
   /// none of `public`, `s-maxage` and `must-revalidate`. Also when the
-  /// user signed out (`NetCache.clearAuthorized`, or `NetCache.clear`)
-  /// after the request was sent and before its response arrived. For
+  /// user signed out (`NetCache.clearAuthorized`, `NetCache.clear`, or
+  /// `NetCache.removeWhere` with `forSignOut` and a test that matches it)
+  /// after the request was made and before its response arrived. For
   /// `NetCache.put` and `NetCache.putStream`: an entry with the mark of an
   /// authorized request, in the same cases, and an entry that a removal for
   /// a sign-out (`NetCache.removeWhere` with `forSignOut`) called after the
@@ -256,10 +257,10 @@ final class CacheInfo {
   /// sign-out called after the put is for).
   final NotStoredReason? notStoredReason;
 
-  /// For a download that continues an interrupted one (see
-  /// `ResumeOptions`), how many bytes of the body were received before:
-  /// they come from the store and only the rest from the network. Null
-  /// otherwise.
+  /// For a download that continues an interrupted one, how many bytes of
+  /// the body were received before: they come from the store and only the
+  /// rest from the network. Null in this version, in which every download
+  /// starts from the beginning (see `ResumeOptions`).
   final int? resumedFrom;
 
   /// Whether the response is fresh now.
@@ -307,7 +308,8 @@ enum CacheClearScope {
   all,
 
   /// The entries stored from authorized requests
-  /// (`NetCache.clearAuthorized`).
+  /// (`NetCache.clearAuthorized`). None in a cache with `shared`: the change
+  /// tells that the user signed out.
   authorized,
 }
 

@@ -11,6 +11,8 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 void main() {
   late Directory root;
   late Directory directory;
@@ -18,6 +20,7 @@ void main() {
   late bool renameRefused;
 
   setUp(() {
+    continueDownloads();
     // Resolved, as a DiskStore takes it for the paths of its files (on
     // macOS the temporary directory is behind a link).
     root = Directory(

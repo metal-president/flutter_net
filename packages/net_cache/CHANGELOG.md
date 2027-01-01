@@ -1,3 +1,128 @@
+## 0.2.2
+
+This version fixes cases in which a removal left something behind: move to
+this version.
+
+### Signing out ends the requests that wait
+
+- A request that only reads and was made before `clearAuthorized`, `clear` or a
+  `removeWhere` with `forSignOut` ends with a `NetCacheCancelledException` when
+  it still waits at the call, whether it is an authorized one or not: also one
+  for a public file. Make it again: it gets its response.
+- **On a server** (a cache with `shared: true`), `clear` now ends the
+  authorized requests that wait at the call in the same way: catch the
+  exception, or make them again. To free room only, call
+  `removeWhere((_) => true)` in place of `clear`: the requests in progress
+  go on.
+- So an image of `net_image` that is loading at a sign-out, also at one in
+  another tab, can show its error. An app that stays on the same screen waits
+  for `NetImage.clearAuthorized()` (or `NetImage.clearAll()`), and then gives the
+  screen another `key`: every image on it loads again.
+
+  ```dart
+  // The images are below a KeyedSubtree(key: _images, child: ...).
+  await NetImage.clearAuthorized();
+  if (!mounted) return;
+  setState(() => _images = UniqueKey());
+  ```
+
+  `NetImage.retryAll()` in place of the new key loads only the images again that
+  show their error by then: one that waited for a connection or a retry gets its
+  error when its turn comes, which can be 30 seconds or more after the call.
+- A large body that was requested before the call can end so too when the app,
+  or a player, stops reading it for 2 seconds or more, before the call or after
+  it, and then reads on, also that of a public file or video: the cache can have
+  given up its connection, and no longer asks for the rest. Request it again.
+- What a request can wait for: the store, its `headersBuilder` or `resolveUrl`,
+  a connection, a retry, the body of another request for the same response, the
+  server that confirms its stored response (also when that answers with an error
+  such as a 503), or, for a `getFile`, the store that writes its body.
+  `prefetch` returns false then, and a `NetCacheProxy` answers with a 502. An
+  app that does not wait for the call ends a request that it made right before
+  it: `cache.get(url)`, then `cache.clearAuthorized()`.
+- What goes on: what the server itself answers to a request that was sent
+  before the call and waits for none of these, a request that writes at the
+  server (such as a `PUT`), every request in a `shared` cache but an authorized
+  one, and a request made after the call, whether the app waits for the call or
+  not, but for these two.
+- Wait for `NetImage.clearAuthorized()` and `NetImage.clearAll()` before the
+  authorized requests of the next user start:
+
+  ```dart
+  await NetImage.clearAuthorized();
+  // Then the requests of the next user:
+  final profile = await cache.get(profileUrl, headers: headersOfNextUser);
+  ```
+
+  Such a call signs out in steps, and each step ends the authorized requests
+  that wait by then, also one made since the call. When one ends so, make it
+  again. A public request can end so too, when an image is first loaded through
+  its cache while the call runs.
+- On the web, an authorized request made in the 2 seconds after a sign-out in
+  another tab, or of another `NetCache` of the page on the same database, can
+  end in the same way. So can any request made before this tab learnt of that
+  sign-out (while it opens, for example), or later, when that tab takes longer
+  for it: make it again.
+- For a button that empties the cache, use `removeWhere((_) => true)` in place
+  of `clear`: the requests in progress go on. Call a `getFile` again that ends
+  with a `NetCacheStoreException` then: its body was removed before its file was
+  ready.
+
+### Changes
+
+- Interrupted downloads start from the beginning in this version.
+  `ResumeOptions` stays, and has no effect: the cache keeps no part of a
+  download, and the parts that an earlier version kept are deleted.
+- `clearAuthorized` and `removeWhere` can also remove a response that is
+  stored while they run: the next request downloads it again, and one that
+  `put` stored has to be put again.
+- After a `clearAuthorized`, a `clear`, or a `removeWhere` with
+  `forSignOut`, a request goes to the server also while one for the same
+  response that was made before is in progress, and the response of an
+  authorized one that was in progress is not stored (with `forSignOut`:
+  when the call is for it). A `shared` cache marks no response, and stores
+  such a one as before.
+- In a `shared` cache, `clearAuthorized` still removes nothing, but there too,
+  a request made after it goes to the server while one that was made before is
+  in progress, an authorized request that waits ends with a
+  `NetCacheCancelledException`, as at a `clear`, and `updates` get a `cleared`
+  change. (A `getFile` whose body is arriving still returns its file.) On the
+  web, the other tabs learn of the call too.
+- A request for which `isAuthorized` told true once stays an authorized
+  request, also when `isAuthorized` tells otherwise by the time its
+  response arrives. A request for which it throws is an authorized one: the
+  type of the error goes to the log, and the error no longer to the caller.
+- `isAuthorized` is asked more often: when the request is made (also for one
+  that is answered from the store), when its headers are built, and when its
+  response arrives; each time with the names of the headers as they were
+  given, and, while it does not tell true, in lower case (`x-api-key`) and
+  with capitals (`X-Api-Key`). Compare the names with `containsKey` or
+  `toLowerCase()`.
+- It is also asked with the headers of the request that the response names
+  (`response.request`), to which an HTTP client can add credentials (a
+  `RetryClient` that signs in again after a 401, for example). So a response
+  that was stored can now be marked for `clearAuthorized`, or not be stored
+  at all, also without an `isAuthorized` of your own: with
+  `AuthorizedStorage.none`, and in a `shared` cache without `public`,
+  `s-maxage` or `must-revalidate`. To store it, use
+  `AuthorizedStorage.memoryOnly` (it is then kept in memory alone, and no
+  longer there at the next start of the app) or `store` (`clearAuthorized`
+  then removes it), or let the server of a `shared` cache send one of these.
+  When these credentials are those of the app, the same for every user, pass
+  an `isAuthorized` that tells false for them.
+- A response in a `DiskStore` that the server confirms with a 304 keeps its own
+  headers.
+- A response whose stored headers cannot be read when the server confirms it
+  with a 304 is no longer stored again without them.
+- The README lists what an app does at a sign-out. When the HTTP client or the
+  browser adds the credentials (cookies, for example), it says to keep what
+  differs by user out of the cache. It also says to sign out once more when the
+  app starts and no user is signed in; what to do when another user signs in
+  without a sign-out before, when a sign-out fails, and in the other tabs on the
+  web; and shows a `cacheKey` for each user: see Signing out.
+- The README and the API documentation say for which requests `headersBuilder`
+  is called: a `GET`, and a `POST` with `cachePost`.
+
 ## 0.2.1
 
 This version fixes more cases in which what a user who had signed out

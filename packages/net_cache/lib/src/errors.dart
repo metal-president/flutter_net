@@ -62,7 +62,10 @@ final class NetCacheTimeoutException extends ClientException
       'NetCacheTimeoutException: $message${uri != null ? ', uri=$uri' : ''}';
 }
 
-/// The request was cancelled by its abort trigger, or the cache was closed.
+/// The request was cancelled by its abort trigger, the cache was closed, or
+/// the user signed out while the request was in progress (see
+/// `NetCache.clearAuthorized`, `NetCache.clear`, and `NetCache.removeWhere`
+/// with `forSignOut`).
 final class NetCacheCancelledException extends RequestAbortedException
     implements NetCacheException {
   /// Creates a cancellation error.

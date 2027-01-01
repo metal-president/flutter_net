@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/memory_front.dart';
+import 'package:net_cache/src/store.dart' show SignOutTellingStore;
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
@@ -34,6 +35,9 @@ final class _Shared extends CacheStore {
 
   /// Whether listing throws.
   var refuseListing = false;
+
+  /// Whether emptying it throws.
+  var refuseClear = false;
 
   @override
   Future<List<String>> findIds(bool Function(EntrySummary entry) test) {
@@ -75,6 +79,7 @@ final class _Shared extends CacheStore {
   @override
   Future<void> clear() async {
     events.add('clear');
+    if (refuseClear) throw StateError('refused');
     await inner.clear();
   }
 
@@ -98,6 +103,18 @@ final class _Shared extends CacheStore {
 
   @override
   Future<void> close() => inner.close();
+}
+
+/// One that can tell the other store of a sign-out alone.
+final class _Telling extends _Shared implements SignOutTellingStore {
+  /// Whether it throws.
+  var refuse = false;
+
+  @override
+  Future<void> tellSignOut() async {
+    events.add('tellSignOut');
+    if (refuse) throw StateError('refused');
+  }
 }
 
 void main() {
@@ -265,9 +282,18 @@ void main() {
     changes.clear();
     store.elsewhere.add(CacheClearScope.authorized);
     await settle();
-    expect(changes, isEmpty);
+    // What keeps something of its own, such as decoded images, hears of it.
+    expect(changes.map((c) => (c.key, c.type, c.scope)), [
+      (null, CacheChangeType.cleared, CacheClearScope.authorized),
+    ]);
+    changes.clear();
     expect(store.events, isEmpty);
     expect(await stored(cache, _open), 'of anyone');
+    expect(await cache.clearAuthorized(), 0);
+    expect(changes.map((c) => (c.key, c.type, c.scope)), [
+      (null, CacheChangeType.cleared, CacheClearScope.authorized),
+    ]);
+    changes.clear();
     store.elsewhere.add(CacheClearScope.all);
     await settle();
     expect(await stored(cache, _open), isNull);
@@ -441,6 +467,256 @@ void main() {
     expect(changes, isEmpty);
     expect(store.events, isEmpty);
     expect(errors, isEmpty);
+  });
+
+  for (final memory in [0, 1 << 20]) {
+    final layer = memory == 0 ? 'without' : 'with';
+
+    test('$layer a memory layer: a sign-out of a shared cache only tells the '
+        'other stores, once', () async {
+      store = _Telling();
+      final cache = open(memoryMaxBytes: memory, shared: true);
+      expect((await cache.get(_open)).body, 'of anyone');
+      await cache.flush();
+      store.events.clear();
+      expect(await cache.clearAuthorized(), 0);
+      expect(store.events, ['tellSignOut']);
+      expect(await stored(cache, _open), 'of anyone');
+      expect(errors, isEmpty);
+    });
+
+    test('$layer a memory layer: one that is not shared tells them as it '
+        'prepares its removal', () async {
+      store = _Telling();
+      final cache = open(memoryMaxBytes: memory);
+      await storeBoth(cache);
+      expect(await cache.clearAuthorized(), 1);
+      expect(store.events, contains('beforeClear authorized'));
+      expect(store.events, isNot(contains('tellSignOut')));
+      expect(errors, isEmpty);
+    });
+  }
+
+  for (final shared in [true, false]) {
+    for (final (memory, storage) in [
+      (0, AuthorizedStorage.store),
+      (1 << 20, AuthorizedStorage.store),
+      (0, AuthorizedStorage.memoryOnly),
+      (1 << 20, AuthorizedStorage.memoryOnly),
+    ]) {
+      test('a cache that is told of a sign-out tells nobody again (shared: '
+          '$shared, $storage, $memory bytes in memory)', () async {
+        store = _Telling();
+        final cache = open(
+          memoryMaxBytes: memory,
+          storage: storage,
+          shared: shared,
+        );
+        await cache.get(_mine, headers: _a);
+        await cache.get(_open);
+        await cache.flush();
+        store.events.clear();
+        store.elsewhere.add(CacheClearScope.authorized);
+        await settle();
+        expect(cache.signOuts, 1);
+        expect(store.events, everyElement('remove'));
+        expect(await stored(cache, _mine), isNull);
+        expect(await stored(cache, _open), 'of anyone');
+        expect(errors, isEmpty);
+      });
+
+      test('a sign-out reaches the store under every layer (shared: '
+          '$shared, $storage, $memory bytes in memory)', () async {
+        store = _Telling();
+        final cache = open(
+          memoryMaxBytes: memory,
+          storage: storage,
+          shared: shared,
+        );
+        await cache.get(_open);
+        await cache.flush();
+        store.events.clear();
+        await cache.clearAuthorized();
+        expect(
+          store.events.where(
+            (e) => e == 'tellSignOut' || e.startsWith('beforeClear'),
+          ),
+          [if (shared) 'tellSignOut' else 'beforeClear authorized'],
+        );
+      });
+    }
+  }
+
+  group('the updates of a shared cache receive one change for a sign-out', () {
+    const authorized = CacheClearScope.authorized;
+    const all = CacheClearScope.all;
+
+    List<CacheClearScope?> cleared() => [
+      for (final change in changes)
+        if (change.type == CacheChangeType.cleared) change.scope,
+    ];
+
+    /// As a layer that keeps data of its own by key signs out.
+    Future<void> steps(NetCache cache, {required bool all}) async {
+      try {
+        if (all) await cache.clear();
+      } on Object {
+        // The test looks at what was told.
+      }
+      final keys = await cache.clearAuthorizedKeys();
+      await cache.removeWhere(
+        (entry) => keys.contains(entry.key),
+        forSignOut: true,
+      );
+    }
+
+    for (final (how, signOut, scopes, told) in [
+      ('clearAuthorized', (NetCache c) => c.clearAuthorized(), [authorized], 1),
+      (
+        'clearAuthorizedKeys',
+        (NetCache c) => c.clearAuthorizedKeys(),
+        [authorized],
+        1,
+      ),
+      ('clear', (NetCache c) => c.clear(), [all], 0),
+      ('steps', (NetCache c) => steps(c, all: false), [authorized], 1),
+      ('steps after a clear', (NetCache c) => steps(c, all: true), [all], 0),
+      (
+        'two calls at once',
+        (NetCache c) => [c.clearAuthorized(), c.clearAuthorized()].wait,
+        [authorized, authorized],
+        2,
+      ),
+      (
+        'one call after another',
+        (NetCache c) => c.clear().then((_) => c.clearAuthorized()),
+        [all, authorized],
+        1,
+      ),
+    ]) {
+      test('here: $how', () async {
+        store = _Telling();
+        final cache = open(shared: true);
+        await cache.get(_open);
+        await cache.flush();
+        changes.clear();
+        store.events.clear();
+        await signOut(cache);
+        await settle();
+        expect(cleared(), scopes);
+        // The other stores: the clear of a store tells them itself.
+        expect(store.events.where((e) => e == 'tellSignOut'), hasLength(told));
+      });
+    }
+
+    for (final (how, signOut) in [
+      ('clear', (NetCache c) => c.clear().catchError((Object _) {})),
+      ('steps', (NetCache c) => steps(c, all: true)),
+    ]) {
+      test('here: $how, when the store cannot be emptied', () async {
+        store = _Telling()..refuseClear = true;
+        final cache = open(shared: true);
+        await signOut(cache);
+        await settle();
+        expect(cleared(), [authorized]);
+        expect(errors, [isA<NetCacheStoreException>()]);
+      });
+    }
+
+    for (final (told, scopes) in [
+      ([authorized], [authorized]),
+      ([all], [all]),
+      // The steps of one sign-out elsewhere.
+      ([all, authorized], [all]),
+      // And the next one.
+      ([all, authorized, authorized], [all, authorized]),
+      ([authorized, authorized], [authorized, authorized]),
+      ([all, all], [all, all]),
+    ]) {
+      test(
+        'elsewhere: ${told.map((scope) => scope.name).join(', ')}',
+        () async {
+          final cache = open(shared: true);
+          await cache.get(_open);
+          await cache.flush();
+          changes.clear();
+          for (final scope in told) {
+            store.elsewhere.add(scope);
+            await settle();
+          }
+          expect(cleared(), scopes);
+        },
+      );
+    }
+
+    test('elsewhere: a step that comes while the clear before it still '
+        'removes', () async {
+      final cache = open(shared: true);
+      await cache.get(_open);
+      await cache.flush();
+      changes.clear();
+      final removing = store.holdRemovals = Completer<void>();
+      store.elsewhere
+        ..add(all)
+        ..add(authorized);
+      await settle();
+      expect(cleared(), isEmpty);
+      store.holdRemovals = null;
+      removing.complete();
+      await settle();
+      expect(cleared(), [all]);
+    });
+
+    test('elsewhere: some time after a clear, it is another one', () async {
+      final within = NetCache.debugSameSignOutWithin;
+      addTearDown(() => NetCache.debugSameSignOutWithin = within);
+      NetCache.debugSameSignOutWithin = Duration.zero;
+      open(shared: true);
+      store.elsewhere.add(all);
+      await settle();
+      store.elsewhere.add(authorized);
+      await settle();
+      expect(cleared(), [all, authorized]);
+    });
+
+    test(
+      'elsewhere: after a clear and a sign-out here, it is another one',
+      () async {
+        final cache = open(shared: true);
+        store.elsewhere.add(all);
+        await settle();
+        await cache.clearAuthorized();
+        store.elsewhere.add(authorized);
+        await settle();
+        expect(cleared(), [all, authorized, authorized]);
+      },
+    );
+  });
+
+  test('a sign-out of a shared cache whose store cannot tell a sign-out '
+      'alone (one of the app\'s own) asks nothing of the store', () async {
+    for (final memory in [0, 1 << 20]) {
+      store = _Shared();
+      final cache = open(memoryMaxBytes: memory, shared: true);
+      await cache.get(_open);
+      await cache.flush();
+      store.events.clear();
+      expect(await cache.clearAuthorized(), 0);
+      expect(await cache.clearAuthorizedKeys(), isEmpty);
+      expect(cache.signOuts, 2);
+      expect(store.events, isEmpty);
+      expect(await stored(cache, _open), 'of anyone');
+      expect(errors, isEmpty);
+    }
+  });
+
+  test('a sign-out of a shared cache that the store cannot tell is one all the '
+      'same, and the error goes to onError', () async {
+    store = _Telling()..refuse = true;
+    final cache = open(shared: true);
+    expect(await cache.clearAuthorized(), 0);
+    expect(cache.signOuts, 1);
+    expect(errors, [isA<NetCacheStoreException>()]);
   });
 
   group('MemoryFrontStore', () {

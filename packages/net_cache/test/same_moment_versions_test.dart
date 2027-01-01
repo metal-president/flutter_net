@@ -26,9 +26,13 @@ void main() {
       () async {
         final cache = world.cache;
         await world.read(user: 'a');
-        // A request without credentials revalidates the response of a.
+        // A request without credentials revalidates the response of a. It
+        // returns nothing of the store after the sign-out.
         final before = world.holdNextRevalidation();
-        final first = cache.send(world.request());
+        final first = expectLater(
+          world.body(cache.send(world.request())),
+          throwsA(isA<NetCacheCancelledException>()),
+        );
         await before.arrived;
         await cache.clearAuthorized();
         // A response without credentials, at the same moment, with the
@@ -37,12 +41,13 @@ void main() {
         final next = cache.send(world.request());
         await pumpEventQueue();
         before.release();
-        await world.body(first);
+        await first;
         final (:user, :bytes) = await world.body(next);
         expect(user, isNull);
         expect(bytes, world.bytes);
         // Its own.
         expect(world.revalidations, 2);
+        expect(world.downloads, 2);
       },
     );
 
@@ -50,14 +55,18 @@ void main() {
       final cache = world.cache;
       await world.read(user: 'a');
       final before = world.holdNextRevalidation();
-      final first = cache.send(world.request());
+      // Made before the sign-out, it does not get that response.
+      final first = expectLater(
+        world.body(cache.send(world.request())),
+        throwsA(isA<NetCacheCancelledException>()),
+      );
       await before.arrived;
       await cache.clearAuthorized();
       await world.read(user: 'b', policy: CachePolicy.reload);
       final next = cache.send(world.request());
       await pumpEventQueue();
       before.release();
-      await world.body(first);
+      await first;
       expect((await world.body(next)).user, 'b');
       expect(world.revalidations, 2);
     });
