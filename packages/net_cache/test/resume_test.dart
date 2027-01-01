@@ -13,6 +13,7 @@ import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 import 'package:net_cache/src/body_digest.dart';
 
+import 'continue_downloads.dart';
 import 'helpers.dart';
 
 /// 1 MB with a pattern, so that misplaced bytes show.
@@ -23,6 +24,8 @@ final whole = Uint8List.fromList([
 const kept = 600 * 1024;
 
 void main() {
+  setUp(continueDownloads);
+
   late Directory root;
   late Harness h;
 
@@ -1074,7 +1077,7 @@ void main() {
       await h.get(path: used);
       h.clock.advance(const Duration(seconds: 2));
       await interruptOnce();
-      expect(await h.cache.store.totalBytes(), 1200 * 1024);
+      expect(await h.cache.totalBytes(), 1200 * 1024);
       // 400 KB more: over the limit by 64 KB, so only the expired entry
       // goes.
       h.respond(

@@ -13,6 +13,8 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/proxy.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 /// 2 MB with a pattern, so that misplaced bytes show.
 final media = Uint8List.fromList([
   for (var i = 0; i < 2 * 1024 * 1024; i++) (i * 7 + i ~/ 256) & 255,
@@ -372,7 +374,38 @@ void main() {
   });
 
   group('disconnects', () {
+    test('cancel the fetch, which starts from the beginning', () async {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        proxy.port,
+      );
+      final url = movie();
+      socket.write(
+        'GET ${url.path} HTTP/1.1\r\nHost: 127.0.0.1\r\n'
+        'Range: bytes=0-\r\n\r\n',
+      );
+      var received = 0;
+      final enough = Completer<void>();
+      final subscription = socket.listen((data) {
+        received += data.length;
+        if (received > 900 * 1024 && !enough.isCompleted) enough.complete();
+      });
+      await enough.future;
+      await subscription.cancel();
+      socket.destroy();
+
+      final (response, body) = await fetch(url, range: 'bytes=0-');
+      expect(response.statusCode, 206);
+      expect(body, media);
+      for (final request in origin.requests) {
+        expect(request.headers.value('range'), anyOf(isNull, 'bytes=0-'));
+        expect(request.headers.value('if-range'), isNull);
+      }
+      expect(logs, isNot(contains(startsWith('Kept'))));
+    });
+
     test('cancel the fetch, which continues where it stopped', () async {
+      continueDownloads();
       final socket = await Socket.connect(
         InternetAddress.loopbackIPv4,
         proxy.port,
@@ -1142,15 +1175,17 @@ void main() {
 
     test('the cache takes a request that it is given right before a '
         'sign-out, with no wait between, for one of the user who signs '
-        'out: nothing of it is stored', () async {
+        'out: it is not sent, and nothing of it is stored', () async {
       // What the proxy counts on when it looks at the number of sign-outs
       // right before it sends.
       final request = http.Request('GET', mine)..headers.addAll(a);
-      final sent = cache.send(request);
-      final signOut = cache.clearAuthorized();
-      final response = await sent;
-      expect(await response.stream.bytesToString(), 'of Bearer a');
-      await signOut;
+      final sent = expectLater(
+        cache.send(request),
+        throwsA(isA<NetCacheCancelledException>()),
+      );
+      await cache.clearAuthorized();
+      await sent;
+      expect(origin.count(mine.path), 0);
       await cache.flush();
       expect(await cache.contains(mine), isFalse);
     });

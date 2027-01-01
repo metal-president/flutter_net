@@ -9,6 +9,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:http/retry.dart';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/io/files.dart'
@@ -203,6 +204,80 @@ void main() {
       await settle();
       expect(transientFiles(), isEmpty);
       expect(h.requests, 1);
+    });
+
+    for (final MapEntry(key: how, value: headers) in {
+      'to a temporary file': _noStore,
+      'to the store': _cacheable,
+    }.entries) {
+      test('makes a getFile fail whose request the HTTP client sent again '
+          'with credentials, and whose body is being written $how', () async {
+        final asBefore = wrapNetwork;
+        addTearDown(() => wrapNetwork = asBefore);
+        wrapNetwork = (network) => RetryClient(
+          network,
+          when: (response) => response.statusCode == 401,
+          delay: (_) => Duration.zero,
+          onRetry: (request, _, _) => request.headers.addAll(_credentials),
+        );
+        final h = harness();
+        final body = StreamController<List<int>>();
+        h.serve(
+          (request) => request.headers.containsKey('authorization')
+              ? FakeResponse(200, body: body.stream, headers: headers)
+              : FakeResponse(401),
+        );
+        final (file, received) = started(h);
+        final failed = expectLater(
+          file,
+          throwsA(isA<NetCacheCancelledException>()),
+        );
+        body.add('of A, first part'.codeUnits);
+        await received;
+
+        await h.cache.clearAuthorized();
+        body.add('of A, second part'.codeUnits);
+        await body.close();
+        await failed;
+        await settle();
+        expect(h.requests, 2);
+        expect(transientFiles(), isEmpty);
+        expect(await h.cache.count(), 0);
+      });
+    }
+
+    test('makes a getFile fail whose request the cache passes through, and '
+        'the HTTP client sent again with credentials', () async {
+      final asBefore = wrapNetwork;
+      addTearDown(() => wrapNetwork = asBefore);
+      wrapNetwork = (network) => RetryClient(
+        network,
+        when: (response) => response.statusCode == 401,
+        delay: (_) => Duration.zero,
+        onRetry: (request, _, _) => request.headers.addAll(_credentials),
+      );
+      final h = harness();
+      final body = StreamController<List<int>>();
+      h.serve(
+        (request) => request.headers.containsKey('authorization')
+            ? FakeResponse(200, body: body.stream, headers: _cacheable)
+            : FakeResponse(401),
+      );
+      final (file, received) = started(h, {'if-match': '"1"'});
+      final failed = expectLater(
+        file,
+        throwsA(isA<NetCacheCancelledException>()),
+      );
+      body.add('of A, first part'.codeUnits);
+      await received;
+
+      await h.cache.clearAuthorized();
+      body.add('of A, second part'.codeUnits);
+      await body.close();
+      await failed;
+      await settle();
+      expect(h.requests, 2);
+      expect(transientFiles(), isEmpty);
     });
 
     test('makes a getFile of an authorized request whose body is being '

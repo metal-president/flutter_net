@@ -1681,6 +1681,103 @@ void main() {
       expect((await entryOf(other))?.authorized, isFalse);
     });
 
+    // How an app may look for the names in the headers that its test is
+    // given, whichever way it writes them in its requests.
+    void namesTest(String what, String name, AuthorizedRequestTest test_) {
+      test('isAuthorized: $what', () async {
+        await h.close();
+        h = Harness(isAuthorized: test_);
+        var user = 'A';
+        final arrives = Completer<void>();
+        h.serve((request) async {
+          final asker = user;
+          if (asker == 'A') await arrives.future;
+          return FakeResponse(
+            200,
+            body: 'for $asker',
+            headers: {
+              'date': httpDate(h.clock.now()),
+              'cache-control': 'max-age=60',
+            },
+          );
+        });
+        // The HTTP client tells the users apart.
+        final ofA = h.get(headers: {name: 'k'});
+        await settle();
+        await h.cache.clearAuthorized();
+        user = 'B';
+        final ofB = h.get(headers: {name: 'k'});
+        await settle();
+        arrives.complete();
+        expect((await ofA).body, 'for A');
+        expect((await ofB).body, 'for B');
+        await h.cache.flush();
+        expect((await h.get(headers: {name: 'k'})).body, 'for B');
+        expect((await entryOf(url))?.authorized, isTrue);
+        expect(await h.cache.clearAuthorized(), 1);
+        await h.get(headers: {'accept': 'text/plain'});
+        expect((await entryOf(url))?.authorized, isFalse);
+      });
+    }
+
+    for (final (written, lower, capitals) in [
+      (
+        ['authorization', 'Authorization', 'AUTHORIZATION'],
+        'authorization',
+        'Authorization',
+      ),
+      (['x-api-key', 'X-Api-Key', 'X-API-KEY'], 'x-api-key', 'X-Api-Key'),
+    ]) {
+      final tests = <String, AuthorizedRequestTest>{
+        "== '$lower'": (headers) =>
+            headers.entries.any((header) => header.key == lower),
+        "== '$capitals'": (headers) =>
+            headers.entries.any((header) => header.key == capitals),
+        'toLowerCase()': (headers) =>
+            headers.keys.any((name) => name.toLowerCase() == lower),
+        'containsKey': (headers) => headers.containsKey(capitals),
+      };
+      for (final name in written) {
+        for (final MapEntry(key: how, value: test) in tests.entries) {
+          namesTest('$name given, looked for with $how', name, test);
+        }
+      }
+      namesTest(
+        '${written.last} given, looked for as given',
+        written.last,
+        (headers) =>
+            headers.entries.any((header) => header.key == written.last),
+      );
+    }
+
+    test('isAuthorized is asked once for each spelling of the names', () async {
+      final asked = <String>[];
+      await h.close();
+      h = Harness(
+        isAuthorized: (headers) {
+          asked.add(headers.keys.join(','));
+          return false;
+        },
+      );
+      h.respond(200, body: 'key', headers: {'cache-control': 'max-age=60'});
+      Future<List<String>> askedFor(Map<String, String> headers) async {
+        await h.get(headers: headers);
+        await h.cache.flush();
+        asked.clear();
+        await h.get(headers: headers);
+        return [...asked];
+      }
+
+      expect(await askedFor({'X-API-KEY': 'k', 'accept': 'a'}), [
+        'X-API-KEY,accept',
+        'x-api-key,accept',
+        'X-Api-Key,Accept',
+      ]);
+      expect(await askedFor({'x-api-key': 'k'}), ['x-api-key', 'X-Api-Key']);
+      expect(await askedFor({'X-Api-Key': 'k'}), ['X-Api-Key', 'x-api-key']);
+      expect(await askedFor({}), ['']);
+    });
+
     test('hasCredentialHeaders ignores the case of header names', () {
       expect(hasCredentialHeaders({'AUTHORIZATION': 'x'}), isTrue);
       expect(hasCredentialHeaders({'Cookie': 'x'}), isTrue);

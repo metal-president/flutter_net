@@ -21,6 +21,7 @@ const _a = {'authorization': 'Bearer A'};
 final _mine = Uri.parse('https://example.com/me');
 final _other = Uri.parse('https://example.com/me/other');
 final _open = Uri.parse('https://example.com/news');
+final _slow = Uri.parse('https://example.com/slow');
 
 var _counter = 0;
 
@@ -44,13 +45,16 @@ void main() {
     created.clear();
   });
 
-  IndexedDbStore store() =>
-      IndexedDbStore(name: name, maxBytes: 1 << 20, flushDelay: Duration.zero);
+  IndexedDbStore store([String of = '']) => IndexedDbStore(
+    name: '$name$of',
+    maxBytes: 1 << 20,
+    flushDelay: Duration.zero,
+  );
 
   /// What a store that opens the database now holds: the keys of its
   /// entries, and whether each is of an authorized request.
-  Future<Map<String, bool>> database() async {
-    final fresh = store();
+  Future<Map<String, bool>> database([String of = '']) async {
+    final fresh = store(of);
     try {
       return {
         for (final entry in await fresh.entries()) entry.key: entry.authorized,
@@ -296,14 +300,261 @@ void main() {
       final shared = _Tab(store, shared: true);
       await shared.storeOpen();
       await signing.cache.clearAuthorized();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(shared.cleared, isEmpty);
+      await shared.clearedTimes(1);
+      expect(shared.cleared, [CacheClearScope.authorized]);
       expect(await shared.kept(_open), 'of anyone');
       await signing.cache.clear();
-      await shared.clearedTimes(1);
+      await shared.clearedTimes(2);
       expect(await shared.kept(_open), isNull);
       expect(shared.errors, isEmpty);
     });
+
+    for (final memory in [0, 1 << 20]) {
+      final layer = memory == 0 ? 'without' : 'with';
+      for (final way in ['clearAuthorized', 'clear']) {
+        test('share no download across a $way of a shared cache in another '
+            'one ($layer a memory layer)', () async {
+          final signing = _Tab(store, shared: true, memoryMaxBytes: memory);
+          final other = _Tab(store, shared: true, memoryMaxBytes: memory);
+          await signing.storeOpen();
+          await other.cache.count();
+          var user = 'A';
+          final answers = Completer<void>();
+          other.network.on(_mine, (_) async {
+            final asked = user;
+            await answers.future;
+            return FakeResponse(200, body: 'of $asked');
+          });
+          final before = other.cache.get(_mine);
+          await pumpEventQueue();
+          expect(other.network.requests, hasLength(1));
+          await (way == 'clear'
+              ? signing.cache.clear()
+              : signing.cache.clearAuthorized());
+          // The call does not wait for the other tabs.
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          user = 'B';
+          final after = other.cache.get(_mine);
+          await pumpEventQueue();
+          answers.complete();
+          expect((await before).body, 'of A');
+          expect((await after).body, 'of B');
+          expect(
+            await signing.kept(_open),
+            way == 'clear' ? isNull : 'of anyone',
+          );
+          expect([...signing.errors, ...other.errors], isEmpty);
+        });
+      }
+    }
+
+    for (final (signs, hears) in [(true, true), (true, false), (false, true)]) {
+      for (final (memory, storage) in [
+        (0, AuthorizedStorage.store),
+        (1 << 20, AuthorizedStorage.store),
+        (0, AuthorizedStorage.memoryOnly),
+        (1 << 20, AuthorizedStorage.memoryOnly),
+      ]) {
+        test('hear once of a sign-out, share no download across it, and remove '
+            'as at one of their own (shared: $signs signs out, shared: $hears '
+            'hears; $storage, $memory bytes in memory)', () async {
+          _Tab tab({required bool shared, String of = ''}) => _Tab(
+            () => store(of),
+            shared: shared,
+            memoryMaxBytes: memory,
+            storage: storage,
+          );
+          Future<void> fill(_Tab tab) async {
+            await tab.storeOfA(_mine);
+            await tab.storeOfA(_other);
+            await tab.storeOpen();
+          }
+
+          Future<List<String?>> kept(_Tab tab) async => [
+            for (final url in [_mine, _other]) await tab.kept(url, headers: _a),
+            await tab.kept(_open),
+          ];
+
+          // What such a cache removes at a sign-out of its own.
+          created.add('${name}_own');
+          final own = tab(shared: hears, of: '_own');
+          await fill(own);
+          await own.cache.clearAuthorized();
+
+          final signing = tab(shared: signs);
+          final other = tab(shared: hears);
+          await fill(other);
+          await signing.cache.count();
+          // A third tab, which hears every message.
+          final third = store();
+          addTearDown(third.close);
+          await third.entryCount();
+          final heard = <CacheClearScope>[];
+          final ear = third.clearedElsewhere.listen(heard.add);
+          addTearDown(ear.cancel);
+
+          var user = 'A';
+          final answers = Completer<void>();
+          other.network.on(_slow, (_) async {
+            final asked = user;
+            await answers.future;
+            return FakeResponse(200, body: 'of $asked');
+          });
+          final before = other.cache.get(_slow);
+          await pumpEventQueue();
+          expect(other.network.requests.last.url, _slow);
+          await signing.cache.clearAuthorized();
+          // The call does not wait for the other tabs.
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          user = 'B';
+          final after = other.cache.get(_slow);
+          await pumpEventQueue();
+          answers.complete();
+          expect((await before).body, 'of A');
+          expect((await after).body, 'of B');
+
+          expect(heard, [CacheClearScope.authorized]);
+          expect(other.cache.signOuts, 1);
+          expect(signing.cache.signOuts, 1);
+          expect(other.cleared, [CacheClearScope.authorized]);
+          expect(signing.cleared, [CacheClearScope.authorized]);
+          expect(await kept(other), await kept(own));
+          expect(await kept(other), [null, null, 'of anyone']);
+          await other.cache.flush();
+          expect(await database(), {
+            ...await database('_own'),
+            // To a request without credentials.
+            _slow.toString(): false,
+          });
+          expect([...signing.errors, ...other.errors], isEmpty);
+        });
+      }
+    }
+
+    for (final signs in [true, false]) {
+      test('receive one change for a sign-out in steps, when they are shared '
+          '(shared: $signs signs out)', () async {
+        final signing = _Tab(store, shared: signs);
+        final other = _Tab(store, shared: true);
+        await other.storeOpen();
+        await signing.cache.count();
+        // As a layer that keeps data of its own by key empties its cache.
+        await signing.cache.clear();
+        await signing.cache.clearAuthorizedKeys();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(other.cleared, [CacheClearScope.all]);
+        // Another tab tells each step, unless its cache is shared.
+        expect(other.cache.signOuts, signs ? 1 : 2);
+        expect(signing.cleared, [
+          CacheClearScope.all,
+          if (!signs) CacheClearScope.authorized,
+        ]);
+        expect(await other.kept(_open), isNull);
+        expect([...signing.errors, ...other.errors], isEmpty);
+      });
+    }
+
+    for (final way in ['clear', 'clearAuthorized']) {
+      for (final shared in [false, true]) {
+        test(
+          'hear a $way right after a sign-out of their own (shared: '
+          '$shared): an authorized request that waits ends, a public one '
+          'does not, and none shares a download with one made since',
+          () async {
+            final signing = _Tab(store);
+            final other = _Tab(store, shared: shared);
+            await signing.cache.count();
+            await other.cache.count();
+            await other.cache.clearAuthorized();
+            var user = 'A';
+            final answers = Completer<void>();
+            other.network.on(_slow, (_) async {
+              final asked = user;
+              await answers.future;
+              return FakeResponse(200, body: 'of $asked');
+            });
+            final before = other.cache.get(_slow);
+            Future<String> waits(Map<String, String> headers) => other.cache
+                .get(
+                  _mine,
+                  headersBuilder: () async {
+                    await answers.future;
+                    return headers;
+                  },
+                )
+                .then(
+                  (response) => response.body,
+                  onError: (Object error) => '${error.runtimeType}',
+                );
+            final [authorized, public] = [waits(_a), waits({})];
+            await pumpEventQueue();
+            final told = other.cache.updates.firstWhere(
+              (change) => change.type == CacheChangeType.cleared,
+            );
+            user = 'B';
+            await (way == 'clear'
+                ? signing.cache.clear()
+                : signing.cache.clearAuthorized());
+            await told;
+            final after = other.cache.get(_slow);
+            await pumpEventQueue();
+            answers.complete();
+            expect((await before).body, 'of A');
+            expect((await after).body, 'of B');
+            expect(await authorized, 'NetCacheCancelledException');
+            expect(await public, 'of anyone');
+            expect([...signing.errors, ...other.errors], isEmpty);
+          },
+        );
+      }
+    }
+
+    for (final policy in [CachePolicy.reload, CachePolicy.networkOnly]) {
+      test(
+        'hear a sign-out also before they use the store (${policy.name})',
+        () async {
+          final signing = _Tab(store);
+          await signing.storeOpen();
+          final other = _Tab(store);
+          final answers = Completer<void>();
+          final builds = Completer<void>();
+          other.network.on(_slow, (_) async {
+            await answers.future;
+            return FakeResponse(
+              200,
+              body: 'of A',
+              headers: {'cache-control': 'max-age=600'},
+            );
+          });
+          final sent = other.cache.get(_slow, headers: _a, policy: policy);
+          final waits = expectLater(
+            other.cache.get(
+              _mine,
+              headersBuilder: () async {
+                await builds.future;
+                return _a;
+              },
+              policy: policy,
+            ),
+            throwsA(isA<NetCacheCancelledException>()),
+          );
+          await pumpEventQueue();
+          final told = other.cache.updates.firstWhere(
+            (change) => change.type == CacheChangeType.cleared,
+          );
+          await signing.cache.clearAuthorized();
+          await told;
+          answers.complete();
+          builds.complete();
+          expect((await sent).body, 'of A');
+          await waits;
+          await other.cache.flush();
+          expect(await other.kept(_slow), isNull);
+          expect(await signing.kept(_slow), isNull);
+          expect([...signing.errors, ...other.errors], isEmpty);
+        },
+      );
+    }
 
     test('hear nothing of a removal or a flush', () async {
       final removing = _Tab(store);

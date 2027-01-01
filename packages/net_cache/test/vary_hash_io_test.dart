@@ -16,8 +16,11 @@ import 'package:http/testing.dart';
 import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/src/keys.dart';
+import 'package:net_cache/src/resuming.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
+
+import 'continue_downloads.dart';
 
 const _secretOfA = 'Bearer secret-of-A';
 const _secretOfB = 'Bearer secret-of-B';
@@ -184,6 +187,7 @@ void main() {
 
   test('the part of a download that broke off holds the hash of the value, '
       'and not the value', () async {
+    continueDownloads();
     final cache = open(diskStore(), breaksOff: true);
     await expectLater(
       get(cache, _secretOfA),
@@ -335,40 +339,48 @@ void main() {
       expect(errors, isEmpty);
     });
 
-    test('the part of a download of the earlier version is deleted, and the '
-        'download starts again', () async {
-      await writtenByTheVersionBefore();
-      // A part kept by this version, whose metadata is then made as the
-      // earlier version wrote it: the values themselves, and no format.
-      final cache = open(diskStore(), breaksOff: true);
-      await expectLater(
-        get(cache, _secretOfB),
-        throwsA(isA<NetCacheNetworkException>()),
+    for (final keeps in [true, false]) {
+      test(
+        'the part of a download of the earlier version is deleted, and the '
+        'download starts again${keeps ? '' : ' (this version keeps none)'}',
+        () async {
+          continueDownloads();
+          await writtenByTheVersionBefore();
+          // A part kept by this version, whose metadata is then made as the
+          // earlier version wrote it: the values themselves, and no format.
+          final cache = open(diskStore(), breaksOff: true);
+          await expectLater(
+            get(cache, _secretOfB),
+            throwsA(isA<NetCacheNetworkException>()),
+          );
+          // The part is kept once it is written, which the flush waits for.
+          await cache.flush();
+          await cache.close();
+          final meta = filesOf(directory)
+              .singleWhere((file) => file.path.endsWith('.json'));
+          final json =
+              jsonDecode(meta.readAsStringSync()) as Map<String, Object?>;
+          expect(json.remove('format'), 1);
+          (json['entry']! as Map<String, Object?>)['vary'] = {
+            'authorization': _secretOfB,
+          };
+          meta.writeAsStringSync(jsonEncode(json));
+          _toVersion8(directory);
+          debugContinuesDownloads = keeps;
+          final next = open(diskStore());
+          // The two responses (the entries do not list parts).
+          expect(await next.entries(), hasLength(2));
+          expect(
+            filesOf(directory).where((file) => file.path.contains('partial')),
+            isEmpty,
+          );
+          expect(holding('secret-of-B'), isEmpty);
+          requests.clear();
+          expect(await get(next, _secretOfB), _bodyFor(_secretOfB));
+          expect(requests.single.headers, isNot(contains('range')));
+        },
       );
-      // The part is kept once it is written, which the flush waits for.
-      await cache.flush();
-      await cache.close();
-      final meta = filesOf(directory)
-          .singleWhere((file) => file.path.endsWith('.json'));
-      final json = jsonDecode(meta.readAsStringSync()) as Map<String, Object?>;
-      expect(json.remove('format'), 1);
-      (json['entry']! as Map<String, Object?>)['vary'] = {
-        'authorization': _secretOfB,
-      };
-      meta.writeAsStringSync(jsonEncode(json));
-      _toVersion8(directory);
-      final next = open(diskStore());
-      // The two responses (the entries do not list parts).
-      expect(await next.entries(), hasLength(2));
-      expect(
-        filesOf(directory).where((file) => file.path.contains('partial')),
-        isEmpty,
-      );
-      expect(holding('secret-of-B'), isEmpty);
-      requests.clear();
-      expect(await get(next, _secretOfB), _bodyFor(_secretOfB));
-      expect(requests.single.headers, isNot(contains('range')));
-    });
+    }
 
     test('when it cannot be written anew at the start, the store opens, '
         'adds nothing to the file of the earlier version, and writes it '
@@ -604,9 +616,21 @@ void main() {
 
       /// A cache over the directory of the earlier version, open, whose
       /// index file could not be written anew (a server that [breaksOff]).
-      Future<NetCache> opened({bool breaksOff = false}) async {
+      /// With [parts], that version left these files of the part of a download
+      /// too, which cannot be deleted.
+      Future<NetCache> opened({
+        bool breaksOff = false,
+        Iterable<File> parts = const [],
+      }) async {
         await writtenByTheVersionBefore();
-        refused = {'rename'};
+        for (final file in parts) {
+          file.copySync(
+            path(
+              'partial${Platform.pathSeparator}${file.uri.pathSegments.last}',
+            ),
+          );
+        }
+        refused = {'rename', if (parts.isNotEmpty) 'parts'};
         final cache = open(diskStore(), breaksOff: breaksOff);
         expect(await get(cache, _secretOfA), _bodyFor(_secretOfA));
         expect(_versionOf(directory), 8);
@@ -729,107 +753,140 @@ void main() {
         expect(_versionOf(directory), 9);
       });
 
-      group('when a file of a partial body cannot be deleted either', () {
-        /// [opened], with the part of a download of user B that broke off,
-        /// which a first sign-out could not delete (nor the index file):
-        /// the store deletes it again at the next. With [markRefused], the
-        /// first could not write the mark of the removal either.
-        Future<NetCache> withPart({bool markRefused = false}) async {
-          final cache = await opened(breaksOff: true);
-          await expectLater(
-            get(cache, _secretOfB),
-            throwsA(isA<NetCacheNetworkException>()),
-          );
-          // The part is kept once it is written, which the flush waits for.
-          await cache.flush();
-          refused = {'rename', 'delete', 'parts', if (markRefused) 'mark'};
-          await cache.clearAuthorized();
-          expect(incomplete(), isNotEmpty);
-          expect(
-            filesOf(directory).where((file) => file.path.contains('partial')),
-            isNotEmpty,
-          );
-          expect(holding('secret-of-A'), [_index]);
-          errors.clear();
-          logs.clear();
-          return cache;
-        }
+      /// [cache] once a sign-out could delete neither the index file nor the
+      /// files of the part that it left.
+      Future<NetCache> signedOut(
+        NetCache cache, {
+        required bool markRefused,
+      }) async {
+        refused = {'rename', 'delete', 'parts', if (markRefused) 'mark'};
+        await cache.clearAuthorized();
+        expect(incomplete(), isNotEmpty);
+        expect(
+          filesOf(directory).where((file) => file.path.contains('partial')),
+          hasLength(2),
+        );
+        expect(holding('secret-of-A'), [_index]);
+        errors.clear();
+        logs.clear();
+        return cache;
+      }
 
-        test(
-          'the sign-out still deletes that file, and tells the part',
-          () async {
-            final cache = await withPart();
-            refused = {'rename', 'parts'};
-            await cache.clearAuthorized();
-            expect(File(path('index')).existsSync(), isFalse);
-            expect(holding('secret-of-A'), isEmpty);
-            expect(incomplete(), hasLength(1));
-            expect(incomplete().single.message, contains('partial bodies'));
+      for (final ofEarlier in [true, false]) {
+        group(
+          'when a file of a partial body '
+          '${ofEarlier ? 'of that version ' : ''}cannot be deleted either',
+          () {
+            setUp(continueDownloads);
+
+            /// [opened], with the part of a download of user B that broke off,
+            /// which a first sign-out could not delete (nor the index file):
+            /// the store deletes it again at the next. With [markRefused], the
+            /// first could not write the mark of the removal either.
+            Future<NetCache> withPart({bool markRefused = false}) async {
+              final other = Directory(
+                '${root.path}${Platform.pathSeparator}other',
+              );
+              final cache = ofEarlier
+                  ? open(diskStore(other), breaksOff: true)
+                  : await opened(breaksOff: true);
+              await expectLater(
+                get(cache, _secretOfB),
+                throwsA(isA<NetCacheNetworkException>()),
+              );
+              // The part is kept once it is written, which the flush waits for.
+              await cache.flush();
+              if (!ofEarlier) return signedOut(cache, markRefused: markRefused);
+              await cache.close();
+              debugContinuesDownloads = false;
+              return signedOut(
+                await opened(
+                  parts: filesOf(other)
+                      .where((f) => f.path.contains('partial')),
+                ),
+                markRefused: markRefused,
+              );
+            }
+
+            test(
+              'the sign-out still deletes that file, and tells the part',
+              () async {
+                final cache = await withPart();
+                refused = {'rename', 'parts'};
+                await cache.clearAuthorized();
+                expect(File(path('index')).existsSync(), isFalse);
+                expect(holding('secret-of-A'), isEmpty);
+                expect(incomplete(), hasLength(1));
+                expect(incomplete().single.message, contains('partial bodies'));
+              },
+            );
+
+            test('when that file cannot be deleted either, the sign-out tells '
+                'the part, the log that file, and the close deletes it once it '
+                'can', () async {
+              final cache = await withPart();
+              refused = {'rename', 'delete', 'parts'};
+              await cache.clearAuthorized();
+              expect(incomplete(), hasLength(1));
+              expect(incomplete().single.message, contains('partial bodies'));
+              expect(
+                logs.where(
+                  (log) =>
+                      log.level == LogLevel.warning &&
+                      log.message.contains(
+                        'could neither write anew nor delete',
+                      ),
+                ),
+                hasLength(1),
+              );
+              expect(holding('secret-of-A'), [_index]);
+              // The index still cannot be written anew at the close, but it
+              // can be deleted.
+              refused = {'rename'};
+              errors.clear();
+              await cache.close();
+              expect(File(path('index')).existsSync(), isFalse);
+              expect(holding('secret-of-A'), isEmpty);
+            });
+
+            test('a close that cannot delete that file tells it with '
+                'incompleteClear', () async {
+              final cache = await withPart();
+              refused = {'rename', 'delete', 'parts'};
+              await cache.clearAuthorized();
+              errors.clear();
+              await cache.close();
+              expect(
+                incomplete().map((error) => error.incompleteClear),
+                everyElement(CacheClearScope.authorized),
+              );
+              expect(
+                incomplete().map((error) => error.message),
+                contains(contains('could neither write anew nor delete')),
+              );
+              expect(holding('secret-of-A'), [_index]);
+            });
+
+            test('when the mark cannot be written either, the sign-out tells '
+                'the mark, and the log the part and that file', () async {
+              final cache = await withPart(markRefused: true);
+              refused = {'rename', 'delete', 'parts', 'mark'};
+              await cache.clearAuthorized();
+              expect(incomplete(), hasLength(1));
+              expect(incomplete().single.message, contains('could not mark'));
+              final warnings = [
+                for (final log in logs)
+                  if (log.level == LogLevel.warning) log.message,
+              ];
+              expect(warnings, contains(contains('partial bodies')));
+              expect(
+                warnings,
+                contains(contains('could neither write anew nor delete')),
+              );
+            });
           },
         );
-
-        test('when that file cannot be deleted either, the sign-out tells '
-            'the part, the log that file, and the close deletes it once it '
-            'can', () async {
-          final cache = await withPart();
-          refused = {'rename', 'delete', 'parts'};
-          await cache.clearAuthorized();
-          expect(incomplete(), hasLength(1));
-          expect(incomplete().single.message, contains('partial bodies'));
-          expect(
-            logs.where(
-              (log) =>
-                  log.level == LogLevel.warning &&
-                  log.message.contains('could neither write anew nor delete'),
-            ),
-            hasLength(1),
-          );
-          expect(holding('secret-of-A'), [_index]);
-          // The index still cannot be written anew at the close, but it
-          // can be deleted.
-          refused = {'rename'};
-          errors.clear();
-          await cache.close();
-          expect(File(path('index')).existsSync(), isFalse);
-          expect(holding('secret-of-A'), isEmpty);
-        });
-
-        test('a close that cannot delete that file tells it with '
-            'incompleteClear', () async {
-          final cache = await withPart();
-          refused = {'rename', 'delete', 'parts'};
-          await cache.clearAuthorized();
-          errors.clear();
-          await cache.close();
-          expect(
-            incomplete().map((error) => error.incompleteClear),
-            everyElement(CacheClearScope.authorized),
-          );
-          expect(
-            incomplete().map((error) => error.message),
-            contains(contains('could neither write anew nor delete')),
-          );
-          expect(holding('secret-of-A'), [_index]);
-        });
-
-        test('when the mark cannot be written either, the sign-out tells '
-            'the mark, and the log the part and that file', () async {
-          final cache = await withPart(markRefused: true);
-          refused = {'rename', 'delete', 'parts', 'mark'};
-          await cache.clearAuthorized();
-          expect(incomplete(), hasLength(1));
-          expect(incomplete().single.message, contains('could not mark'));
-          final warnings = [
-            for (final log in logs)
-              if (log.level == LogLevel.warning) log.message,
-          ];
-          expect(warnings, contains(contains('partial bodies')));
-          expect(
-            warnings,
-            contains(contains('could neither write anew nor delete')),
-          );
-        });
-      });
+      }
 
       test('when that file can be written anew by then, it is written, '
           'and not deleted', () async {

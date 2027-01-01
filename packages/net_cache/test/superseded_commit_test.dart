@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
 import 'held_store.dart';
 
 /// Answers each request with what [answer] gives, and keeps the requests.
@@ -811,6 +812,7 @@ void main() {
 
   test('the part of an interrupted download is not kept once a remove '
       'that gave up waiting removed its key', () async {
+    continueDownloads();
     final finishing = hold(store.finishing, 0);
     final body = StreamController<List<int>>();
     client.answer = (request) => http.StreamedResponse(
@@ -849,6 +851,7 @@ void main() {
 
   test('the part of an interrupted download is kept when nothing removed '
       'its key', () async {
+    continueDownloads();
     final body = StreamController<List<int>>();
     client.answer = (request) => http.StreamedResponse(
       body.stream,

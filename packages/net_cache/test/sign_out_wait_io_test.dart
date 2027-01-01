@@ -15,6 +15,8 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 const _a = {'authorization': 'Bearer A'};
 const _b = {'authorization': 'Bearer B'};
 final _url = Uri.parse('https://example.com/me.bin');
@@ -72,11 +74,18 @@ void main() {
     await root.delete(recursive: true);
   });
 
-  for (final clear in [false, true]) {
+  for (final (clear, kept) in [
+    (false, false),
+    (true, false),
+    (false, true),
+    (true, true),
+  ]) {
     final name = clear ? 'clear' : 'clearAuthorized';
 
     test('$name: a request that waits longer than the limit does not '
-        'continue the download that the user before left', () async {
+        'continue the download that the user before left'
+        '${kept ? ', whose part the store kept' : ''}', () async {
+      if (kept) continueDownloads();
       final store = DiskStore(
         root,
         maxBytes: 8 << 20,
@@ -118,13 +127,15 @@ void main() {
       // it returns. Waited for up to 10 s.
       final waited = Stopwatch()..start();
       var parts = await store.partialBodies();
-      while (parts.isEmpty && waited.elapsed < const Duration(seconds: 10)) {
+      while (kept &&
+          parts.isEmpty &&
+          waited.elapsed < const Duration(seconds: 10)) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
         parts = await store.partialBodies();
       }
       expect(
         parts,
-        hasLength(1),
+        hasLength(kept ? 1 : 0),
         reason:
             'the part of the download of the user before (onError: '
             '$errors; log: ${[for (final log in logs) log.message]})',

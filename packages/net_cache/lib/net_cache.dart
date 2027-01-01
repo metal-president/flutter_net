@@ -25,5 +25,5 @@ export 'src/net_cache.dart'
 export 'src/network.dart' show RetryOptions;
 export 'src/responses.dart' hide readAllBytes;
 export 'src/resume_options.dart';
-export 'src/store.dart';
+export 'src/store.dart' hide SignOutTellingStore;
 export 'src/store_cipher.dart';

@@ -39,24 +39,26 @@ import '../responses.dart';
 /// token) stay in the proxy and are not part of the URL.
 ///
 /// Signing out: when the user signs out (`clearAuthorized` or `clear` of
-/// [cache]; of a shared cache, `clear` alone: `clearAuthorized` does
-/// nothing there), the URLs that [urlFor] made before stop working, also
+/// [cache]; of a shared cache, `clear` alone: `clearAuthorized` leaves
+/// them there), the URLs that [urlFor] made before stop working, also
 /// those made without headers: the proxy takes a new token in the call.
 /// From the call on, it answers the requests that come for them with 403
 /// and sends nothing for them. It closes the connections of the requests
 /// for URLs made with headers that it had accepted before the call, once
 /// the call has removed the responses from the store; a download that
-/// another request of the app shares goes on for that request. Until they
-/// are ended, the requests of the proxy can still reach the server with
-/// those headers (such as one that waited to be sent, a retry or a
-/// revalidation), and a request to the server for one of them can also
-/// start afterwards (such as a revalidation in the background); see
-/// `NetCache.clearAuthorized` for what becomes of the responses of
+/// another request of the app shares goes on for that request. After the
+/// call, nothing more is sent to the server for them, such as one that
+/// waited to be sent, a retry or a revalidation (but in a shared cache,
+/// whose requests that are not authorized ones go on until they are ended);
+/// see `NetCache.clearAuthorized` for what becomes of the responses of
 /// requests in progress. Make the URLs anew, with the headers of the next
 /// user (and those without headers too), and use them when the call has
-/// returned. The requests for URLs made without headers that the proxy had
-/// accepted before the call go on, and the URLs of the proxy in a playlist
-/// that one of them gets have the earlier token, and are refused.
+/// returned. The proxy does not close the connections of the requests for
+/// URLs made without headers that it had accepted before the call, but one
+/// that still waits then gets a 502, and a body that the player stopped
+/// reading for 2 seconds or more can end when it is read on ([onError] is
+/// told of neither). The URLs of the proxy in a playlist that one of them
+/// gets have the earlier token, and are refused.
 ///
 /// A proxy URL has the form
 /// `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, where
@@ -66,10 +68,9 @@ import '../responses.dart';
 ///
 /// Ranges: a request for the whole body (no `Range`, or `bytes=0-`) is a
 /// normal cached fetch, streamed to the player while it is stored; when
-/// the player disconnects, the fetch is cancelled, and a long enough part
-/// is kept and continued by the next request (see [ResumeOptions]). Other
-/// ranges are answered from a complete stored body, or else sent to the
-/// server as they are and not stored.
+/// the player disconnects, the fetch is cancelled, and the next request
+/// starts from the beginning. Other ranges are answered from a complete
+/// stored body, or else sent to the server as they are and not stored.
 ///
 /// HLS: a playlist (by its `Content-Type`, or a body that starts with
 /// `#EXTM3U`) is returned with its URLs (segments, other playlists, and
@@ -204,13 +205,12 @@ final class NetCacheProxy {
   /// Asked of the cache each time, and not learnt from its `cleared`
   /// change: that change comes when the sign-out has removed what was
   /// stored, and a request sent with those headers while the sign-out is
-  /// at work would be one of the next user for the cache (stored, and its
-  /// partial body kept). The number changes in the call of the sign-out
-  /// itself, and a request takes its own in `NetCache.send` before it
-  /// waits for anything: so a request that the proxy passed to the cache
-  /// before the sign-out is one from before it for the cache (which
-  /// stores nothing of an authorized one, and may still retry or
-  /// revalidate it), and none is passed to the cache after it.
+  /// at work would be one of the next user for the cache (stored). The
+  /// number changes in the call of the sign-out itself, and a request takes
+  /// its own in `NetCache.send` before it waits for anything: so a request
+  /// that the proxy passed to the cache before the sign-out is one from
+  /// before it for the cache (which stores nothing of an authorized one), and
+  /// none is passed to the cache after it.
   bool _signedOut(_Origin origin) =>
       origin.signOuts != null && origin.signOuts != cache.signOutCount;
 
@@ -418,8 +418,7 @@ final class NetCacheProxy {
     await server?.close(force: true);
   }
 
-  /// Stops listening and cancels the requests in progress (a part of a
-  /// download that can be continued is kept).
+  /// Stops listening and cancels the requests in progress.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -565,8 +564,9 @@ final class NetCacheProxy {
     // check and the call of `cache.send` below: the user may sign out
     // during a wait (as while the proxy took the connection over, before
     // this), and the request would then be sent with the headers of that
-    // user, as a request of the next one.
-    if (_signedOut(origin)) {
+    // user, as a request of the next one. (Without headers too: a sign-out
+    // ends every URL.)
+    if (_signedOut(origin) || !_isToken(token)) {
       exchange.writeHead(
         HttpStatus.forbidden,
         _reasons[HttpStatus.forbidden]!,

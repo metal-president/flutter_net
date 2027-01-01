@@ -79,6 +79,9 @@ const _clearedMessage = 'net_cache.cleared:';
 /// `BroadcastChannel`; see [clearedElsewhere]), and their caches sign out
 /// as well (see On the web in the README).
 ///
+/// It is not for the responses of users who sign in with cookies, which the
+/// cache cannot see: see "Credentials that the cache cannot see" in the README.
+///
 /// The store works in windows and in workers. When IndexedDB cannot be
 /// used (disabled, blocked, or in some private windows), or the database
 /// that net_cache 0.1.0 or 0.2.0 wrote cannot be written anew with the
@@ -94,7 +97,7 @@ const _clearedMessage = 'net_cache.cleared:';
 /// With a [cipher], the store encrypts the bodies and the index records,
 /// and the keys of both object stores are an HMAC of the entry ids (see
 /// [StoreCipher]).
-final class IndexedDbStore extends CacheStore {
+final class IndexedDbStore extends CacheStore implements SignOutTellingStore {
   /// Creates a store in the database [name].
   ///
   /// - [maxBytes]: the most bytes of bodies kept (50 MB), or less when the
@@ -175,7 +178,10 @@ final class IndexedDbStore extends CacheStore {
   web.BroadcastChannel? _channel;
 
   /// The clears that the other stores told (see [clearedElsewhere]).
-  final _clearsElsewhere = StreamController<CacheClearScope>.broadcast(
+  late final _clearsElsewhere = StreamController<CacheClearScope>.broadcast(
+    // From then on, not from the opening of the store, which its first use
+    // starts: a cache learns also of a sign-out that comes before that.
+    onListen: _listen,
     sync: true,
   );
 
@@ -1330,7 +1336,7 @@ final class IndexedDbStore extends CacheStore {
 
   /// Opens [_channel], where the browser gives a `BroadcastChannel`.
   void _listen() {
-    if (!globalContext.has('BroadcastChannel')) return;
+    if (_channel != null || !globalContext.has('BroadcastChannel')) return;
     try {
       _channel = web.BroadcastChannel('net_cache:$name')
         ..onmessage = (web.MessageEvent event) {
@@ -1362,6 +1368,13 @@ final class IndexedDbStore extends CacheStore {
     // gone (and a reading again that runs leaves the index as it is).
     if (scope == CacheClearScope.all && _fallback == null) _forgetIndex();
     _clearsElsewhere.add(scope);
+  }
+
+  @internal
+  @override
+  Future<void> tellSignOut() async {
+    await _ensureReady();
+    _tell(CacheClearScope.authorized);
   }
 
   /// Tells the other stores of the database that a removal of [scope]

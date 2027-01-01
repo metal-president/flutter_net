@@ -341,13 +341,17 @@ String? strongValidator(Map<String, String> headers) {
 /// limit, the timeouts and the retries of [settings].
 ///
 /// [build] receives the abort trigger to put on the request; it is called once
-/// per attempt when [replayable] is true. A failure (the exception or the
-/// status code) for which [isFinal] returns true is not retried. Throws [NetCacheCancelledException],
+/// per attempt when [replayable] is true, and once more when the rest of a body
+/// is requested, which was not read for a while. [beforeSending] is called
+/// right before each of these, and can end the request, or the body, with an
+/// exception. A failure (the exception or the status code) for which [isFinal]
+/// returns true is not retried. Throws [NetCacheCancelledException],
 /// [NetCacheTimeoutException] or [NetCacheNetworkException].
 @internal
 Future<NetworkResponse> fetchFromNetwork({
   required http.Client client,
   required http.BaseRequest Function(Future<void> abortTrigger) build,
+  void Function()? beforeSending,
   required Uri url,
   required bool replayable,
   required NetworkSettings settings,
@@ -365,6 +369,20 @@ Future<NetworkResponse> fetchFromNetwork({
   final retries = replayable ? (maxRetries ?? settings.retry.maxRetries) : 0;
   var aborted = false;
   abort?.whenComplete(() => aborted = true).ignore();
+
+  // The only place of the package that sends a request: every attempt, and
+  // the rest of a paused body, right after [beforeSending] let it go. Not
+  // async, so that nothing runs in between.
+  (http.BaseRequest, Future<http.StreamedResponse>) send(
+    Future<void> trigger, [
+    Map<String, String> range = const {},
+  ]) {
+    beforeSending?.call();
+    final request = build(trigger);
+    request.headers.addAll(range);
+    return (request, client.send(request));
+  }
+
   for (var attempt = 0; ; attempt++) {
     if (aborted) throw NetCacheCancelledException(url);
     final slot = await limiter.acquire(
@@ -388,10 +406,11 @@ Future<NetworkResponse> fetchFromNetwork({
     // Aborts this connection: with the attempt, or when a paused body
     // gives up its connection.
     final connection = control.connection();
-    http.BaseRequest? request;
+    final http.BaseRequest request;
     try {
-      request = build(connection.future);
-      response = await _race(client.send(request), control);
+      final (sent, answer) = send(connection.future);
+      request = sent;
+      response = await _race(answer, control);
     } catch (error, stack) {
       timer.cancel();
       slot.release();
@@ -455,11 +474,11 @@ Future<NetworkResponse> fetchFromNetwork({
       acquire: () => limiter.acquire(url.host, control.trigger),
       reconnect: continuable
           ? (offset, trigger) async {
-              final again = build(trigger);
-              again.headers
-                ..['range'] = 'bytes=$offset-'
-                ..['if-range'] = validator;
-              final reply = await _race(client.send(again), control);
+              final (_, answer) = send(trigger, {
+                'range': 'bytes=$offset-',
+                'if-range': validator,
+              });
+              final reply = await _race(answer, control);
               return continuationOf(
                 reply,
                 offset: offset,

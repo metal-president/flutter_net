@@ -190,6 +190,7 @@ final class Direct {
 void main() {
   late _Shared store;
   late NetCache cache;
+  late FakeNetwork network;
   late List<String?> sent;
 
   /// When set, the network answers once it completes.
@@ -201,7 +202,7 @@ void main() {
     NetImageRegistry.debugRequestedWithCredentials.clear();
     store = _Shared();
     sent = [];
-    final network = FakeNetwork(
+    network = FakeNetwork(
       fallback: (request) async {
         final user = request.headers['authorization'];
         sent.add(user);
@@ -217,13 +218,20 @@ void main() {
         );
       },
     );
-    cache = NetCache(
-      store: store,
-      client: network,
-      retry: RetryOptions.none,
-      logLevel: LogLevel.none,
-    );
   });
+
+  /// Makes the cache in real time, as what it hears of its store comes in the
+  /// zone in which it was made.
+  Future<void> openCache(WidgetTester tester, {bool shared = false}) =>
+      tester.runAsync(() async {
+        cache = NetCache(
+          store: store,
+          shared: shared,
+          client: network,
+          retry: RetryOptions.none,
+          logLevel: LogLevel.none,
+        );
+      });
 
   tearDown(() async {
     await store.elsewhere.close();
@@ -269,9 +277,16 @@ void main() {
     'the app calls clear of the cache': (cache) => cache.clear(),
   };
 
-  for (final MapEntry(key: how, value: clear) in clears.entries) {
+  for (final (how, shared) in [
+    for (final shared in [false, true])
+      for (final how in clears.keys) (how, shared),
+  ]) {
+    final clear = clears[how]!;
+    final ofShared = shared ? ' (a shared cache)' : '';
+
     testWidgets('a parse in progress when $how ends, and the next user gets '
-        'their own image', (tester) async {
+        'their own image$ofShared', (tester) async {
+      await openCache(tester, shared: shared);
       final format = GatedFormat()..gate = Completer<void>();
       NetImage.configure(formats: [format]);
       final ofA = Direct(
@@ -297,7 +312,8 @@ void main() {
     });
 
     testWidgets('a request in progress when $how ends as at a sign-out, and '
-        'the next user gets their own image', (tester) async {
+        'the next user gets their own image$ofShared', (tester) async {
+      await openCache(tester, shared: shared);
       final format = GatedFormat();
       NetImage.configure(formats: [format]);
       networkGate = Completer<void>();
@@ -321,8 +337,76 @@ void main() {
     });
   }
 
+  for (final (what, clear) in [
+    for (final MapEntry(:key, :value) in clears.entries) (key, value),
+    (
+      'another tab clears the cache, and then signs out',
+      (NetCache cache) async => store.elsewhere
+        ..add(CacheClearScope.all)
+        ..add(CacheClearScope.authorized),
+    ),
+  ]) {
+    for (final shared in [false, true]) {
+      for (final stage in ['its headers', 'the network', 'the parser']) {
+        testWidgets('when $what, a load that waits for $stage gives nothing '
+            'to the next user, who loads the image meanwhile'
+            '${shared ? ' (a shared cache)' : ''}', (tester) async {
+          await openCache(tester, shared: shared);
+          final format = GatedFormat();
+          NetImage.configure(formats: [format]);
+          final gate = Completer<void>();
+          var token = 'Bearer a';
+          var asked = 0;
+          Direct load() => Direct(
+            NetImageProvider(
+              url,
+              cache: cache,
+              headersBuilder: () async {
+                if (asked++ == 0 && stage == 'its headers') await gate.future;
+                return {'authorization': token};
+              },
+            ),
+          );
+          if (stage == 'the network') networkGate = gate;
+          if (stage == 'the parser') format.gate = gate;
+          final ofA = load();
+          await until(
+            tester,
+            () => switch (stage) {
+              'its headers' => asked > 0,
+              'the network' => sent.isNotEmpty,
+              _ => format.started.isNotEmpty,
+            },
+          );
+          // The next user signs in before the call: what waits for its
+          // headers would get theirs.
+          token = 'Bearer b';
+          await clearedBy(tester, clear);
+          await settle(tester);
+          networkGate = format.gate = null;
+          final ofB = load();
+          addTearDown(ofB.close);
+          await until(tester, () => ofB.images.isNotEmpty);
+          expect(ofB.images, [16]);
+          gate.complete();
+          await settle(tester);
+          expect(ofA.images, everyElement(1));
+          ofA.close();
+          // One more listener of the next user, and what is kept.
+          final again = load();
+          addTearDown(again.close);
+          await until(tester, () => again.images.isNotEmpty);
+          expect(ofB.images, [16]);
+          expect(again.images, [16]);
+          expect(sent.where((user) => user == 'Bearer b'), hasLength(1));
+        });
+      }
+    }
+  }
+
   testWidgets('a parse in progress of a request without credentials goes on '
       'when the app calls clearAuthorized of the cache', (tester) async {
+    await openCache(tester);
     final format = GatedFormat()..gate = Completer<void>();
     NetImage.configure(formats: [format]);
     final open = Direct(NetImageProvider(url, cache: cache));

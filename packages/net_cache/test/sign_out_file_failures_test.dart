@@ -19,6 +19,8 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 const _a = 'Bearer secret-of-A';
 const _b = 'Bearer secret-of-B';
 const _length = 2000;
@@ -105,7 +107,14 @@ String _nameOf(_Kind kind) => switch (kind) {
   _ => 'the delete in ${kind.where}',
 };
 
+/// The tests run without the parts of interrupted downloads, which the cache
+/// does not keep, and with them (see [continueDownloads]).
 void main() {
+  group('without parts of downloads:', () => _tests(parts: false));
+  group('with the part of a download:', () => _tests(parts: true));
+}
+
+void _tests({required bool parts}) {
   late Directory root;
   late Directory directory;
   late NetCache cache;
@@ -220,6 +229,7 @@ void main() {
   }
 
   setUp(() async {
+    if (parts) continueDownloads();
     // Resolved, as a DiskStore takes it for the paths of its files (on
     // macOS the temporary directory is behind a link).
     root = Directory(
@@ -238,8 +248,8 @@ void main() {
     DiskStore.debugBeforeFileOperation = before;
     DiskStore.debugBeforeIndexAppend = (path) => before('append', path);
     cache = open(directory);
-    // What the user before stored: three responses and the part of a
-    // fourth; and a response of a request without credentials.
+    // What the user before stored: three responses and, with [parts], the
+    // part of a fourth; and a response of a request without credentials.
     for (final url in _stored) {
       await cache.get(url, headers: {'authorization': _a});
     }
@@ -378,13 +388,18 @@ void main() {
   }
 
   for (final signOut in _signOuts) {
+    final kinds = [
+      for (final kind in signOut.kinds)
+        if (parts || kind != _deletePartial) kind,
+    ];
+
     // Of the operations that the hooks of the store report: not the
     // write of a new index file, nor the directories made again.
     test('${signOut.name} does these kinds of file operation that the '
         'store reports to its hooks, and no other: a new kind needs its '
         'line in the tables of this file', () async {
       await signOut.run(cache);
-      expect(seen, signOut.kinds.toSet());
+      expect(seen, kinds.toSet());
       expect(errors, isEmpty);
       expect(await ofA(cache), isEmpty);
     });
@@ -392,7 +407,7 @@ void main() {
     // Each kind alone, the mark with each write of the index, and all of
     // them together.
     final indexWrites = [
-      for (final kind in signOut.kinds)
+      for (final kind in kinds)
         if (kind.where.startsWith('index')) kind,
     ];
     final markAndIndex = [
@@ -400,9 +415,9 @@ void main() {
         ('${_nameOf(_writeMark)} and ${_nameOf(kind)}', {_writeMark, kind}),
     ];
     final cells = <(String, Set<_Kind>)>[
-      for (final kind in signOut.kinds) (_nameOf(kind), {kind}),
+      for (final kind in kinds) (_nameOf(kind), {kind}),
       ...markAndIndex,
-      ('every file operation', signOut.kinds.toSet()),
+      ('every file operation', kinds.toSet()),
     ];
 
     // The mark could not be written, and then the removal could not be
@@ -411,13 +426,13 @@ void main() {
     // that the mark would not have removed again. A clear whose new index
     // cannot be written could not empty the store: it throws, and tells
     // that as well (as every clear that fails does).
-    for (final (name, kinds) in markAndIndex) {
+    for (final (name, refused) in markAndIndex) {
       for (final first in [true, false]) {
         final how = first ? 'fail once' : 'fail each time';
         final told = signOut.name == 'clear' ? 'twice' : 'once';
         test('${signOut.name}, when $name $how: onError is told $told that '
             'the sign-out is not complete', () async {
-          failing = kinds;
+          failing = refused;
           once = first;
           final threw = await signOut.run(cache);
           failing = {};
@@ -432,7 +447,7 @@ void main() {
       }
     }
 
-    for (final (name, kinds) in cells) {
+    for (final (name, refused) in cells) {
       for (final first in [true, false]) {
         final how = first ? 'fails once' : 'fails each time';
 
@@ -440,7 +455,7 @@ void main() {
             'is returned while the app runs, and no byte of it stays once '
             'the files can be deleted (after a flush, or after a second '
             'call when the first one threw or gave an error)', () async {
-          failing = kinds;
+          failing = refused;
           once = first;
           final threw = await signOut.run(cache);
           failing = {};
@@ -453,7 +468,7 @@ void main() {
         test('${signOut.name}, when $name $how: when bytes of the user before '
             'stay in the directory after the call, the call threw or onError '
             'was told that the sign-out is not complete', () async {
-          failing = kinds;
+          failing = refused;
           once = first;
           final threw = await signOut.run(cache);
           failing = {};
@@ -467,7 +482,7 @@ void main() {
           'after the call finds nothing of the user before when it starts '
           'again, or onError was told that the sign-out is not complete',
           () async {
-            failing = kinds;
+            failing = refused;
             once = first;
             final threw = await signOut.run(cache);
             failing = {};
@@ -489,7 +504,7 @@ void main() {
       }
     }
 
-    for (final kind in signOut.kinds) {
+    for (final kind in kinds) {
       final name = _nameOf(kind);
 
       Future<Future<bool>> held() async {

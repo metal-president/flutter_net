@@ -16,6 +16,8 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 final _t0 = DateTime.utc(2026);
 
 const _size = 2 << 20;
@@ -593,6 +595,7 @@ void main() {
     'a sign-out deletes at once the part of an authorized download whose '
     'continuation was let go while its read waited for a file slot',
     () async {
+      continueDownloads();
       const mb = 1 << 20;
       const headers = {
         'cache-control': 'max-age=3600',

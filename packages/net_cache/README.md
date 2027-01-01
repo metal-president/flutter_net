@@ -40,7 +40,12 @@ template has it only in the debug and profile manifests).
 
 - [Getting started](#getting-started)
   - [Signing out](#signing-out)
+    - [Other tabs](#other-tabs)
+    - [Credentials that the cache cannot see](#credentials-that-the-cache-cannot-see)
+    - [Credentials in another header](#credentials-in-another-header)
+    - [What an earlier version of the app stored](#what-an-earlier-version-of-the-app-stored)
     - [When a sign-out is not done](#when-a-sign-out-is-not-done)
+    - [When a session ends without a sign-out](#when-a-session-ends-without-a-sign-out)
     - [More about the call](#more-about-the-call)
 - [Freshness and retention](#freshness-and-retention)
 - [Defaults](#defaults)
@@ -134,24 +139,130 @@ need only one.
 
 ### Signing out
 
+Who adds the credentials decides what a sign-out takes:
+
+| The credentials are added by | At a sign-out |
+| --- | --- |
+| the app, to each request (`headers`, `headersBuilder`), on a device also as a `Cookie` header | `clearAuthorized`, as below. For another header than `Authorization` and `Cookie`, also pass [an `isAuthorized`](#credentials-in-another-header): without it, the call leaves their responses |
+| the HTTP client, or the browser (cookies on the web) | nothing for the cache, when [what differs by user stays out of the cache](#credentials-that-the-cache-cannot-see) |
+
+An app that calls `clearAuthorized` also:
+
+- lets no user sign in while the call fails, and makes it again when it starts
+  and no user is signed in, or when a sign-out had begun and was not done.
+- notes whose responses the cache holds, for a session that ends
+  [without a sign-out](#when-a-session-ends-without-a-sign-out).
+- lets the requests that write (a `PUT`, a `POST`) end before a sign-out, and
+  checks, before it shows or saves what a request returned (a profile, a renewed
+  token), that the user who made it is still the one signed in: a request that
+  was sent before a sign-out can still end after it.
+- asks for no URL that answers for the current user while none is signed in.
+- uses an HTTP client that keeps no cookies, when it passes a `Cookie` header:
+  one that keeps them would add those of the user before.
+- on the web, has the [other tabs](#other-tabs) load their page again at each
+  sign-out and sign-in, and the server send, with the responses that differ by
+  user, a `Vary` that names the header with the credentials
+  (`Vary: Authorization`, for example), or `Cache-Control: no-store`: the
+  browser has [a cache of its own](#on-the-web).
+
 Responses to authorized requests (by default, requests with an
 `Authorization` or `Cookie` header) are stored too, and marked. When the
 user signs out or switches accounts, call:
 
 ```dart
-// 1. Before the call: clear or replace the credentials of that user.
+// 1. Before the call: remove the credentials of that user.
 await cache.clearAuthorized();
-// 2. After it has returned: start the requests of the next user.
+// 2. After it has returned: save the credentials of the next user, and start
+//    their requests.
 ```
 
 Otherwise a URL that answers for the current user (such as a profile API)
 can return the previous user's stored response, unless the server sends
-`Vary: Authorization`. When `onError` gets an error whose
-`incompleteClear` is set, the sign-out is not done: see
-[When a sign-out is not done](#when-a-sign-out-is-not-done).
+`Vary: Authorization`.
 
-Clear or replace the credentials before the call. From the call on, make
-no request with the old ones, and no URL of `NetCacheProxy.urlFor` with
+The app can end during a sign-out, also before the call has written anything.
+So make the same call when the app starts and no user is signed in, or the call
+before was not done. And let no user sign in while the call fails:
+
+```dart
+/// Whether the last call left something, or did not end: see "When a sign-out
+/// is not done". A file that could not be deleted can still be there after a
+/// restart.
+var incomplete = false; // Here: what `note` wrote before.
+
+Future<void> note(bool value) async {
+  incomplete = value;
+  try {
+    // Here: write it where it outlasts the app (in its settings, for example),
+    // and wait until it is written.
+  } catch (_) {
+    // Go on: the call still removes what is stored.
+  }
+}
+
+/// Whether the call in progress failed.
+var failed = false;
+
+void onError(Object error, StackTrace stackTrace) {
+  if (error is NetCacheStoreException && error.incompleteClear != null) {
+    failed = true;
+    note(true);
+  }
+}
+
+final cache = NetCache(
+  store: DiskStore(
+    Directory('/path/to/cache/net_cache'),
+    maxBytes: 100 * 1024 * 1024,
+    onError: onError,
+  ),
+  onError: onError,
+);
+
+Future<bool> takeSteps() async {
+  final again = incomplete;
+  failed = false;
+  await note(true); // The app can end at any moment from here on.
+  try {
+    // Here: remove the credentials of the user.
+  } catch (_) {
+    failed = true; // The call still removes what is stored.
+  }
+  try {
+    // After a sign-out that failed, `clear`: it tells of the files that are
+    // left each time, and not only the first time.
+    await (again ? cache.clear() : cache.clearAuthorized());
+  } catch (_) {
+    failed = true;
+  }
+  if (!failed) await note(false);
+  return !failed;
+}
+
+/// The sign-out in progress: a second call meanwhile gets the same one.
+Future<bool>? running;
+
+/// Returns whether the next user can sign in.
+Future<bool> signOut() =>
+    running ??= takeSteps().whenComplete(() => running = null);
+
+/// Call it when the user signs out, and when the app starts and no user is
+/// signed in, or [incomplete] is true.
+Future<void> beforeSignIn() async {
+  if (await signOut()) {
+    // Show the sign-in.
+  } else {
+    // No sign-in: show an error, with a button that calls this again.
+  }
+}
+```
+
+(The index file of a `DiskStore` can keep the URLs of the removed responses
+for a long time: see [More about the call](#more-about-the-call). `clear`
+removes them.)
+
+Remove the credentials before the call. From the call on, make
+no request with them, and no URL of `NetCacheProxy.urlFor` with
 them: for the cache, such a request is one of the next user, and its
 response is stored. Start the requests of the next user when the call has
 returned. One that starts during the call still gets nothing that the
@@ -162,27 +273,104 @@ response is stored as usual. `peek`, `contains`, `entries` and
 `storedHeaders` (of an entry that holds only some of the headers) wait in
 the same way, and find nothing after that time.
 
-On the web, the browser keeps an HTTP cache of its own, which the call
-does not empty, and the tabs of a site share the database of an
-`IndexedDbStore`: the call removes what every tab stored there, and the
-other open tabs sign out too, once they learn of it. See
+With `net_image`, wait for `NetImage.clearAuthorized()` or
+`NetImage.clearAll()` in the same way. Without a `cache`, they sign out of the
+caches that show images; make the call with each other one as well:
+
+<!-- no-check -->
+```dart
+// 1. Before the call: remove the credentials of that user.
+await NetImage.clearAuthorized();
+await cache.clearAuthorized(); // The one of the other requests.
+// 2. After it has returned: save the credentials of the next user, and start
+//    their requests.
+final profile = await cache.get(profileUrl, headers: headersOfNextUser);
+```
+
+Such a call signs out of the caches in steps, and each step ends the
+authorized requests that wait by then (see below), also one that the app made
+since the call. When such a request ends with a `NetCacheCancelledException`,
+make it again. (A public one can end so too, when an image is first loaded
+through its cache while the call runs.)
+
+A `removeWhere` with `forSignOut` alone is no sign-out: call
+`clearAuthorized` first (with `net_image`, `NetImage.clearAuthorized` does
+both).
+
+If several `NetCache` objects share a store, make the call with each of
+them, and start the requests of the next user when all of these calls have
+returned. (On the web, an authorized one can still end in the 2 seconds after
+that: see [On the web](#on-the-web).) What is said above of a request that
+starts during the call holds only for a store that one `NetCache` uses.
+
+On the web, the browser keeps an HTTP cache of its own, which the call does not
+empty, and the tabs of a site share the database of an `IndexedDbStore`: the
+call removes what every tab stored there, and the other open tabs sign out too,
+once they learn of it. When more than one tab can be open, give each user a
+database of their own (a `name` with the SHA-256 of the user's id): so the next
+user gets nothing that a tab still wrote while it closed. Note each `name`
+before you open it (in `localStorage`, for example), and keep the note. When the
+page loads, and when a user signs in, call `clear` on the databases of the users
+who are not signed in, in this tab or in another one, and on the one that all
+users shared before. (In a tab that still uses the database, a `clear` ends the
+requests that wait, and images that still load end with an error.) See
 [On the web](#on-the-web) for both.
 
-What the call does:
+#### Other tabs
 
-- Authorized requests still in progress do not store their responses
-  after it.
+Each tab has a cache of its own. With another store than an `IndexedDbStore`,
+such as the default `MemoryStore`, it learns nothing of a sign-out in another
+tab. So at each sign-out, before the next user signs in, and after each request
+that signs in, also when it failed or got no answer, tell the other tabs (with a
+`BroadcastChannel`, for example). Have each one clear its cache, close it, and
+load the page again, also when one of the first two fails or does not end within
+a time limit. (Without the `clear`, a tab that was stopped can have stored a
+response since, and without the `close`, a request that waits can still go out
+while the page ends.) An upload in another tab ends then, too: let it end first.
+When a page loads, have it listen for these messages first, and then ask who is
+signed in.
+
+The browser can stop a tab in the background, and the message reaches it late.
+So when a tab comes to the front again, or its window gets the focus (at
+`visibilitychange`, `pageshow` and `focus`), check whether the user who is
+signed in now is the one that the page shows (ask the server, not the cache,
+with `no-store` on its answer), and do the same when not. When no answer comes,
+ask again later. The browser can also show a page again as it was, when the user
+goes back to it from another one, such as a page of the server on which another
+user has signed in: `pageshow` tells so (`persisted`). Hide the page then, and
+load it again at once, without the check.
+
+#### What the call does
+
+- Authorized requests still in progress do not store their responses after it.
+  And no request still in progress, authorized or not, returns anything of the
+  store after it, or is sent any more: one that waited for the store, for its
+  `headersBuilder`, for a connection, for a retry, for the body of another
+  request for the same response, or for the server to confirm its stored
+  response fails with `NetCacheCancelledException`. What the server itself
+  answers to a request that was sent before the call still arrives (but for an
+  error such as a 503 when there is a stored response, and for a `getFile`
+  whose body has arrived and is not stored yet: both can end with that
+  exception too). So does the rest of a body that is being read, also a stored
+  one that a `get` found before the call and waits for, but for a large one
+  that the app stopped reading for 2 seconds or more (a public file or a paused
+  video too): the cache can have given up its connection (see **Flow control**
+  in [Network behavior](#network-behavior)), does not ask for the rest any
+  more, and the body ends with the same exception once it is read on. (A
+  request that writes at the server, such as a `PUT` or a `POST` without
+  `CachePost`, is sent all the same: let it end before the call.) Catch this
+  exception where a request can be in progress at a sign-out: it is no failure
+  of the network, and the same request can be made again at once, with the
+  credentials of the user who is signed in by then. A request made after the
+  call does not fail so (but see above for `net_image`).
 - When the store cannot remove some of these responses (a store of your
   own whose `remove` throws, or an `IndexedDbStore` whose database
-  refuses), or the parts of their interrupted downloads (also a
-  `DiskStore` that cannot delete the files of a part that the call
-  removes), or cannot list them, the call does not throw. Those
-  responses are not returned, and those parts are not continued, while
-  the app runs (on the web: in this tab); their removal is tried again
-  at the next `flush`, `clearAuthorized`, `clear` and `close`; and
-  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
-  set, with their number, at the call and at each `flush` at which some
-  are still there.
+  refuses), or cannot list them, the call does not throw. Those
+  responses are not returned while the app runs (on the web: in this
+  tab); their removal is tried again at the next `flush`,
+  `clearAuthorized`, `clear` and `close`; and `onError` gets one
+  `NetCacheStoreException` whose `incompleteClear` is set, with their
+  number, at the call and at each `flush` at which some are still there.
   The count that the call returns leaves them out, and so do `entries()`,
   `storedHeaders`, `removeWhere` and `remove` (`count()` and
   `totalBytes()` do not). A
@@ -198,32 +386,31 @@ What the call does:
   more such error, which says so: the store may return them when it is
   opened next, so call `clearAuthorized` then, before anything reads the
   cache.
-- A `DiskStore` also deletes again, at each `clearAuthorized` and
-  `clear`, the files of the parts of interrupted downloads that it
-  removed before (with `remove`, a `clear`, a response that took the
-  place of a part, or to make room) and could not delete then, of any
-  request. While some are left, the call does not throw either:
-  `onError` gets one `NetCacheStoreException` whose `incompleteClear` is
-  set, and the store tries again at the next of these calls and when it
-  closes (the `onError` of the store gets the error then). The next
-  start removes such a part of an authorized request again (see
-  `pending-clear` below); one of another request that is left can be
-  continued by a later start of the app.
+- A `DiskStore` deletes the parts of interrupted downloads that an
+  earlier version kept in its directory when it opens, and uses none of
+  them (see [Network behavior](#network-behavior)). It tries again to
+  delete the files that it could not delete then at each
+  `clearAuthorized` and `clear`. While some are left, the call does not
+  throw either: `onError` gets one `NetCacheStoreException` whose
+  `incompleteClear` is set, and the store tries again at the next of
+  these calls, when it closes and when it opens next.
 - When a `DiskStore` cannot delete the body files of the responses that
   the call removed, the call does not throw either: `onError` gets one
   `NetCacheStoreException` whose `incompleteClear` is set, with their
   number (after a `clear`, the `onError` of the store gets it). When the
-  call left something else too (a response, or a part as above),
+  call left something else too (a response, or files as above),
   `onError` gets the report of that alone, and the next start deletes
   those files with the rest (see `pending-clear` below). No entry
   names those files, so none of them is returned; the store tries again
   to delete them when the app calls `flush` and when it closes, and up to
-  16 of them at each flush that it starts by itself (not the metadata
-  file of a part), and deletes them when it opens next.
+  16 of them at each flush that it starts by itself, and deletes them
+  when it opens next.
 - It returns once the store wrote the removal (a `DiskStore` its index,
-  with the files deleted), so that an app that ends or is killed right
-  afterwards does not find those responses when it starts again. When
-  the store cannot write its index then, the call returns all the same:
+  with the files deleted; those that an earlier run left without an entry,
+  when it ended, go shortly after the store opened, and are not returned), so
+  that an app that ends or is killed right afterwards does not find those
+  responses when it starts again. When the store cannot write its index
+  then, the call returns all the same:
   the store tries again by itself, and `flush`, another
   `clearAuthorized` and `close` try at once. `onError` gets the failure,
   also when any other flush met it first: a `DiskStore` then writes its
@@ -233,7 +420,8 @@ What the call does:
 - A `DiskStore` writes a file named `pending-clear` in its directory
   before the removal, with its scope (the responses of authorized
   requests; all of them for a `clear`), and deletes it once the removal
-  is written and synced, and no file of a part that it removed is left.
+  is written and synced, and none of the files of an earlier version
+  above is left.
   When the app ends or is killed before that, the next start finds the
   file and removes that scope again before the store returns anything
   (what the next user stored before the app ended included), and deletes
@@ -245,7 +433,7 @@ What the call does:
     list them, with their URLs, until each is first read; none of them
     is returned, unless their files could not be deleted either
     (`onError` got that failure too): then the next start can return
-    them, and continue the parts of their downloads.
+    them.
   - A store that works in memory since it opened, or that could not open
     its directory, deletes there what earlier runs stored only when it
     can take the directory during the call, or when it closes: see
@@ -267,15 +455,99 @@ What the call does:
     written shortly before the power loss: the next start then does not
     remove the scope again.
 
+#### Credentials that the cache cannot see
+
+A cookie jar of the HTTP client, or the browser, can change the credentials at
+any moment, and the cache cannot see it. So, in such an app:
+
+- **Keep what differs by user out of the cache**: send all requests of a user
+  with the HTTP client itself, those that write (`PUT`, `POST`, `PATCH`,
+  `DELETE`) too. One that waits in the cache is sent with the credentials of the
+  moment at which it goes out. Only what is the same for everyone goes through
+  the cache.
+- **Get the bytes of the images of a user with that HTTP client, and show them
+  with `Image.memory`.** Drop these bytes when the user changes, also those that
+  arrive only then. (`Image.network` and `NetImage` keep an image under its URL,
+  and `Image.network` does not use that client.)
+- **In a browser, load the page again when the user changes**: at each sign-out,
+  and after each request that signs in, in the [other tabs](#other-tabs) too.
+  Have the server send `Cache-Control: no-store` with what differs by user: the
+  browser has [a cache of its own](#on-the-web).
+
+When an earlier version of the app did send them through the cache, see
+[What an earlier version of the app stored](#what-an-earlier-version-of-the-app-stored).
+
+An app that keeps the responses of its users adds the credentials to each
+request itself, on a device also as a `Cookie` header, and signs out as above.
+(In a browser, do not give up `HttpOnly` cookies for this: no script can read
+them.)
+
+#### Credentials in another header
+
+The cache sees only the headers it is given. Add credentials with
+`headers`, `headersBuilder` or a wrapper around the cache, not inside the
+injected `http.Client`: headers added there are invisible to the cache
+(but for those that the `request` of its response shows, such as those
+that a `RetryClient` added before it sent the request again), so the
+response is neither marked nor matched by `Vary`. For credentials in
+another header than `Authorization` and `Cookie`, pass your own test:
+
+```dart
+final cache = NetCache(
+  isAuthorized: (headers) =>
+      hasCredentialHeaders(headers) ||
+      headers.keys.any((name) => name.toLowerCase() == 'x-api-key'),
+);
+```
+
+Let it answer from the headers it is given, and not from the state of the app
+(`user != null`, for example), which can change while a request is in progress.
+Compare the names of the headers with `containsKey`, which finds a name in any
+case, or with `toLowerCase()`, as above: a test that compares them in another
+way is asked with the names as the app gave them, in lower case (`x-api-key`)
+and with capitals (`X-Api-Key`), and with no other spelling (`X-API-Key`, for
+example). When the HTTP client or the browser adds the credentials, the headers
+do not show them: see
+[Credentials that the cache cannot see](#credentials-that-the-cache-cannot-see).
+A request for which the test told true once stays an authorized one, and one for
+which it throws counts as one too (a warning in the log tells so).
+
+`NetImage` has two caches of its own, which do not get this test: when images
+take such a header, set both `NetImage.defaultCache` and `NetImage.memoryCache`
+to a `NetCache` with the same `isAuthorized` before the first image loads, and
+give them no directory (or `name`) that they used before, for the reason that
+follows.
+
+#### What an earlier version of the app stored
+
+Give the cache another directory (an `IndexedDbStore` another `name`), and
+remove the old one each time the app starts or a page loads (delete the
+directory, or call `clear` on a `NetCache` with a store of the old `name`), when
+an earlier version of the app:
+
+- sent what differs by user through the cache although the HTTP client or the
+  browser adds the credentials.
+- stored responses before its `isAuthorized` counted the header with the
+  credentials (it passed none, or one that did not count that name): they have
+  no mark, and a sign-out leaves them.
+
 #### When a sign-out is not done
 
 Give a `DiskStore` an `onError` of its own as well: the failure of a
 flush that the store starts by itself goes to that one, and not to the
 `onError` of the cache. Treat an error whose `incompleteClear` is set as
 a sign-out that is not done, when either of the two gets it during the
-call or afterwards: call `clearAuthorized` again (once the call has
-returned, not from `onError`), or `clear`, which throws when the clear of
-the store fails. For a store that could not open its directory, see
+call or afterwards: sign out again (once the call has returned, not from
+`onError`), and let no user sign in before a sign-out ends without such an
+error. (`clear` also throws when the clear of the store fails.) When it fails
+each time, because the directory cannot be used, for example, give the cache
+another directory, and keep to that one. The one before can still hold what
+earlier users stored: do not use it again, and delete it when that is possible.
+A `DiskStore` that could not open its directory does not try again, and each
+sign-out fails: `await store.isDiskAvailable()` returns false then (a method of
+the `DiskStore`, not of the cache). Once the directory can be used, close that
+cache, make it again with a new `DiskStore` on the same directory, and sign out
+with the new one. See also
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 An `IndexedDbStore` and a store of your own keep no mark like the file
 `pending-clear` (above): when the page loads again or the app starts
@@ -286,6 +558,28 @@ call `clearAuthorized` (`clear` when its `incompleteClear` is
 `CacheClearScope.all`) before the first request, until a call ends
 without that error.
 
+A file that `getFile` returned from a cache without a `DiskStore`, or that is
+temporary, is known to that cache alone: when it cannot be deleted at a
+sign-out, sign out again with the same cache. When the app ends before one, the
+files of a cache without a `DiskStore` stay: give a cache whose files hold what
+belongs to a user a `DiskStore`, or keep the paths of these files, and delete
+them.
+
+A `DiskStore` whose directory another store holds, as when the app runs twice
+at the same time, cannot sign out either: give each its own directory. And do
+not close the cache before a sign-out: `clearAuthorized` and `clear` of a closed
+one throw a `StateError`, and `NetImage.clearAuthorized` only logs that.
+
+#### When a session ends without a sign-out
+
+A session can expire, or end at the server, and then another user can sign in.
+When the app learns of the end, call `beforeSignIn`, as at a sign-out. It does
+not learn of it when it was closed meanwhile. So note whose responses the cache
+holds, where the note outlasts the app (its settings, for example): write it
+before the first request of a user, and delete it when a sign-out is done. When
+the app starts, and when a user signs in, and the note names another user or
+none, call `clearAuthorized` before their first request.
+
 #### More about the call
 
 With `net_image`, call `NetImage.clearAuthorized(cache: cache)` instead,
@@ -293,6 +587,21 @@ for a cache that it shows images from: that call also removes the images
 that `NetImage.put` stored under the URLs that were loaded with
 credentials, and drops the decoded images at the call (after a call on
 the cache itself, `net_image` drops them once the cache has removed).
+An app that stays on the same screen after a sign-out waits for that call, and
+then gives the screen another `key`, so that every image on it loads again:
+
+<!-- no-check -->
+```dart
+// The images are below a KeyedSubtree(key: _images, child: ...).
+await NetImage.clearAuthorized(); // or NetImage.clearAll()
+if (!mounted) return;
+setState(() => _images = UniqueKey());
+```
+
+Without the new key, an image that waited at the call, also a public one, can
+show its error, also some time after the call: when it waited for a connection
+or a retry, once its turn comes. `NetImage.retryAll()` loads the ones again that
+show their error by then.
 
 The details:
 
@@ -311,11 +620,10 @@ The details:
 - A file that a reader is still reading stays until the reader has read
   it, or let go of it (with a response whose body is never read and that
   the app still holds: until the store is opened next; closing the cache
-  does not delete that file), for the body of a stored response and for
-  the part of an earlier download that such a request continues. A read
-  whose stream was cancelled closes the file a moment later, later on
-  Windows: the call, `flush` and `close` wait for that, 1 second at most,
-  so that the file is gone when they return. They do not wait for the
+  does not delete that file). A read whose stream was cancelled closes the
+  file a moment later, later on Windows: the call, `flush` and `close`
+  wait for that, 1 second at most, so that the file is gone when they
+  return. They do not wait for the
   read of an encrypted body that still waits for a file slot (all
   `maxOpenFiles` in use): its file goes once that read has one, or as the
   store closes (on Windows, when the store is opened next).
@@ -326,9 +634,8 @@ The details:
 - A `NetCacheProxy` of the cache takes a new token: from the call on, it
   refuses the URLs that it made before, also those made without headers
   (see [Video and audio players](#video-and-audio-players)).
-- A stored response that an authorized request revalidates, and a
-  download that an authorized request started and another one continues,
-  count as authorized too.
+- A stored response that an authorized request revalidates counts as
+  authorized too.
 - `clear` does the same, also when the store cannot be emptied: it then
   throws what the store threw, `onError` gets it as well (once, as a
   `NetCacheStoreException` whose `incompleteClear` is
@@ -382,29 +689,14 @@ replaced or removed, and such an entry no longer matches a request.
 `storeAuthorizedResponses` chooses where these responses go:
 `AuthorizedStorage.store` (the default; on disk with a `DiskStore`),
 `AuthorizedStorage.memoryOnly` (never written to the device; for API data
-that must not stay on it) or `AuthorizedStorage.none`. With the last two,
-an authorized download keeps no partial body. A stored response that an
-authorized request revalidates moves to memory with `memoryOnly`, and
-stays as it was with `none`. With `memoryOnly`, one too large for memory
-stays as it was, unless it was stored for an authorized request (with
+that must not stay on it) or `AuthorizedStorage.none`. What the store holds
+already is still returned with `none`: call `clear` once when you change to it.
+A stored response that an authorized request revalidates moves to memory with
+`memoryOnly`, and stays as it was with `none`. With `memoryOnly`, one too large
+for memory stays as it was, unless it was stored for an authorized request (with
 `store`): that one is removed, and a GET that revalidated it downloads it
-again. A shared cache
-(see [Shared cache](#shared-cache)) uses neither this setting nor
-`clearAuthorized`.
-
-The cache sees only the headers it is given. Add credentials with
-`headers`, `headersBuilder` or a wrapper around the cache, not inside the
-injected `http.Client`: headers added there are invisible to the cache, so
-the response is neither marked nor matched by `Vary`. For credentials in
-another header, pass your own test:
-
-```dart
-final cache = NetCache(
-  isAuthorized: (headers) =>
-      hasCredentialHeaders(headers) ||
-      headers.keys.any((name) => name.toLowerCase() == 'x-api-key'),
-);
-```
+again. A shared cache (see [Shared cache](#shared-cache)) uses neither this
+setting nor `clearAuthorized`.
 
 `clearAuthorized` removes what the cache marked, and the cache marks a
 response when `isAuthorized` found credentials in the headers of its
@@ -423,30 +715,52 @@ call leaves:
   itself. A browser adds its cookies to the requests to the origin of
   the page, and to those to other origins when the `withCredentials` of
   the `BrowserClient` is true; a client that keeps cookies of its own
-  can add them as well.
+  can add them as well. The cache cannot see them, and takes the requests
+  of two users for the same: see
+  [Credentials that the cache cannot see](#credentials-that-the-cache-cannot-see).
 - What `put` and `putStream` stored without `authorized: true`, unless
   it replaced a response that was marked: it keeps that mark.
 - A response to a request without credentials that is stored with its
   `Set-Cookie` header (`storeSetCookie: true`).
 
-When such responses differ by user, send a header that `isAuthorized`
-counts as well (for a client that adds the credentials by itself,
-`isAuthorized: (_) => true` marks every response to a request), give
-each user's responses a `cacheKey` of their own, or remove them when the
-user signs out (`remove` and then `flush`, which writes the removal, or
-`clear`). What `put` and `putStream` store for one user takes
-`authorized: true` (or a `cacheKey` for each user, or that removal): a
-header does not mark it. `remove` and `clear` do
-not stop a request of that kind whose body is still arriving: its
-response is stored when it ends. Cancel such requests first
-(`abortTrigger`), or remove again once they have ended; a `cacheKey` for
-each user needs neither. `close` waits for the `remove` and
-`removeWhere` calls in progress before it closes the store, also for
-those called right before it in the same turn and not waited for, for
-5 seconds at most: one that has not ended then stops, and returns what
-it removed, with a warning in the log (but for a store whose removal
-never ends, under the id of an entry that a response or a `put` is to
-replace: see `close`).
+When such responses differ by user, keep those whose credentials the HTTP client
+adds out of the cache. For the others, send a header that `isAuthorized` counts
+as well, give each user's responses a `cacheKey` of their own (and sign out as
+shown above all the same: it ends the requests that wait), or remove them when
+the user signs out (`remove` and then `flush`, which writes the removal, or
+`clear`).
+What `put` and `putStream` store for one user takes `authorized: true` (or a
+`cacheKey` for each user, or that removal): a header does not mark it.
+
+A `cacheKey` for each user has the user in it, before what they share:
+
+```dart
+const userId = '42'; // the user who is signed in
+final profile = await cache.get(
+  Uri.parse('https://example.com/me'),
+  cacheKey: 'user-$userId/me',
+);
+
+// When the user changes, sign out as shown above all the same.
+```
+
+A user added after the URL with a `#` does not separate them: a key that
+is a URL is used without its `#` and what comes after it.
+
+`remove` and `removeWhere` do not stop a request of that kind that is still in
+progress: its response is stored when it ends, and the same request made
+meanwhile shares it. After a `clear`, or a `removeWhere` with `forSignOut`, the
+response of one that was sent before is stored as well when it ends, but one
+that still waits ends with an exception, and the same request made after the
+call shares none with those made before (see above). An `abortTrigger` ends
+such a request, but not the one that the cache makes in the background after it
+returned a stale response (`stale-while-revalidate`); a sign-out as shown above
+covers both. `close` waits for the `remove` and `removeWhere` calls in progress
+before it closes the store, also for those called right before it in the same
+turn and not waited for, for 5 seconds at most: one that has not ended then
+stops, and returns what it removed, with a warning in the log (but for a store
+whose removal never ends, under the id of an entry that a response or a `put`
+is to replace: see `close`).
 
 ## Freshness and retention
 
@@ -507,7 +821,7 @@ never overridden.
 | `getFile`: kept from eviction until `release()` / temporary files removed after | 24 hours / 24 hours |
 | Persistent store on the web | None (`IndexedDbStore`, 50 MB, when passed) |
 | Store encryption | None (`cipher:` of `DiskStore` and `IndexedDbStore`, see [Encryption](#encryption)) |
-| Continuing interrupted downloads (`resume`) | Yes, with a store that keeps partial bodies, from 512 KB received; partial bodies removed 24 hours after their last bytes |
+| Interrupted downloads | Start from the beginning (`resume` has no effect) |
 | Local proxy for players (`NetCacheProxy`): headers for other hosts in HLS playlists / largest playlist rewritten | Not sent (`headersForOtherHosts`) / 4 MB (`maxPlaylistBytes`) |
 | Log level | `LogLevel.warning` |
 
@@ -594,8 +908,13 @@ final response = await cache.post(
 
 Headers are not part of the cache key; a server that varies a response by
 a header says so with `Vary`, and each variant is stored separately.
+Without `Vary`, the stored response to a request with credentials is
+returned to every request for that URL, also to one without credentials (a
+[shared cache](#shared-cache) stores fewer of these responses).
 `headersBuilder` creates headers asynchronously (for example an access
-token) and is called only when the network is needed.
+token) and is called only when the network is needed, for a `GET` and for a
+`POST` with `cachePost`. For any other request, such as a `PUT`, it is not
+called: give that one its `headers`.
 
 URLs that change for the same content, such as signed URLs, would never
 hit the cache. Give such a response a stable `cacheKey`, and use
@@ -632,6 +951,11 @@ await cache.flush(); // Waits for bodies being stored, writes metadata.
 await cache.clear();
 await cache.close();
 ```
+
+For a button that empties the cache, use `cache.removeWhere((entry) => true)`:
+the requests in progress go on (a `getFile` whose body is removed before its
+file is ready ends with a `NetCacheStoreException`: call it again). `clear` is
+a sign-out as well, and ends some of them (see [Signing out](#signing-out)).
 
 What `put` and `putStream` store is marked as the response of an
 authorized request with `authorized: true`, and when it replaces one that
@@ -731,7 +1055,7 @@ the temporary file; files left over are deleted after 24 hours
 same directory opens. `AuthorizedStorage.memoryOnly` does not change this:
 `getFile` writes the body of such a response to a temporary file too.
 
-`clearAuthorized` (which does nothing in a shared cache) deletes the files
+`clearAuthorized` (which removes nothing in a shared cache) deletes the files
 that `getFile` returned for authorized requests: a temporary file at once,
 and a stored file with its entry, also while it is protected. `clear`
 deletes every file that `getFile` returned. To free space and keep the
@@ -742,9 +1066,11 @@ who signs out). (While the store is within its limits, `trim` removes
 only the entries not used for `maxUnusedAge`.) A `getFile` of an
 authorized request that is still in progress when one of them starts
 throws `NetCacheCancelledException`, and what it wrote is deleted before
-the call returns; it does not download the body again with the headers it
-was given. A file that cannot be deleted (one that a player holds open on
-Windows, for example) goes to `onError` as a `NetCacheStoreException` with
+the call returns; it does not start over with the headers it was given
+(nor after a `removeWhere` with `forSignOut`: it throws as well where it
+would; one with a `headersBuilder` counts as authorized there). A file
+that cannot be deleted (one that a player holds open on Windows, for
+example) goes to `onError` as a `NetCacheStoreException` with
 `incompleteClear`, and deleting it is tried again at the next `flush`,
 `clearAuthorized`, `clear` and `close`. The files that an earlier run left
 without a `DiskStore` are not known to a sign-out: they go as other files
@@ -802,7 +1128,7 @@ the end plays again without the network.
   only from the origins registered with `urlFor` (or found in an HLS
   playlist), and `headers` stay in the proxy instead of the URL.
 - **Signing out.** `clearAuthorized` and `clear` of the cache (of a shared
-  cache, `clear` alone: `clearAuthorized` does nothing there) make the
+  cache, `clear` alone: `clearAuthorized` leaves them there) make the
   URLs that `urlFor` made before unusable, also those made without
   `headers`: the proxy takes a new token in the call. Stop the players of
   the previous user before the call. A player that still uses such a URL
@@ -810,11 +1136,10 @@ the end plays again without the network.
   and sends nothing for them, and the proxy closes the connections of the
   requests for URLs made with `headers` that it had accepted before the
   call, once the call has removed the responses from the store. A download
-  that another request of the app shares goes on for that request. Until
-  they are ended, the requests of the proxy can still reach the server
-  with those headers (such as one that waited to be sent, a retry or a
-  revalidation), and a request to the server for one of them can also
-  start afterwards (such as a revalidation in the background):
+  that another request of the app shares goes on for that request. After the
+  call, nothing more is sent to the server for them, such as one that waited
+  to be sent, a retry or a revalidation (but in a shared cache, whose
+  requests that are not authorized ones go on until they are ended):
   [Signing out](#signing-out) says what becomes of the responses of
   requests in progress. Make the URLs anew, with the headers of the next
   user (and those without `headers` too), and use them when the call has
@@ -824,17 +1149,20 @@ the end plays again without the network.
   credentials (by default it takes `Authorization` and `Cookie`) need the
   `isAuthorized` of the cache as well (see [Signing out](#signing-out)):
   to the cache, the requests of such a URL are not those of a user, so
-  `clearAuthorized` leaves what they stored, and the part of a download
-  that the proxy ended stays after either call: a request of the next
-  user for that URL can get them.
+  `clearAuthorized` leaves what they stored: a request of the next user
+  for that URL can get it.
 
-  The requests in progress for a URL made without `headers` are not ended
-  (also one that is being answered from a stored response of an authorized
-  request), and the URLs of the proxy in a playlist that one of them gets
-  have the earlier token, and are refused. **HLS** below says which URLs
-  of a playlist get the headers of the playlist (`headersForOtherHosts`).
-  The responses of those that do not are not those of an authorized
-  request, so `clearAuthorized` leaves them, and `clear` removes them.
+  The proxy does not close the connections of the requests in progress for a
+  URL made without `headers` (also of one that is being answered from a
+  stored response of an authorized request). But one that still waits at the
+  call gets a 502, and a video that the player stopped reading for 2 seconds
+  or more can end when it is read on (see [Signing out](#signing-out));
+  `onError` is not told of either. The URLs of the proxy in a playlist that
+  one of them gets have the earlier token, and are refused. **HLS** below
+  says which URLs of a playlist get the headers of the playlist
+  (`headersForOtherHosts`). The responses of those that do not are not those
+  of an authorized request, so `clearAuthorized` leaves them, and `clear`
+  removes them.
 - **URLs.** A proxy URL is
   `http://127.0.0.1:<port>/<token>/<origin>/<path>?<query>`, with the
   original path and query, so relative URLs in playlists and manifests
@@ -843,10 +1171,9 @@ the end plays again without the network.
   `Range`, `bytes=0-`, or a range from 0 to the end of the body when an
   earlier response told the length (players ask for one after a probe
   such as `bytes=0-1`). When the player disconnects, the fetch is cancelled
-  (unless another request shares it), and a part long enough is kept and
-  continued by the next request (see `ResumeOptions`). Other ranges come
-  from a complete stored body, or go to the server unchanged and are not
-  stored.
+  (unless another request shares it), and the next request starts from
+  the beginning. Other ranges come from a complete stored body, or go to
+  the server unchanged and are not stored.
 - **HLS.** Playlists (by their `Content-Type`, or a body that starts with
   `#EXTM3U`) are returned with their segment, playlist and `URI`
   attribute URLs pointing to the proxy. Key URLs (`EXT-X-KEY`,
@@ -925,14 +1252,16 @@ reports a network error).
   <true/>
   ```
 
-`close()` stops the server and the requests in progress (a part that can be
-continued is kept).
+`close()` stops the server and the requests in progress.
 
 ## Network behavior
 
 - **Coalescing.** Requests for the same response at the same time share
   one network request. Cancelling one does not affect the others; the
-  download stops when all are cancelled.
+  download stops when all are cancelled. A request made after
+  `clearAuthorized`, `clear` or a `removeWhere` with `forSignOut` was
+  called shares none with those made before (see
+  [Signing out](#signing-out)).
 - **Limits.** At most 6 requests per host and 12 in total run at once; a
   cancelled request leaves the queue without being sent.
 - **Flow control.** When every reader of a download has 4 MB received
@@ -965,24 +1294,16 @@ continued is kept).
 - **Cancellation.** Pass `abortTrigger` (or send an `http.AbortableRequest`):
   the request is aborted with the client's abort support, and the response
   is not stored.
-- **Interrupted downloads.** When a download that would be stored stops
-  (the connection drops, it times out or it is cancelled) after at least
-  512 KB, the received bytes are kept as a partial body, if the response
-  is a 200 with `Accept-Ranges: bytes`, a `Content-Length`, a strong
-  validator (an `ETag` that is not weak, or a `Last-Modified` at least one
-  second before the `Date`) and no `Content-Encoding`. The next request for
-  the same key sends `Range: bytes=<received>-` and `If-Range`, and returns
-  the whole body as a 200 (`CacheInfo.resumedFrom` tells how many bytes
-  came from the partial body; `getFile` progress starts there). A 200
-  starts over; a 416 or a 206 for another range or version drops the
-  partial body and downloads it all again. A partial body is never
-  returned as a response (not offline, not with `cacheOnly`), counts
-  toward the store's size, is evicted after the entries past their
-  eviction time and before the others, and is removed 24 hours after its
-  last bytes. `DiskStore` keeps partial bodies across restarts; the memory
-  layer, `MemoryStore` and `IndexedDbStore` do not. `ResumeOptions` sets the minimum and the
-  lifetime (`ResumeOptions.none` turns it off). A request with its own
-  `Range` header is never continued this way.
+- **Interrupted downloads.** A download that stops before its end (the
+  connection drops, it times out or it is cancelled) starts from the
+  beginning at the next request: nothing that arrived is kept.
+  `ResumeOptions`, and the partial bodies of a store
+  (`CacheStore.keepsPartialBodies`), have no effect. A `DiskStore`
+  deletes the partial bodies that an earlier version kept when it opens;
+  the cache removes those of a store of your own at `clear` (at
+  `clearAuthorized`, those of authorized requests) and at the first
+  `trim`, which the app calls or a request starts: the first one made a
+  minute or more after the cache was first used.
 - **Retries.** With `RetryOptions(maxRetries: n)`, network errors,
   timeouts, 408, 429, 500, 502, 503 and 504 are retried for GET, HEAD and
   OPTIONS, with exponential backoff, jitter and `Retry-After`. PUT and
@@ -1088,12 +1409,11 @@ Among others:
   as it is, and its 206 is not stored.
 - Several ranges, units other than `bytes` and `If-Range` go to the
   server as they are.
-- An interrupted download is continued with `Range` and `If-Range` (see
-  [Network behavior](#network-behavior)).
 
-Not supported: storing 206 responses of other requests (ranges are never
-pieced together into a body, except to continue the cache's own
-download) and answering several ranges at once (`multipart/byteranges`).
+Not supported: storing 206 responses (ranges are never pieced together
+into a body, except to go on with a download that paused: see "Flow
+control" in [Network behavior](#network-behavior)) and answering several
+ranges at once (`multipart/byteranges`).
 
 ### Shared cache
 
@@ -1104,6 +1424,12 @@ renderer, for example) can cache upstream responses with a shared cache:
 final cache = NetCache(shared: true);
 ```
 
+Keep the default (`shared: false`) in an app whose users sign in: this setting
+is for a server that answers many users. When the HTTP client of the server
+adds the credentials of a user, the headers given to the cache do not show them:
+keep these requests out of the cache (see
+[Credentials that the cache cannot see](#credentials-that-the-cache-cannot-see)).
+
 A shared cache returns a stored response to anyone, so it follows the
 rules of RFC 9111 for shared caches:
 
@@ -1113,25 +1439,33 @@ rules of RFC 9111 for shared caches:
 - `private` responses are not stored (`NotStoredReason.private`).
 - A response to an authorized request (see `isAuthorized`) is stored only
   with `public`, `s-maxage` or `must-revalidate`
-  (`NotStoredReason.authorized` otherwise). `storeAuthorizedResponses` and
-  `clearAuthorized` do not apply.
+  (`NotStoredReason.authorized` otherwise). `storeAuthorizedResponses` does
+  not apply, and `clearAuthorized` removes nothing. At a sign-out, the
+  requests in progress go on, but for the authorized ones: one that waits
+  ends with a `NetCacheCancelledException`, also at a `clear`. To free room
+  only, call `removeWhere((_) => true)` in place of `clear`: the requests
+  in progress go on.
 - `Set-Cookie` is never stored, even with `storeSetCookie: true`.
 - Responses that a private cache stored in the same store are returned
   only when a shared cache could have stored them.
 
 ## On the web
 
-- The browser has its own HTTP cache under `fetch`. It turns 304 responses
-  into 200 responses, so `revalidated` is not always reported, and the
-  browser's cache may answer before `net_cache` asks the network.
-  `clearAuthorized` and `clear` do not empty it: after a sign-out, it can
-  answer a request of the next user with a response that it stored for
-  the previous one. In Chrome, a response with a `max-age` did so for a
-  request with another `Authorization` header, and the request did not
-  reach the server; with `Vary: Authorization` or
-  `Cache-Control: no-store` on the response, the request reached the
-  server. Have the server send one of the two with the responses that
-  differ by user.
+- The browser has its own HTTP cache under `fetch`. It turns 304 responses into
+  200 responses, so `revalidated` is not always reported, and the browser's
+  cache may answer before `net_cache` asks the network. `clearAuthorized` and
+  `clear` do not empty it: after a sign-out, it can answer a request of the next
+  user with a response that it stored for the previous one. In Chrome, a
+  response with a `max-age` did so for a request with another `Authorization`
+  header or another cookie, and the request did not reach the server; with
+  `Vary: Authorization` (for cookies: `Vary: Cookie`) or `Cache-Control:
+  no-store` on the response, the request reached the server. Have the server
+  send one of the two with the responses that differ by user (a `Vary` that
+  names the header with the credentials), `no-store` when the browser adds the
+  credentials: with `Vary: Cookie`, the browser's cache still answers when the
+  same cookie stays after the session has ended. What the browser stored before
+  the server sent one of them stays there, and is still returned while it is
+  fresh, without a request to the server: give these answers a new URL then.
 - CORS hides response headers such as `ETag`, `Date`, `Age` and `Vary`
   unless the server lists them in `Access-Control-Expose-Headers`.
   Without `Date` and `Age`, ages count from when the response arrived;
@@ -1164,6 +1498,9 @@ rules of RFC 9111 for shared caches:
   final cache = NetCache(store: IndexedDbStore(maxBytes: 50 * 1024 * 1024));
   ```
 
+  Do not keep the responses of users who sign in with cookies there: see
+  [Credentials that the cache cannot see](#credentials-that-the-cache-cannot-see).
+
   - The index (metadata and headers) is read once and kept in memory;
     each body is an `ArrayBuffer`, written with its index record in one
     transaction. Access times are written in batches.
@@ -1193,30 +1530,38 @@ rules of RFC 9111 for shared caches:
     Each of them signs out as well, and its `updates` get a `cleared`
     change: at a `clearAuthorized`, it no longer returns what it holds in
     memory of the user, and removes what its copy of the index lists of
-    authorized requests (a cache with `shared` does nothing then, as at
+    authorized requests (a cache with `shared` removes nothing then, as at
     its own `clearAuthorized`); at a `clear`, it forgets its copy of the
     index and what it holds in memory. A request that it starts once it
     learnt of the call waits for its removal, as during a sign-out of its
-    own. The call does not wait for the other tabs: until the message
-    reaches a tab, it may still answer from what it holds in memory. A
-    tab that Chrome froze in the background runs no timers (see the
+    own. The other tab can sign out in more than one step, though, and tells
+    each. So an authorized request made in the first 2 seconds can still end
+    with a `NetCacheCancelledException`. So can any request made before this
+    tab learnt of the call (while it opens, for example), or later, when
+    those steps take longer: make it again. (Another `NetCache` of the page on
+    the same database learns of the call in the same way.) The call does not
+    wait for the
+    other tabs: until the message reaches a tab, it may still answer from what
+    it holds in memory, and a request made there may share a download with one
+    made before the call (also in a cache with `shared`). A tab that Chrome
+    froze in the background runs no timers (see the
     [Page Lifecycle API](https://developer.chrome.com/docs/web-platform/page-lifecycle-api));
     in Chrome 158, such a tab (frozen through the DevTools protocol) ran
     no database callbacks either, still got the message at once, and
     removed once it ran again. Where the browser gives no
     `BroadcastChannel` (some browsers released before March 2022, such as
     Safari before 15.4), the other tabs learn of nothing: one that stays
-    open can still answer with what it holds in memory until it signs out
-    itself or is loaded again. What such a tab stores of authorized
-    requests after the call stays in the database, as does a write of an
-    authorized request that another tab ends after the call read the
-    index again, when that tab closes before the message reaches it: the
-    next `clearAuthorized` or `clear` removes it. After a `clear`, a write
-    that another tab ends after the database was emptied and before the
-    message reaches that tab stays there too, also while the tab stays
-    open (it forgets its copy of the index then): the next `clear`
-    removes it (and the next `clearAuthorized`, when it is of an
-    authorized request).
+    open can still answer with what it holds in memory, and share such a
+    download, until it signs out itself or is loaded again. What such a
+    tab stores of authorized requests after the call stays in the
+    database, as does a write of an authorized request that another tab
+    ends after the call read the index again, when that tab closes before
+    the message reaches it: the next `clearAuthorized` or `clear` removes
+    it. After a `clear`, a write that another tab ends after the database
+    was emptied and before the message reaches that tab stays there too,
+    also while the tab stays open (it forgets its copy of the index then):
+    the next `clear` removes it (and the next `clearAuthorized`, when it
+    is of an authorized request).
   - When IndexedDB cannot be used (disabled, blocked, some private
     windows), the store works in memory, with a warning and a call to
     `onError`; `await store.isAvailable()` tells which. What earlier
@@ -1352,9 +1697,7 @@ other files there.
     writes its index (within `flushDelay` after a change) or clears.
   - Until then, if the other store made the directories again first, this
     one may still write files there; they have names of their own, and it
-    deletes them when it falls back (except the small metadata file of a
-    partial body, named after its key: the other store then downloads
-    that body again).
+    deletes them when it falls back.
 - Native HTTP clients work only in the isolate that created them; create a
   client and a cache in each isolate.
 
@@ -1384,9 +1727,10 @@ what the clear of the store throws, as it does for any store.
 When the store cannot take the directory (another store still holds it,
 or there is no directory at its path then, as on storage that is not
 mounted: it can come back with what earlier runs stored there), or cannot
-delete its index file or the file that describes the part of an
-interrupted download, that does not make the call throw: the `onError` of
-the cache gets a `NetCacheStoreException` whose `incompleteClear` is set.
+delete its index file or a file of an earlier version that describes the
+part of an interrupted download, that does not make the call throw: the
+`onError` of the cache gets a `NetCacheStoreException` whose
+`incompleteClear` is set.
 The store tries again at the next `clearAuthorized` or `clear`, and when
 it closes (the `onError` of the store gets a failure then). If the app
 ends before one of them worked, the next run that can use the directory
@@ -1492,10 +1836,9 @@ memory unencrypted.
   decrypted as it is read, so a failure after its start ends the body with
   a `NetCacheStoreCorruptedException` (the entry is removed as well).
 - The byte limit counts the encrypted sizes. A range of a stored body is
-  decrypted from the start of the body. Interrupted downloads start over:
-  partial bodies are not kept. `getFile` returns a decrypted temporary
-  copy (`NotStoredReason.encrypted`), which is unencrypted on disk until it
-  is released or expires.
+  decrypted from the start of the body. `getFile` returns a decrypted
+  temporary copy (`NotStoredReason.encrypted`), which is unencrypted on
+  disk until it is released or expires.
 
 <!-- no-check -->
 ```dart
@@ -1875,11 +2218,12 @@ body with the headers it belongs to.
 A writer gets the bytes that the readers of the response have: it must not
 change them, and copies them to keep them once the body ended.
 
-To keep the received part of interrupted downloads, a store returns true
-from `keepsPartialBodies` and implements `keepPartial`, `partialBody`,
-`partialBodies`, `openReadPartial`, `openWriteAfterPartial` and
-`removePartial`; `checkStoreConformance` then checks them too. By default
-a store does not keep them, and downloads start over.
+The methods for the partial bodies of interrupted downloads
+(`keepsPartialBodies`, `keepPartial`, `partialBody`, `partialBodies`,
+`openReadPartial`, `openWriteAfterPartial` and `removePartial`) need no
+implementation: the cache keeps no partial body, and asks a store that
+returns true from `keepsPartialBodies` for those that it still holds only
+to remove them. `checkStoreConformance` checks them for such a store.
 
 <!-- no-check -->
 ```dart
@@ -1909,9 +2253,9 @@ A store that wraps another one passes on `beforeClear`, `clearsDone` and
 the directory of a `DiskStore` behind it waits only from the `close` of
 that store, and finds the directory held while the cache ends its own work
 before it). Without `beforeClear`, a `DiskStore` behind it marks no
-sign-out (the next start does not remove it again) and tries no part file
-again that an earlier removal left, and an `IndexedDbStore` neither reads
-its index again nor tells the other tabs; see
+sign-out (the next start does not remove it again) and tries no file of a
+partial body again that it could not delete when it opened, and an
+`IndexedDbStore` neither reads its index again nor tells the other tabs; see
 [A sign-out while the store works in memory](#a-sign-out-while-the-store-works-in-memory).
 
 `CacheEntry.digest` is a 64-bit hash of the body (computed by `NetCache`

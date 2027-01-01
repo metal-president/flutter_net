@@ -200,7 +200,7 @@ void main() {
     });
 
     test('in a shared cache, which stores no response of an authorized '
-        'request, nothing more is asked of the store, and no change is '
+        'request, nothing more is asked of the store, and the change is '
         'told', () async {
       final store = _FailingClear();
       final shared = NetCache(
@@ -231,7 +231,9 @@ void main() {
       );
       await pumpEventQueue();
       expect(store.calls, ['clear']);
-      expect(seen, isEmpty);
+      expect(seen.map((change) => (change.type, change.scope)), [
+        (CacheChangeType.cleared, CacheClearScope.authorized),
+      ]);
       expect(errors, [_toldAsIncomplete]);
       expect(logs.map((log) => log.error), [_toldAsIncomplete]);
     });

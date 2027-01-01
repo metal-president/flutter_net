@@ -15,6 +15,8 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'continue_downloads.dart';
+
 /// Why a test that makes the owner file unreadable does not run: a store
 /// on Windows does not read that file (its lock file cannot be deleted
 /// while it is open, so the directory stays its own).
@@ -31,7 +33,14 @@ final _stored = [
 final _part = Uri.parse('https://example.com/part');
 final _public = Uri.parse('https://example.com/public');
 
+/// The tests run without the parts of interrupted downloads, which the cache
+/// does not keep, and with them (see [continueDownloads]).
 void main() {
+  group('without parts of downloads:', () => _tests(parts: false));
+  group('with the part of a download:', () => _tests(parts: true));
+}
+
+void _tests({required bool parts}) {
   late Directory root;
   late Directory directory;
   late List<Object> errors;
@@ -171,6 +180,7 @@ void main() {
   late NetCache cache;
 
   setUp(() async {
+    if (parts) continueDownloads();
     // Resolved, as a DiskStore takes it for the paths of its files (on
     // macOS the temporary directory is behind a link).
     root = Directory(
@@ -215,7 +225,7 @@ void main() {
       throwsA(isA<NetCacheNetworkException>()),
     );
     await cache.flush();
-    expect(await cache.store.partialBodies(), hasLength(1));
+    expect(await cache.store.partialBodies(), hasLength(parts ? 1 : 0));
   });
 
   tearDown(() {
@@ -384,60 +394,65 @@ void main() {
     expect(await ofA(cache), isEmpty);
   });
 
-  test('a part that cannot be deleted: told, the mark stays, and an app '
-      'killed then does not continue the part at its next start, which '
-      'deletes it', () async {
-    partRefused = true;
-    await cache.clearAuthorized();
-    expect(told(), isTrue);
-    expect(mark().existsSync(), isTrue);
-    final next = nextStart();
-    // Before anything else: the files of the part are gone once the store
-    // opened.
-    expect(await next.store.partialBodies(), isEmpty);
-    expect(
-      Directory('${killed.path}${Platform.pathSeparator}partial').listSync(),
-      isEmpty,
-    );
-    expect(await ofA(next), isEmpty);
-    await next.flush();
-    expect(mark(killed).existsSync(), isFalse);
-  });
+  if (parts) {
+    test('a part that cannot be deleted: told, the mark stays, and an app '
+        'killed then does not continue the part at its next start, which '
+        'deletes it', () async {
+      partRefused = true;
+      await cache.clearAuthorized();
+      expect(told(), isTrue);
+      expect(mark().existsSync(), isTrue);
+      final next = nextStart();
+      // Before anything else: the files of the part are gone once the store
+      // opened.
+      expect(await next.store.partialBodies(), isEmpty);
+      expect(
+        Directory('${killed.path}${Platform.pathSeparator}partial').listSync(),
+        isEmpty,
+      );
+      expect(await ofA(next), isEmpty);
+      await next.flush();
+      expect(mark(killed).existsSync(), isFalse);
+    });
 
-  test('a part that a remove before could not delete, and a sign-out that '
+    test(
+      'a part that a remove before could not delete, and a sign-out that '
       'cannot delete it either: told, the mark stays after a flush, and an '
-      'app killed then does not continue the part at its next start', () async {
-    partRefused = true;
-    await cache.remove(_part);
-    errors.clear();
-    await cache.clearAuthorized();
-    expect(told(), isTrue);
-    await cache.flush();
-    expect(mark().existsSync(), isTrue);
-    final next = nextStart();
-    expect(await next.store.partialBodies(), isEmpty);
-    expect(await ofA(next), isEmpty);
-  });
-
-  test('a part that cannot be deleted at the sign-out and can be at the '
-      'close: the mark goes, and the next start keeps what the next user '
-      'stored', () async {
-    partRefused = true;
-    await cache.clearAuthorized();
-    expect(told(), isTrue);
-    partRefused = false;
-    await cache.get(_stored.first, headers: {'authorization': _b});
-    await cache.close();
-    expect(mark().existsSync(), isFalse);
-    final next = open(directory);
-    final response = await next.get(
-      _stored.first,
-      headers: {'authorization': _b},
-      policy: CachePolicy.cacheOnly,
+      'app killed then does not continue the part at its next start',
+      () async {
+        partRefused = true;
+        await cache.remove(_part);
+        errors.clear();
+        await cache.clearAuthorized();
+        expect(told(), isTrue);
+        await cache.flush();
+        expect(mark().existsSync(), isTrue);
+        final next = nextStart();
+        expect(await next.store.partialBodies(), isEmpty);
+        expect(await ofA(next), isEmpty);
+      },
     );
-    expect(response.statusCode, 200);
-    expect(response.body, 'B' * _length);
-  });
+
+    test('a part that cannot be deleted at the sign-out and can be at the '
+        'close: the mark goes, and the next start keeps what the next user '
+        'stored', () async {
+      partRefused = true;
+      await cache.clearAuthorized();
+      expect(told(), isTrue);
+      partRefused = false;
+      await cache.get(_stored.first, headers: {'authorization': _b});
+      await cache.close();
+      expect(mark().existsSync(), isFalse);
+      final next = open(directory);
+      final response = await next.get(
+        _stored.first,
+        headers: {'authorization': _b},
+        policy: CachePolicy.cacheOnly,
+      );
+      expect(response.statusCode, 200);
+      expect(response.body, 'B' * _length);
+    });
+  }
 
   test('behind a store of your own that passes beforeClear and clearsDone '
       'on, the mark goes once the removal is written', () async {
