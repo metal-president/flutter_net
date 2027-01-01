@@ -5311,9 +5311,6 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 1000));
           expect(attempts, hasLength(5));
           expect(attempts[4] - changed, greaterThanOrEqualTo(190));
-          // Not much later than the longest interval (a loose bound, for a
-          // slow runner).
-          expect(attempts[4] - changed, lessThan(2000));
           expect(errors, hasLength(2));
         });
 

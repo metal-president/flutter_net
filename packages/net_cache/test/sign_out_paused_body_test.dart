@@ -14,6 +14,8 @@ import 'package:net_cache/io.dart';
 import 'package:net_cache/net_cache.dart';
 import 'package:test/test.dart';
 
+import 'files_left.dart';
+
 const _length = 12 << 20;
 
 /// The calls that sign a user out.
@@ -267,10 +269,17 @@ void main() {
           await cache.flush();
           expect(await cache.entries(), isEmpty);
           if (kind == 'DiskStore') {
-            for (final file in place.listSync(recursive: true)) {
-              if (file is File) {
-                expect(file.lengthSync(), lessThan(1 << 16), reason: file.path);
-              }
+            List<String> large() => [
+              for (final file in place.listSync(recursive: true))
+                if (file is File && file.lengthSync() >= 1 << 16) file.path,
+            ];
+            // The files of authorized responses are gone when a sign-out
+            // returns. The others are deleted in the background, also those
+            // of a removeWhere.
+            if (public || how.startsWith('removeWhere')) {
+              await untilGone(large, flush: cache.flush);
+            } else {
+              expect(large(), isEmpty);
             }
           }
           // The next user gets the whole body from the server.

@@ -6,7 +6,6 @@
 library;
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -17,6 +16,7 @@ import 'package:net_cache/src/io/files.dart'
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'files_left.dart';
 import 'held_store.dart';
 import 'helpers.dart';
 
@@ -604,15 +604,8 @@ void main() {
       await signOut(h.cache);
       arrives.complete();
       await expectLater(file, throwsA(isA<NetCacheCancelledException>()));
-      final files = Directory('${root.path}${Platform.pathSeparator}cache')
-          .listSync(recursive: true)
-          .whereType<File>();
-      expect(
-        files.where(
-          (f) => f.readAsStringSync(encoding: latin1).contains('response 2'),
-        ),
-        isEmpty,
-      );
+      final directory = Directory('${root.path}${Platform.pathSeparator}cache');
+      expect(filesHolding(directory, 'response 2'), isEmpty);
     });
   }
 

@@ -16,6 +16,7 @@ import 'package:net_cache/src/io/files.dart'
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'files_left.dart';
 import 'helpers.dart';
 
 void main() {
@@ -97,13 +98,7 @@ void main() {
   }
 
   /// The files that hold the body of the response with the number 1.
-  List<String> filesOfFirst() => [
-    for (final file in root.listSync(recursive: true).whereType<File>())
-      if (utf8
-          .decode(file.readAsBytesSync(), allowMalformed: true)
-          .contains('response 1'))
-        file.path,
-  ];
+  List<String> filesOfFirst() => filesHolding(root, 'response 1');
 
   final files = <String, Future<CachedFile> Function(NetCache cache)>{
     'getFile': (cache) => cache.getFile(uri),

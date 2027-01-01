@@ -16,6 +16,7 @@ import 'package:net_cache/net_cache.dart';
 import 'package:net_cache/testing.dart';
 import 'package:test/test.dart';
 
+import 'files_left.dart';
 import 'held_store.dart';
 import 'helpers.dart';
 import 'request_before_sign_out.dart';
@@ -939,11 +940,7 @@ void main() {
       userIn304: true,
     );
     addTearDown(world.cache.close);
-    bool stored() => root
-        .listSync(recursive: true)
-        .whereType<File>()
-        .map((file) => file.readAsStringSync(encoding: latin1))
-        .any((text) => text.contains(latin1.decode(world.bytes)));
+    List<String> stored() => filesHolding(root, latin1.decode(world.bytes));
     await world.read();
     final before = world.holdNextRevalidation();
     final first = expectLater(
@@ -956,9 +953,9 @@ void main() {
     await world.read(user: 'b');
     before.release();
     await first;
-    expect(stored(), isTrue);
+    expect(stored(), isNotEmpty);
     await world.cache.clearAuthorized();
-    expect(stored(), isFalse);
+    expect(stored(), isEmpty);
   });
 
   test('a request made after a sign-out shares nothing with one without '
