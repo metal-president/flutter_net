@@ -620,7 +620,7 @@ final class NetCacheProxy {
       _ => null,
     };
     // Not that of a user who signed out meanwhile (see _currentToken).
-    if (total != null && !encoded && !_signedOut(origin)) {
+    if (total != null && !encoded && !_signedOut(origin) && _isToken(token)) {
       _rememberLength(url, total);
     }
 
@@ -688,7 +688,15 @@ final class NetCacheProxy {
       out['accept-ranges'] = 'bytes';
     }
     exchange.writeHead(status, reason, out, length: length, body: !head);
-    if (head) return;
+    if (head) {
+      // Its body, which is empty, is asked for too, and is cancelled once
+      // the answer is written: until then the request counts as one in
+      // progress for the cache, and holds a connection. Not waited for: the
+      // answer is complete without it.
+      unawaited(body.moveNext().then((_) {}, onError: (Object _) {}));
+      await exchange.finish();
+      return;
+    }
     if (playlist != null) {
       await exchange.add(playlist);
     } else {

@@ -298,17 +298,20 @@ void main() {
     expect(ids, isNot(contains('id0')));
   });
 
-  /// A store whose index is more than twice as long as needed: its next
-  /// flush compacts it.
-  Future<DiskStore> twiceTooLong({List<Object>? errors}) async {
+  /// A store of [entries] entries whose index is more than twice as long as
+  /// needed: its next flush compacts it.
+  Future<DiskStore> twiceTooLong({
+    List<Object>? errors,
+    int entries = 300,
+  }) async {
     DiskStore.compactionSlack = 0;
     addTearDown(() => DiskStore.compactionSlack = 1000);
     final s = store(errors: errors);
-    for (var i = 0; i < 300; i++) {
+    for (var i = 0; i < entries; i++) {
       await _put(s, i);
     }
     await s.flush();
-    for (var i = 0; i < 300; i++) {
+    for (var i = 0; i < entries; i++) {
       await _put(s, i, version: 2);
     }
     ops.clear();
@@ -390,10 +393,13 @@ void main() {
   test('a compaction whose directory was deleted, and made again by the '
       'store, while it wrote its file puts nothing in place of the index '
       'that the store wrote anew', () async {
-    final errors = <Object>[];
-    final s = await twiceTooLong(errors: errors);
+    // So many that the compaction writes its file in steps however fast the
+    // machine is: with fewer, it does only where the first ones take long.
+    final s = await twiceTooLong(entries: 600);
+    var deleted = false;
     DiskStore.debugBetweenCompactionSteps = () async {
       DiskStore.debugBetweenCompactionSteps = null;
+      deleted = true;
       _deleteWhileInUse(directory);
       // The store makes the directory again and writes the index anew
       // from its entries, before the compaction opens its file again.
@@ -401,13 +407,16 @@ void main() {
     };
     addTearDown(() => DiskStore.debugBetweenCompactionSteps = null);
     await s.flush();
+    expect(deleted, isTrue);
     expect(newIndexFiles(), isEmpty);
     await _put(s, 1000);
     await s.flush();
     final ids = await idsAfterReopen(s);
-    expect(ids, hasLength(301));
+    expect(ids, hasLength(601));
     expect(ids, contains('id1000'));
-  });
+    // Windows does not delete the lock and index files that the store has
+    // open: only some of the directory would go.
+  }, testOn: '!windows');
 
   test('when the sync of the index file fails, the flush throws, nothing '
       'more is added to that file, and the next flush writes the index '

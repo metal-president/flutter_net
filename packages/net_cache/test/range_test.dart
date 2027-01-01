@@ -204,6 +204,212 @@ void main() {
     });
   });
 
+  group('each form of a value, for a stored body of 10 bytes:', () {
+    for (final MapEntry(key: form, value: values) in const {
+      'several ranges': [
+        ('bytes=0-1,4-5', 200, 'server', null),
+        ('bytes=0-1, 4-5', 200, 'server', null),
+        ('bytes=0-0,5-,-2', 200, 'server', null),
+        ('bytes=-1,-2', 200, 'server', null),
+        ('bytes=0-1,', 200, 'server', null),
+        ('bytes=,0-1', 200, 'server', null),
+      ],
+      'without an end': [
+        ('bytes=0-', 206, '0123456789', 'bytes 0-9/10'),
+        ('bytes=9-', 206, '9', 'bytes 9-9/10'),
+        ('bytes=10-', 416, '', 'bytes */10'),
+        ('bytes=4 -', 206, '456789', 'bytes 4-9/10'),
+        ('bytes=4- ', 206, '456789', 'bytes 4-9/10'),
+      ],
+      'from the end': [
+        ('bytes=-1', 206, '9', 'bytes 9-9/10'),
+        ('bytes=-10', 206, '0123456789', 'bytes 0-9/10'),
+        ('bytes=-11', 206, '0123456789', 'bytes 0-9/10'),
+        ('bytes=-0', 416, '', 'bytes */10'),
+        ('bytes=- 3', 206, '789', 'bytes 7-9/10'),
+      ],
+      'with a number that is too large': [
+        ('bytes=8-999999999999999', 206, '89', 'bytes 8-9/10'),
+        ('bytes=8-9999999999999999', 206, '89', 'bytes 8-9/10'),
+        ('bytes=8-9007199254740993', 206, '89', 'bytes 8-9/10'),
+        ('bytes=8-9223372036854775808', 206, '89', 'bytes 8-9/10'),
+        ('bytes=8-18446744073709551616', 206, '89', 'bytes 8-9/10'),
+        ('bytes=999999999999999-', 416, '', 'bytes */10'),
+        ('bytes=18446744073709551616-', 416, '', 'bytes */10'),
+        (
+          'bytes=18446744073709551616-18446744073709551617',
+          416,
+          '',
+          'bytes */10',
+        ),
+        ('bytes=18446744073709551617-5', 200, 'server', null),
+        ('bytes=-999999999999999', 206, '0123456789', 'bytes 0-9/10'),
+        ('bytes=-18446744073709551616', 206, '0123456789', 'bytes 0-9/10'),
+      ],
+      'that is none': [
+        ('bytes=5-2', 200, 'server', null),
+        ('bytes=-', 200, 'server', null),
+        ('bytes=', 200, 'server', null),
+        ('bytes', 200, 'server', null),
+        ('bytes=a-b', 200, 'server', null),
+        ('bytes=1-2-3', 200, 'server', null),
+        ('bytes=--1', 200, 'server', null),
+        ('bytes=+1-2', 200, 'server', null),
+        ('bytes=0x1-2', 200, 'server', null),
+        ('bytes=1.0-2', 200, 'server', null),
+        ('bytes 0-1', 200, 'server', null),
+        ('items=0-1', 200, 'server', null),
+        ('bytes=0\u20131', 200, 'server', null),
+        ('bytes=\u0662-\u0665', 200, 'server', null),
+        ('', 200, 'server', null),
+      ],
+    }.entries) {
+      test(form, () async {
+        for (final (value, status, body, contentRange) in values) {
+          final h = Harness();
+          addTearDown(h.close);
+          h.respond(
+            200,
+            body: '0123456789',
+            headers: {'cache-control': 'max-age=60'},
+          );
+          await h.get();
+          h.respond(200, body: 'server');
+          final r = await h.get(headers: {'range': value});
+          expect(
+            (r.statusCode, r.body, r.headers['content-range']),
+            (status, body, contentRange),
+            reason: value,
+          );
+          // What is no single range goes to the server as it is.
+          expect(h.requests, status == 200 ? 2 : 1, reason: value);
+          expect(
+            h.network.requests.last.headers['range'],
+            status == 200 ? value : null,
+            reason: value,
+          );
+        }
+      });
+    }
+  });
+
+  group('spaces in a Range value', () {
+    // Around each part of the value, and around all of them.
+    const places = {
+      'before the unit': (1, 0, 0, 0, 0, 0),
+      'after the unit': (0, 1, 0, 0, 0, 0),
+      'after the =': (0, 0, 1, 0, 0, 0),
+      'before the -': (0, 0, 0, 1, 0, 0),
+      'after the -': (0, 0, 0, 0, 1, 0),
+      'at the end': (0, 0, 0, 0, 0, 1),
+      'everywhere': (1, 1, 1, 1, 1, 1),
+    };
+
+    String write(
+      (int, int, int, int, int, int) place,
+      int count, {
+      String space = ' ',
+      String first = '2',
+      String last = '5',
+      String end = '',
+    }) {
+      String at(int times) => space * (times * count);
+      final (unit, equals, start, before, after, tail) = place;
+      return '${at(unit)}bytes${at(equals)}=${at(start)}$first${at(before)}-'
+          '${at(after)}$last${at(tail)}$end';
+    }
+
+    for (final MapEntry(key: name, value: place) in places.entries) {
+      test('$name do not change the range', () async {
+        await store();
+        for (final space in [' ', '\t']) {
+          for (final count in [1, 3, 50000]) {
+            for (final (first, last, body) in [
+              ('2', '5', '2345'),
+              ('7', '', '789'),
+              ('', '3', '789'),
+            ]) {
+              final r = await range(
+                write(place, count, space: space, first: first, last: last),
+              );
+              expect(r.statusCode, 206);
+              expect(r.body, body);
+            }
+          }
+        }
+        expect(h.requests, 1);
+      });
+
+      test('$name: another value is sent to the server as it is', () async {
+        // Not a range: a sign too many at the end, or no number at all.
+        for (final (first, last, end) in [
+          ('2', '5', 'x'),
+          ('2', '', 'x'),
+          ('', '5', 'x'),
+          ('', '', ''),
+          ('', '', 'x'),
+        ]) {
+          final value = write(place, 50000, first: first, last: last, end: end);
+          final watch = Stopwatch()..start();
+          final parsed = ByteRange.parse(value);
+          // Some milliseconds.
+          expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+          expect(parsed, isNull);
+        }
+        h.respond(200, body: 'all');
+        final value = write(place, 50000, end: 'x');
+        expect((await range(value)).body, 'all');
+        expect(h.network.requests.last.headers['range'], value);
+      });
+    }
+
+    test('numbers of any length are read as well', () {
+      final digits = '9' * 6000000;
+      // Larger than any stored body.
+      for (final (value, range) in [
+        ('bytes=$digits-', (9007199254740991, null, null)),
+        ('bytes=1-$digits', (1, 9007199254740991, null)),
+        ('bytes=-$digits', (null, null, 9007199254740991)),
+        ('bytes=1-${digits}x', null),
+        ('bytes=$digits', null),
+      ]) {
+        final watch = Stopwatch()..start();
+        final parsed = ByteRange.parse(value);
+        expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+        expect(
+          parsed == null ? null : (parsed.first, parsed.last, parsed.suffix),
+          range,
+        );
+      }
+    });
+
+    test('are the characters that a RegExp takes for spaces', () {
+      final space = RegExp(r'\s');
+      for (var char = 0; char < 0x10000; char++) {
+        final text = String.fromCharCode(char);
+        expect(
+          ByteRange.parse('${text}bytes=2-') != null,
+          space.hasMatch(text),
+          reason: 'U+${char.toRadixString(16)}',
+        );
+      }
+    });
+
+    test('of a Content-Range are read as well', () {
+      final spaces = ' ' * 500000;
+      for (final (value, range) in [
+        ('${spaces}bytes${spaces}1-2/3$spaces', (first: 1, last: 2, length: 3)),
+        ('${spaces}bytes${spaces}1-2/3${spaces}x', null),
+        ('bytes${spaces}x', null),
+        ('${spaces}x', null),
+      ]) {
+        final watch = Stopwatch()..start();
+        expect(parseContentRange(value), range);
+        expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      }
+    });
+  });
+
   group('sliceBody', () {
     Stream<List<int>> chunks() => Stream.fromIterable([
       [0, 1, 2],
