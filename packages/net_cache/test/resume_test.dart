@@ -107,14 +107,21 @@ void main() {
   }
 
   /// Waits for the store to keep a partial body of [size] bytes (or any
-  /// size), or, with [kept] false, for a while.
+  /// size), or, with [kept] false, for a while. It is kept a moment after
+  /// the download ended; the disk of a Windows runner has taken 9 seconds
+  /// for one of its files.
   Future<void> partialKept({bool kept = true, int? size}) async {
-    for (var i = 0; i < (kept ? 200 : 10); i++) {
+    if (!kept) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      return;
+    }
+    final waited = Stopwatch()..start();
+    while (waited.elapsed < const Duration(seconds: 25)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
-      if (!kept) continue;
       final partial = await h.cache.store.partialBody(NetCache.keyOf(url));
       if (partial != null && (size == null || partial.size == size)) return;
     }
+    fail('The store kept no such partial body');
   }
 
   Future<void> interruptOnce({
@@ -151,11 +158,8 @@ void main() {
       throwsA(isA<NetCacheNetworkException>()),
     );
     // Kept once the download ended.
-    CacheEntry? partial;
-    for (var i = 0; i < 200 && partial == null; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-      partial = await h.cache.store.partialBody(NetCache.keyOf(url));
-    }
+    await partialKept();
+    final partial = await h.cache.store.partialBody(NetCache.keyOf(url));
     expect(partial?.size, kept);
     h.serve((r) {
       final from = int.parse(

@@ -4500,10 +4500,9 @@ void main() {
           'at each change while the index cannot be written anew: the '
           'first interval is the shortest one, and it doubles; once the '
           'index could be written, the store flushes at once again',
-          () async {
+          () => _intervalsIn([200, 400, 800, 1600], (ended) async {
             _withoutRetries();
-            // Intervals from 200 ms up to 1.6 s: the checks at the end
-            // tell an interval of 1.6 s left from before from none.
+            // Intervals from 200 ms up to 1.6 s.
             shortestRetry(const Duration(milliseconds: 200));
             final limit = DiskStore.debugIndexRetryLimit;
             DiskStore.debugIndexRetryLimit = const Duration(milliseconds: 1600);
@@ -4515,8 +4514,8 @@ void main() {
             final clock = Stopwatch()..start();
             var attempts = <int>[];
             var appendFails = true;
-            var failedAt = 0;
-            var succeededAt = 0;
+            List<int>? beforeFailure;
+            List<int>? beforeAttempt;
             var writable = false;
             var changedDuringSuccess = false;
             Future<void>? during;
@@ -4525,19 +4524,23 @@ void main() {
             _fileOperationHook = (operation, path) async {
               if (operation == 'append' && appendFails) {
                 appendFails = false;
-                failedAt = clock.elapsedMilliseconds;
+                if (changedDuringSuccess) {
+                  beforeFailure = [...ended];
+                  ended.clear();
+                }
                 throw FileSystemException('No space left on device', path);
               }
               if (operation != 'rename' || !isIndex(path)) return;
               if (!writable) {
                 attempts.add(clock.elapsedMilliseconds);
+                if (beforeFailure != null) beforeAttempt ??= [...ended];
                 throw FileSystemException('No space left on device', path);
               }
               if (!changedDuringSuccess) {
                 // The attempt that works: the store changes during it, and
                 // the flush of that change must not wait the long interval.
                 changedDuringSuccess = true;
-                succeededAt = clock.elapsedMilliseconds;
+                ended.clear();
                 final change = during = cache.put(
                   'https://example.com/during',
                   [1],
@@ -4550,7 +4553,7 @@ void main() {
             var n = 0;
             Future<void> changesUntil(bool Function() done) async {
               final watch = Stopwatch()..start();
-              while (!done() && watch.elapsed < const Duration(seconds: 8)) {
+              while (!done() && watch.elapsed < const Duration(seconds: 20)) {
                 await cache.getBytes(Uri.parse('https://example.com/c${n++}'));
                 // Until its body is stored: the put in the hook waits for
                 // every body that is not stored yet, and bodies left to
@@ -4577,19 +4580,16 @@ void main() {
             appendFails = true;
             writable = false;
             await changesUntil(() => attempts.isNotEmpty);
-            // An interval of 1.6 s left from before would come between
-            // the attempt that worked and the write that failed (the change
-            // made during that attempt sets the store's next flush, which
-            // makes that write), and between that write and the next
-            // attempt (the flush that it sets, at the write or just
-            // before). Without one, each comes at once, and what they take
-            // is the writes of the store, behind the changes in progress.
-            // (On a Windows runner, 1 s passed from the start of the change
-            // whose write failed to the attempt.) A margin below 1.6 s, for
-            // a flush set just before the write that failed.
-            expect(failedAt - succeededAt, lessThan(1500));
-            expect(attempts.first - failedAt, lessThan(1500));
-          },
+            // An interval of 1.6 s left from before would end between the
+            // attempt that worked and the write that failed (the change made
+            // during that attempt sets the store's next flush, which makes
+            // that write), or between that write and the next attempt (the
+            // flush that it sets, at the write or just before). Not told by
+            // the time between them: the disk of a Windows runner has taken
+            // longer than that interval for a write.
+            expect(beforeFailure, isEmpty);
+            expect(beforeAttempt, isEmpty);
+          }),
         );
 
         _watched(
@@ -12318,6 +12318,26 @@ Future<void> _ended(Future<Object?>? change) async {
 /// What the test that runs keeps about missing paths, when it is one of
 /// [_watched].
 _MissingPaths? _watching;
+
+/// Runs [body] with the list of the intervals, of those of [milliseconds],
+/// that a timer made in it waited to the end so far.
+Future<void> _intervalsIn(
+  List<int> milliseconds,
+  Future<void> Function(List<int> ended) body,
+) {
+  final ended = <int>[];
+  return runZoned(
+    () => body(ended),
+    zoneSpecification: ZoneSpecification(
+      createTimer: (self, parent, zone, duration, callback) =>
+          parent.createTimer(zone, duration, () {
+            final waited = duration.inMilliseconds;
+            if (milliseconds.contains(waited)) ended.add(waited);
+            callback();
+          }),
+    ),
+  );
+}
 
 /// Like [test], for a test whose hook on a file operation starts a change
 /// of the cache and waits for it with a limit (see [_withinHook]). One of
