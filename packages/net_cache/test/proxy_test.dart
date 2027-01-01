@@ -371,6 +371,112 @@ void main() {
       expect(body, isEmpty);
       expect(response.headers.contentType?.mimeType, 'video/mp4');
     });
+
+    test('requests with HEAD give their connections back', () async {
+      // More than the cache makes to a host at a time, one after the other.
+      for (var i = 0; i < 14; i++) {
+        final (response, _) = await fetch(movie(), method: 'HEAD');
+        expect(response.statusCode, 200);
+      }
+
+      origin.text('/text', 'a text', contentType: 'text/plain');
+      final text = await cache
+          .get(origin.base.resolve('/text'))
+          .timeout(const Duration(seconds: 10));
+      expect(text.body, 'a text');
+      expect((await fetch(movie())).$2, media);
+    });
+
+    test('requests with HEAD whose player leaves give them back too', () async {
+      final bodies = <StreamController<List<int>>>[];
+      final other = NetCache(
+        client: MockClient.streaming((request, _) async {
+          if (request.method != 'HEAD') {
+            return http.StreamedResponse(Stream.value([1]), 200);
+          }
+          // Of a client that does not end the body.
+          final body = StreamController<List<int>>();
+          bodies.add(body);
+          return http.StreamedResponse(
+            body.stream,
+            200,
+            headers: {'content-type': 'video/mp4'},
+          );
+        }),
+      );
+      addTearDown(other.close);
+      final its = await NetCacheProxy.start(cache: other);
+      addTearDown(its.close);
+      final url = Uri.parse('https://example.com/movie.mp4');
+      for (var i = 0; i < 14; i++) {
+        final target = its.urlFor(url);
+        final socket = await Socket.connect(target.host, target.port);
+        socket.write(
+          'HEAD ${target.path} HTTP/1.1\r\n'
+          'host: ${target.host}:${target.port}\r\n\r\n',
+        );
+        if (i.isEven) {
+          // Once it has the answer.
+          expect(ascii.decode(await socket.first), contains('200 OK'));
+        } else {
+          while (bodies.length <= i) {
+            await Future<void>.delayed(const Duration(milliseconds: 1));
+          }
+        }
+        socket.destroy();
+      }
+      final response = await other
+          .get(url)
+          .timeout(const Duration(seconds: 10));
+      expect(response.bodyBytes, [1]);
+      expect(bodies, hasLength(14));
+      while (bodies.any((body) => body.hasListener)) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    });
+
+    test('a request with HEAD ends with its answer, also when the client does '
+        'not end the body', () async {
+      final other = NetCache(
+        client: MockClient.streaming(
+          (_, _) async => http.StreamedResponse(
+            StreamController<List<int>>().stream,
+            200,
+            headers: {'content-type': 'video/mp4'},
+          ),
+        ),
+      );
+      addTearDown(other.close);
+      final its = await NetCacheProxy.start(cache: other);
+      addTearDown(its.close);
+      final target = its.urlFor(Uri.parse('https://example.com/movie.mp4'));
+      // As many as the cache makes to a host at a time, and more.
+      for (var i = 0; i < 8; i++) {
+        final socket = await Socket.connect(target.host, target.port);
+        addTearDown(socket.destroy);
+        socket.write(
+          'HEAD ${target.path} HTTP/1.1\r\n'
+          'host: ${target.host}:${target.port}\r\n\r\n',
+        );
+        // A player that waits until the proxy closes the connection.
+        final answer = await ascii.decoder
+            .bind(socket)
+            .join()
+            .timeout(const Duration(seconds: 10));
+        expect(answer, startsWith('HTTP/1.1 200 OK'));
+      }
+    });
+
+    test('requests with HEAD at the same time are all answered', () async {
+      final answers = await Future.wait([
+        for (var i = 0; i < 30; i++) fetch(movie(), method: 'HEAD'),
+      ]).timeout(const Duration(seconds: 10));
+      for (final (response, body) in answers) {
+        expect(response.statusCode, 200);
+        expect(response.headers.contentLength, media.length);
+        expect(body, isEmpty);
+      }
+    });
   });
 
   group('disconnects', () {
@@ -1057,6 +1163,52 @@ void main() {
           expect(body, hasLength(aLength));
         });
       }
+    }
+
+    for (final call in ['clearAuthorized', 'clear']) {
+      test('a URL made after it answers with the range that is asked for '
+          '($call)', () async {
+        // The file changes meanwhile.
+        var version = 1;
+        final held = Completer<void>();
+        origin.routes['/file.mp4'] = (request) async {
+          // Closed by the server's handler.
+          // ignore: close_sinks
+          final response = request.response;
+          final body = utf8.encode('$version' * (version == 1 ? 80 : 240));
+          if (version == 1) await held.future;
+          response.headers.set('content-type', 'video/mp4');
+          final range = request.headers.value('range');
+          if (range == null) {
+            response
+              ..contentLength = body.length
+              ..add(body);
+            return;
+          }
+          expect(range, 'bytes=0-79');
+          response
+            ..statusCode = 206
+            ..headers.set('content-range', 'bytes 0-79/${body.length}')
+            ..contentLength = 80
+            ..add(body.sublist(0, 80));
+        };
+        final file = origin.base.resolve('/file.mp4');
+        final before = fetch(proxy.urlFor(file));
+        while (origin.count('/file.mp4') == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+
+        call == 'clear' ? await cache.clear() : await cache.clearAuthorized();
+        version = 2;
+        final after = proxy.urlFor(file);
+        held.complete();
+        expect((await before).$2, hasLength(80));
+
+        final (response, body) = await fetch(after, range: 'bytes=0-79');
+        expect(response.statusCode, 206);
+        expect(response.headers.value('content-range'), 'bytes 0-79/240');
+        expect(utf8.decode(body), '2' * 80);
+      });
     }
 
     test('the origins of the user who signed out no longer count', () async {

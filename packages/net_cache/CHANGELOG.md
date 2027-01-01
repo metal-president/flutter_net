@@ -1,3 +1,13 @@
+## 0.2.3
+
+This version fixes problems in `NetCacheProxy` and in how a `Range` header is
+read: move to this version.
+
+- `NetCacheProxy` gives the connection of a `HEAD` request back once it is
+  answered.
+- The value of a `Range` header is read in another way. Which values are valid,
+  and the range that each stands for, stay the same.
+
 ## 0.2.2
 
 This version fixes cases in which a removal left something behind: move to

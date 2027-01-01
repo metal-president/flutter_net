@@ -27,35 +27,70 @@ import 'package:meta/meta.dart';
 final class ByteRange {
   const ByteRange._(this.first, this.last, this.suffix);
 
-  static final _pattern = RegExp(
-    r'^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$',
-    caseSensitive: false,
-  );
-
   /// Larger than any stored body. Positions with more digits than a body
   /// size can have mean this.
   static const _huge = 9007199254740991;
 
-  static int _number(String digits) =>
-      digits.length > 15 ? _huge : int.parse(digits);
-
   /// The range of [header], or null for anything but one valid byte range
   /// (several ranges, another unit, or invalid syntax).
+  ///
+  /// Reads each character once, also those of a very long value.
   static ByteRange? parse(String header) {
-    final match = _pattern.firstMatch(header);
-    if (match == null) return null;
-    final firstText = match[1]!;
-    final lastText = match[2]!;
-    if (firstText.isEmpty) {
-      if (lastText.isEmpty) return null;
-      return ByteRange._(null, null, _number(lastText));
+    var at = 0;
+    void skipSpaces() {
+      while (at < header.length && _isSpace(header.codeUnitAt(at))) {
+        at++;
+      }
     }
-    final first = _number(firstText);
-    if (lastText.isEmpty) return ByteRange._(first, null, null);
-    final last = _number(lastText);
-    if (last < first) return null;
+
+    // Whether [char] comes next, after spaces. Goes on after it.
+    bool skip(int char) {
+      skipSpaces();
+      if (at == header.length || header.codeUnitAt(at) != char) return false;
+      at++;
+      return true;
+    }
+
+    // The number that comes next, after spaces, if any. Goes on after it.
+    int? number() {
+      skipSpaces();
+      final start = at;
+      while (at < header.length && _isDigit(header.codeUnitAt(at))) {
+        at++;
+      }
+      if (at == start) return null;
+      return at - start > 15 ? _huge : int.parse(header.substring(start, at));
+    }
+
+    skipSpaces();
+    final unit = at + 5;
+    if (unit > header.length ||
+        header.substring(at, unit).toLowerCase() != 'bytes') {
+      return null;
+    }
+    at = unit;
+    if (!skip(0x3D)) return null;
+    final first = number();
+    if (!skip(0x2D)) return null;
+    final last = number();
+    skipSpaces();
+    if (at < header.length) return null;
+    if (first == null) {
+      return last == null ? null : ByteRange._(null, null, last);
+    }
+    if (last != null && last < first) return null;
     return ByteRange._(first, last, null);
   }
+
+  static bool _isDigit(int char) => char >= 0x30 && char <= 0x39;
+
+  /// Whether [char] is one of those that `\s` stands for in a [RegExp].
+  static bool _isSpace(int char) => switch (char) {
+    0x20 || >= 0x09 && <= 0x0D || 0xA0 || 0x1680 => true,
+    >= 0x2000 && <= 0x200A || 0x2028 || 0x2029 || 0x202F => true,
+    0x205F || 0x3000 || 0xFEFF => true,
+    _ => false,
+  };
 
   /// The first byte position, or null for a suffix range.
   final int? first;
